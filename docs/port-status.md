@@ -2,6 +2,12 @@
 
 ## Current status — 16 Oct 2026
 
+Temporary wake diagnostics are now installed: boot890a0afc / vendor0327f57e;
+reviewed touch fix retained. The owner is testing an intermittent two-press
+wake; no root cause or wake fix is confirmed. See
+[wake investigation](wake-two-press-20261016.md). The normal hashes below are
+the pre-diagnostic baseline and revert target.
+
 Latest signed user ROM restored and verified on the spare: boot ed338859,
 system 4a2753bb, vendor 4ddfbd57, DTBO 69251122; corrected Settings d5c04705
 is a platform-signed system-app update. API37/user/release-keys/orange/Enforcing.

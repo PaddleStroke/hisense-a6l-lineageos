@@ -6,6 +6,13 @@ This supersedes the overlapping daily updates. The complete earlier record is
 
 ## Current phone and installed build
 
+Wake diagnostics are **installed and booted** at the owner's request: boot890a0afc,
+vendor0327f57e, runtime boot5bdec573-53a9-4314-8960-21d7b7647060. PMIC/touch
+counter reads are verified; a bounded15-minute laptop collector is running
+(PID1003824). See [wake investigation](wake-two-press-20261016.md). Root cause
+is not confirmed and no wake fix is applied. The normal hashes below are the
+revert target; the touch fix is retained in both diagnostic and revert images.
+
 Spare A6L only: Android serial `1e529013`, recovery `HLTE730T-PROBE`, laptop USB
 port 3-2. The main phone `3c99e8` must not be touched. Latest verified boot:
 `2ad6ecdd-e80d-4e71-98a5-4f3a0e557774`, Android boot completed after the touch update;

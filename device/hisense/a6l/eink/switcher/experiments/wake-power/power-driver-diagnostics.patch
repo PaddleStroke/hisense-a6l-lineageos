@@ -1,0 +1,185 @@
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -65,6 +65,22 @@
+ 	const char	*phys;
+ };
+
++/* A6L diagnostic only: bounded memory snapshots, no register writes,
++ * console output or changes to input/wakeup decisions. */
++struct a6l_key_irq {
++	u64 seq, boot_us, mono_us;
++	s64 debounce_end_us;
++	int outcome, raw, last, input_down, synthetic;
++};
++
++struct a6l_key_diag {
++	spinlock_t lock;
++	u64 irqs, debounced, errors, synthetic, suspends, resumes;
++	u64 suspend_boot_us, resume_boot_us;
++	int enable_rc, disable_rc;
++	struct a6l_key_irq events[16];
++};
++
+ struct pm8941_pwrkey {
+ 	struct device *dev;
+ 	int irq;
+@@ -81,8 +97,68 @@
+ 	u32 sw_debounce_time_us;
+ 	ktime_t sw_debounce_end_time;
+ 	bool last_status;
++	bool a6l_diag_enabled;
++	struct a6l_key_diag a6l_diag;
+ 	const struct pm8941_data *data;
+ };
++
++static void a6l_key_record(struct pm8941_pwrkey *key, int outcome,
++			   int raw, bool synthetic)
++{
++	struct a6l_key_diag *d = &key->a6l_diag;
++	struct a6l_key_irq *e;
++	unsigned long flags;
++
++	if (!key->a6l_diag_enabled)
++		return;
++	spin_lock_irqsave(&d->lock, flags);
++	e = &d->events[d->irqs++ % ARRAY_SIZE(d->events)];
++	*e = (struct a6l_key_irq) {
++		.seq = d->irqs,
++		.boot_us = ktime_to_us(ktime_get_boottime()),
++		.mono_us = ktime_to_us(ktime_get()),
++		.debounce_end_us = ktime_to_us(key->sw_debounce_end_time),
++		.outcome = outcome, .raw = raw,
++		.last = key->last_status,
++		.input_down = test_bit(key->code, key->input->key),
++		.synthetic = synthetic,
++	};
++	d->debounced += outcome == 1;
++	d->errors += outcome < 0;
++	d->synthetic += synthetic;
++	spin_unlock_irqrestore(&d->lock, flags);
++}
++
++static ssize_t a6l_wake_stats_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct pm8941_pwrkey *key = dev_get_drvdata(dev);
++	struct a6l_key_diag *d = &key->a6l_diag;
++	struct a6l_key_irq events[16];
++	u64 count, start, i;
++	unsigned long flags;
++	ssize_t n;
++
++	spin_lock_irqsave(&d->lock, flags);
++	count = d->irqs;
++	memcpy(events, d->events, sizeof(events));
++	n = sysfs_emit(buf, "a6l=1 irqs=%llu debounced=%llu errors=%llu synthetic=%llu sw_us=%u suspends=%llu resumes=%llu suspend_boot_us=%llu resume_boot_us=%llu enable_rc=%d disable_rc=%d\n",
++		count, d->debounced, d->errors, d->synthetic,
++		key->sw_debounce_time_us, d->suspends, d->resumes,
++		d->suspend_boot_us, d->resume_boot_us, d->enable_rc, d->disable_rc);
++	spin_unlock_irqrestore(&d->lock, flags);
++	start = count > ARRAY_SIZE(events) ? count - ARRAY_SIZE(events) : 0;
++	for (i = start; i < count; i++) {
++		struct a6l_key_irq *e = &events[i % ARRAY_SIZE(events)];
++		n += sysfs_emit_at(buf, n, "irq=%llu boot_us=%llu mono_us=%llu debounce_end_us=%lld outcome=%d raw=%d last=%d input_down=%d synthetic=%d\n",
++			e->seq, e->boot_us, e->mono_us, e->debounce_end_us,
++			e->outcome, e->raw, e->last, e->input_down, e->synthetic);
++	}
++	return n;
++}
++static DEVICE_ATTR_RO(a6l_wake_stats);
++static struct attribute *a6l_wake_attrs[] = { &dev_attr_a6l_wake_stats.attr, NULL };
++static const struct attribute_group a6l_wake_group = { .attrs = a6l_wake_attrs };
+
+ static int pm8941_reboot_notify(struct notifier_block *nb,
+ 				unsigned long code, void *unused)
+@@ -157,14 +233,19 @@
+ 			dev_dbg(pwrkey->dev,
+ 				"ignoring key event received before debounce end %lld us\n",
+ 				ktime_to_us(pwrkey->sw_debounce_end_time));
++			a6l_key_record(pwrkey, 1, -1, false);
+ 			return IRQ_HANDLED;
+ 		}
+ 	}
+
+ 	err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
+-	if (err)
++	if (err) {
++		a6l_key_record(pwrkey, err, -1, false);
+ 		return IRQ_HANDLED;
+-
++	}
++
++	a6l_key_record(pwrkey, 0, sts,
++			!pwrkey->last_status && !(sts & pwrkey->data->status_bit));
+ 	sts &= pwrkey->data->status_bit;
+
+ 	if (pwrkey->sw_debounce_time_us && !sts)
+@@ -224,8 +305,18 @@
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+
++	int rc = 0;
++	unsigned long flags;
++
+ 	if (device_may_wakeup(dev))
+-		enable_irq_wake(pwrkey->irq);
++		rc = enable_irq_wake(pwrkey->irq);
++	if (pwrkey->a6l_diag_enabled) {
++		spin_lock_irqsave(&pwrkey->a6l_diag.lock, flags);
++		pwrkey->a6l_diag.suspends++;
++		pwrkey->a6l_diag.suspend_boot_us = ktime_to_us(ktime_get_boottime());
++		pwrkey->a6l_diag.enable_rc = rc;
++		spin_unlock_irqrestore(&pwrkey->a6l_diag.lock, flags);
++	}
+
+ 	return 0;
+ }
+@@ -234,8 +325,18 @@
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+
++	int rc = 0;
++	unsigned long flags;
++
+ 	if (device_may_wakeup(dev))
+-		disable_irq_wake(pwrkey->irq);
++		rc = disable_irq_wake(pwrkey->irq);
++	if (pwrkey->a6l_diag_enabled) {
++		spin_lock_irqsave(&pwrkey->a6l_diag.lock, flags);
++		pwrkey->a6l_diag.resumes++;
++		pwrkey->a6l_diag.resume_boot_us = ktime_to_us(ktime_get_boottime());
++		pwrkey->a6l_diag.disable_rc = rc;
++		spin_unlock_irqrestore(&pwrkey->a6l_diag.lock, flags);
++	}
+
+ 	return 0;
+ }
+@@ -267,6 +368,7 @@
+ 	if (!pwrkey)
+ 		return -ENOMEM;
+
++	spin_lock_init(&pwrkey->a6l_diag.lock);
+ 	pwrkey->dev = &pdev->dev;
+ 	pwrkey->data = of_device_get_match_data(&pdev->dev);
+
+@@ -333,6 +435,8 @@
+ 		return -ENOMEM;
+ 	}
+
++	pwrkey->a6l_diag_enabled = pwrkey->code == KEY_POWER &&
++		of_machine_is_compatible("hisense,hlte730t");
+ 	input_set_capability(pwrkey->input, EV_KEY, pwrkey->code);
+
+ 	pwrkey->input->name = pwrkey->data->name;
+@@ -408,6 +512,11 @@
+
+ 	platform_set_drvdata(pdev, pwrkey);
+ 	device_init_wakeup(&pdev->dev, wakeup);
++	if (pwrkey->a6l_diag_enabled) {
++		error = devm_device_add_group(&pdev->dev, &a6l_wake_group);
++		if (error)
++			dev_warn(&pdev->dev, "A6L wake diagnostics unavailable: %d\n", error);
++	}
+
+ 	return 0;
+ }
