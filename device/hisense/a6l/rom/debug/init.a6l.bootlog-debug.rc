@@ -55,9 +55,7 @@ service a6l_bootlog_data /vendor/bin/a6l-bootlog.sh
 
 on property:sys.boot_completed=1
     chmod 0644 /dev/kmsg
-    # Debug console flushing delayed wake by7.2s. Keep full kmsg on disk while
-    # printing only emergency messages after boot; other printk fields stay put.
-    write /proc/sys/kernel/printk 1
+    # Console verbosity is set by common init.qcom.rc, including in user builds.
 
 service a6l_iowatch /vendor/bin/a6l-iowatch.sh
     user root

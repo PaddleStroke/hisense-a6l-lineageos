@@ -87,6 +87,9 @@ on boot
     start vendor.a6l_modules_adsp
 
 on property:sys.boot_completed=1
+    # Console flushing previously added 7.2 s to wake. Apply this in user builds
+    # too; it changes console verbosity only, not the records retained in kmsg.
+    write /proc/sys/kernel/printk 1
     write /dev/kmsg "A6L_ROM_BOOT_COMPLETED"
     start a6l_bootinfo
     # merge2 (25 Sep, 6 GiB profile): zram swap (fstab.qcom zramsize=50%), lz4, after boot so first-boot dexopt is not slowed
