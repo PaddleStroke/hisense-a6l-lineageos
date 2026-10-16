@@ -1,0 +1,194 @@
+diff --git a/res/xml/app_info_settings.xml b/res/xml/app_info_settings.xml
+index 78b9552..5b8d110 100644
+--- a/res/xml/app_info_settings.xml
++++ b/res/xml/app_info_settings.xml
+@@ -119,6 +119,13 @@
+         android:summary="@string/summary_placeholder"
+         android:enabled="false" />
+
++    <SwitchPreferenceCompat
++        android:key="a6l_bootloader_compat"
++        android:title="@string/a6l_bootloader_compat_title"
++        android:summary="@string/a6l_bootloader_compat_summary"
++        android:persistent="false"
++        settings:controller="com.android.settings.applications.appinfo.BootloaderCompatPreferenceController" />
++
+     <!-- Default apps shortcuts -->
+     <Preference
+         android:key="default_home"
+diff --git a/src/com/android/settings/applications/appinfo/AppInfoDashboardFragment.java b/src/com/android/settings/applications/appinfo/AppInfoDashboardFragment.java
+index 33f4363..313b59b 100644
+--- a/src/com/android/settings/applications/appinfo/AppInfoDashboardFragment.java
++++ b/src/com/android/settings/applications/appinfo/AppInfoDashboardFragment.java
+@@ -186,6 +186,7 @@ public class AppInfoDashboardFragment extends DashboardFragment
+         use(AppAllServicesPreferenceController.class).setPackageName(packageName);
+         use(AppStoragePreferenceController.class).setParentFragment(this);
+         use(AppVersionPreferenceController.class).setParentFragment(this);
++        use(BootloaderCompatPreferenceController.class).setParentFragment(this);
+         use(InstantAppDomainsPreferenceController.class).setParentFragment(this);
+
+         final HibernationSwitchPreferenceController appHibernationSettings =
+diff --git a/src/com/android/settings/spa/app/appinfo/AppInfoSettings.kt b/src/com/android/settings/spa/app/appinfo/AppInfoSettings.kt
+index b0990c1..cd076be 100644
+--- a/src/com/android/settings/spa/app/appinfo/AppInfoSettings.kt
++++ b/src/com/android/settings/spa/app/appinfo/AppInfoSettings.kt
+@@ -169,6 +169,7 @@ private fun AppInfoSettings(packageInfoPresenter: PackageInfoPresenter) {
+             AppTimeSpentPreference(app)
+             AppBatteryPreference(app)
+             AppLocalePreference(app)
++            BootloaderCompatPreference(app)
+             AppOpenByDefaultPreference(app)
+             DefaultAppShortcuts(app)
+         }
+--- /dev/null
++++ b/src/com/android/settings/applications/appinfo/BootloaderCompatPreferenceController.java
+@@ -0,0 +1,79 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.settings.applications.appinfo;
++
++import android.app.ActivityManager;
++import android.content.Context;
++import android.content.pm.ApplicationInfo;
++import android.os.Build;
++import android.os.Process;
++import android.os.UserHandle;
++import android.os.UserManager;
++import android.security.keystore.A6lBootloaderCompatPolicy;
++
++import androidx.preference.Preference;
++import androidx.preference.TwoStatePreference;
++
++/** Explicit per-app choice; the app is stopped so cached certificates are discarded. */
++public final class BootloaderCompatPreferenceController extends AppInfoPreferenceControllerBase
++        implements Preference.OnPreferenceChangeListener {
++    public BootloaderCompatPreferenceController(Context context, String preferenceKey) {
++        super(context, preferenceKey);
++    }
++
++    /** Shared by the legacy preference and the active Compose App info page. */
++    public static boolean isEligible(ApplicationInfo app) {
++        return "a6l".equals(Build.DEVICE) && app != null
++                && UserHandle.getAppId(app.uid) >= Process.FIRST_APPLICATION_UID
++                && !app.isInstantApp();
++    }
++
++    public static boolean canChange(Context context, ApplicationInfo app) {
++        return isEligible(app) && !context.getSystemService(UserManager.class).hasUserRestriction(
++                UserManager.DISALLOW_APPS_CONTROL, UserHandle.getUserHandleForUid(app.uid));
++    }
++
++    public static boolean applyChoice(Context context, ApplicationInfo app, boolean enabled) {
++        if (!canChange(context, app)) return false;
++        final Context userContext = context.createContextAsUser(
++                UserHandle.getUserHandleForUid(app.uid), 0);
++        final boolean previous = A6lBootloaderCompatPolicy.isEnabled(userContext, app.packageName);
++        if (!A6lBootloaderCompatPolicy.setEnabled(userContext, app.packageName, enabled)) return false;
++        try {
++            context.getSystemService(ActivityManager.class).forceStopPackageAsUser(
++                    app.packageName, UserHandle.getUserId(app.uid));
++            return true;
++        } catch (RuntimeException unavailable) {
++            A6lBootloaderCompatPolicy.setEnabled(userContext, app.packageName, previous);
++            return false;
++        }
++    }
++
++    @Override
++    public int getAvailabilityStatus() {
++        return isEligible(mAppEntry == null ? null : mAppEntry.info)
++                ? AVAILABLE : CONDITIONALLY_UNAVAILABLE;
++    }
++
++    private Context appUserContext() {
++        return mContext.createContextAsUser(
++                UserHandle.getUserHandleForUid(mAppEntry.info.uid), 0);
++    }
++
++    @Override
++    public void updateState(Preference preference) {
++        if (preference == null || !isAvailable()) return;
++        super.updateState(preference);
++        ((TwoStatePreference) preference).setChecked(A6lBootloaderCompatPolicy.isEnabled(
++                appUserContext(), mAppEntry.info.packageName));
++        preference.setEnabled(canChange(mContext, mAppEntry.info));
++    }
++
++    @Override
++    public boolean onPreferenceChange(Preference preference, Object value) {
++        return isAvailable() && value instanceof Boolean
++                && applyChoice(mContext, mAppEntry.info, (Boolean) value);
++    }
++}
+--- /dev/null
++++ b/res/values/a6l_bootloader_compat.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="a6l_bootloader_compat_title">Hide unlocked bootloader</string>
++    <string name="a6l_bootloader_compat_summary">May help apps that reject an unlocked phone. Stops this app when changed; reopen it to apply. Some apps may still refuse to run.</string>
++</resources>
+--- /dev/null
++++ b/res/values-fr/a6l_bootloader_compat.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="a6l_bootloader_compat_title">Masquer le déverrouillage du bootloader</string>
++    <string name="a6l_bootloader_compat_summary">Peut aider les applications qui refusent un téléphone déverrouillé. Arrête cette application lors du changement ; rouvrez-la pour appliquer. Certaines applications peuvent toujours refuser de fonctionner.</string>
++</resources>
+--- /dev/null
++++ b/src/com/android/settings/spa/app/appinfo/BootloaderCompatPreference.kt
+@@ -0,0 +1,51 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.settings.spa.app.appinfo
++
++import android.content.pm.ApplicationInfo
++import android.os.UserHandle
++import android.security.keystore.A6lBootloaderCompatPolicy
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.platform.LocalContext
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.compose.LifecycleEventEffect
++import com.android.settings.R
++import com.android.settings.applications.appinfo.BootloaderCompatPreferenceController
++import com.android.settingslib.spa.widget.preference.SwitchPreference
++import com.android.settingslib.spa.widget.preference.SwitchPreferenceModel
++
++@Composable
++fun BootloaderCompatPreference(app: ApplicationInfo) {
++    if (!BootloaderCompatPreferenceController.isEligible(app)) return
++    val context = LocalContext.current
++    val userContext = remember(context, app.uid) {
++        context.createContextAsUser(UserHandle.getUserHandleForUid(app.uid), 0)
++    }
++    var isChecked by remember(userContext, app.packageName) {
++        mutableStateOf(A6lBootloaderCompatPolicy.isEnabled(userContext, app.packageName))
++    }
++    var isChangeable by remember(context, app) {
++        mutableStateOf(BootloaderCompatPreferenceController.canChange(context, app))
++    }
++    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
++        isChecked = A6lBootloaderCompatPolicy.isEnabled(userContext, app.packageName)
++        isChangeable = BootloaderCompatPreferenceController.canChange(context, app)
++    }
++    SwitchPreference(object : SwitchPreferenceModel {
++        override val title = context.getString(R.string.a6l_bootloader_compat_title)
++        override val summary = { context.getString(R.string.a6l_bootloader_compat_summary) }
++        override val checked = { isChecked }
++        override val changeable = { isChangeable }
++        override val onCheckedChange: (Boolean) -> Unit = { enabled ->
++            if (BootloaderCompatPreferenceController.applyChoice(context, app, enabled)) {
++                isChecked = enabled
++            }
++        }
++    })
++}

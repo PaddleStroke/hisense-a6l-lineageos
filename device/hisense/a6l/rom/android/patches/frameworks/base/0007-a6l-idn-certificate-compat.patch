@@ -1,0 +1,392 @@
+--- a/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java
++++ b/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java
+@@ -210,7 +210,7 @@
+             caList = new Certificate[1];
+         }
+
+-        caList[0] = leaf;
++        caList[0] = android.security.keystore.A6lIdnCertificateCompat.wrap(leaf);
+
+         return caList;
+     }
+@@ -225,7 +225,8 @@
+
+         byte[] encodedCert = response.metadata.certificate;
+         if (encodedCert != null) {
+-            return toCertificate(encodedCert);
++            return android.security.keystore.A6lIdnCertificateCompat.wrap(
++                    toCertificate(encodedCert));
+         }
+
+         encodedCert = response.metadata.certificateChain;
+--- /dev/null
++++ b/keystore/java/android/security/keystore/A6lIdnCertificateCompat.java
+@@ -0,0 +1,46 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package android.security.keystore;
++
++import android.app.ActivityThread;
++
++import java.security.cert.CertificateEncodingException;
++import java.security.cert.X509Certificate;
++
++/**
++ * A6L opt-in compatibility for the observed certificate-content check.
++ *
++ * Only getEncoded() changes, in memory. Stored keys/certificates and actual boot
++ * state are untouched. This does not produce a newly signed certificate or
++ * trusted hardware attestation. Signature operations delegate to the original.
++ * @hide
++ */
++public final class A6lIdnCertificateCompat extends DelegatingX509Certificate {
++    private A6lIdnCertificateCompat(X509Certificate original) {
++        super(original);
++    }
++
++    /** Returns the original outside this device/package/signer scope. @hide */
++    public static X509Certificate wrap(X509Certificate original) {
++        if (original == null || original instanceof A6lIdnCertificateCompat || !eligible()) {
++            return original;
++        }
++        return new A6lIdnCertificateCompat(original);
++    }
++
++    private static boolean eligible() {
++        // No process-wide decision cache: a user can disable this while the app runs.
++        // A null application/package during zygote or pre-bind initialization is excluded.
++        return A6lBootloaderCompatPolicy.isEnabled(ActivityThread.currentApplication(),
++                ActivityThread.currentPackageName());
++    }
++
++    @Override
++    public byte[] getEncoded() throws CertificateEncodingException {
++        final byte[] original = super.getEncoded();
++        return eligible() ? A6lIdnAttestation.encodedCopy(original) : original;
++    }
++
++}
+--- /dev/null
++++ b/keystore/java/android/security/keystore/A6lIdnAttestation.java
+@@ -0,0 +1,216 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package android.security.keystore;
++
++/** Strict, bounded DER traversal for two observed attestation scalars. @hide */
++final class A6lIdnAttestation {
++    private static final byte[] OID = {
++            0x2b, 0x06, 0x01, 0x04, 0x01, (byte) 0xd6, 0x79, 0x02, 0x01, 0x11};
++
++    private A6lIdnAttestation() {}
++
++    static byte[] encodedCopy(byte[] original) {
++        if (original == null || original.length == 0 || original.length > 16384) return original;
++        try {
++            final Fields f = certificate(original);
++            if (!f.attested || f.version != 500 || f.level != 1
++                    || f.keyVersion != 500 || f.keyLevel != 1 || f.locked < 0
++                    || original[f.locked] != 0 || original[f.boot] != 2
++                    || f.boot != f.locked + 3) return original;
++            final byte[] copy = original.clone();
++            copy[f.locked] = (byte) 0xff;
++            copy[f.boot] = 0;
++            return copy;
++        } catch (BadDer malformed) {
++            return original;
++        }
++    }
++
++    private static final class BadDer extends RuntimeException {
++        BadDer() { super(null, null, false, false); }
++    }
++
++    private static final class Tlv {
++        int cls, tag, start, end;
++        boolean constructed;
++        void require(int c, int t, boolean cons) {
++            requireThat(cls == c && tag == t && constructed == cons);
++        }
++    }
++
++    private static final class Fields {
++        boolean attested;
++        int version, level, keyVersion, keyLevel;
++        int locked = -1, boot = -1;
++    }
++
++    private static void requireThat(boolean condition) {
++        if (!condition) throw new BadDer();
++    }
++
++    private static Tlv tlv(byte[] bytes, int end, int at) {
++        requireThat(at >= 0 && at < end && end <= bytes.length);
++        final Tlv out = new Tlv();
++        int v = bytes[at++] & 255;
++        out.cls = v >>> 6;
++        out.constructed = (v & 32) != 0;
++        int tag = v & 31;
++        if (tag == 31) {
++            tag = 0;
++            int count = 0;
++            do {
++                requireThat(at < end && ++count <= 4);
++                v = bytes[at++] & 255;
++                requireThat(!(count == 1 && v == 128));
++                tag = (tag << 7) | (v & 127);
++            } while ((v & 128) != 0);
++            requireThat(tag >= 31);
++        }
++        out.tag = tag;
++        requireThat(at < end);
++        v = bytes[at++] & 255;
++        int length = v;
++        if (v >= 128) {
++            int n = v & 127;
++            requireThat(n > 0 && n <= 3 && n <= end - at && bytes[at] != 0);
++            length = 0;
++            while (n-- > 0) length = (length << 8) | (bytes[at++] & 255);
++            requireThat(length >= 128);
++        }
++        requireThat(length <= end - at);
++        out.start = at;
++        out.end = at + length;
++        return out;
++    }
++
++    private static int number(byte[] b, Tlv v) {
++        requireThat(v.cls == 0 && !v.constructed && (v.tag == 2 || v.tag == 10));
++        int n = v.end - v.start;
++        requireThat(n > 0 && n <= 4 && (b[v.start] & 128) == 0);
++        requireThat(n == 1 || b[v.start] != 0 || (b[v.start + 1] & 128) != 0);
++        long value = 0;
++        for (int i = v.start; i < v.end; i++) value = (value << 8) | (b[i] & 255);
++        requireThat(value <= Integer.MAX_VALUE);
++        return (int) value;
++    }
++
++    private static void root(byte[] b, Tlv outer, Fields f) {
++        requireThat(f.locked < 0);
++        Tlv r = tlv(b, outer.end, outer.start);
++        r.require(0, 16, true);
++        requireThat(r.end == outer.end);
++        Tlv v = tlv(b, r.end, r.start);
++        v.require(0, 4, false); // Skip verifiedBootKey; never retain it.
++        v = tlv(b, r.end, v.end);
++        v.require(0, 1, false);
++        requireThat(v.end - v.start == 1 && (b[v.start] == 0 || b[v.start] == -1));
++        f.locked = v.start;
++        v = tlv(b, r.end, v.end);
++        v.require(0, 10, false);
++        requireThat(v.end - v.start == 1 && number(b, v) <= 3);
++        f.boot = v.start;
++        if (v.end < r.end) {
++            v = tlv(b, r.end, v.end);
++            v.require(0, 4, false); // Skip optional verifiedBootHash.
++        }
++        requireThat(v.end == r.end);
++    }
++
++    private static void auth(byte[] b, Tlv outer, Fields f) {
++        outer.require(0, 16, true);
++        int at = outer.start;
++        while (at < outer.end) {
++            Tlv v = tlv(b, outer.end, at);
++            requireThat(v.cls == 2 && v.constructed);
++            if (v.tag == 704) root(b, v, f);
++            at = v.end;
++        }
++        requireThat(at == outer.end);
++    }
++
++    private static void attestation(byte[] b, Tlv data, Fields f) {
++        requireThat(!f.attested);
++        Tlv seq = tlv(b, data.end, data.start);
++        seq.require(0, 16, true);
++        requireThat(seq.end == data.end);
++        int at = seq.start;
++        int[] values = new int[4];
++        for (int i = 0; i < values.length; i++) {
++            Tlv v = tlv(b, seq.end, at);
++            v.require(0, (i & 1) == 0 ? 2 : 10, false);
++            values[i] = number(b, v);
++            at = v.end;
++        }
++        f.version = values[0]; f.level = values[1];
++        f.keyVersion = values[2]; f.keyLevel = values[3];
++        requireThat(f.level <= 2 && f.keyLevel <= 2);
++        for (int i = 0; i < 2; i++) {
++            Tlv v = tlv(b, seq.end, at);
++            v.require(0, 4, false); // Skip challenge/uniqueId without retaining them.
++            at = v.end;
++        }
++        for (int i = 0; i < 2; i++) {
++            Tlv v = tlv(b, seq.end, at);
++            auth(b, v, f);
++            at = v.end;
++        }
++        requireThat(at == seq.end);
++        f.attested = true;
++    }
++
++    private static Fields certificate(byte[] b) {
++        Fields f = new Fields();
++        Tlv cert = tlv(b, b.length, 0);
++        cert.require(0, 16, true);
++        requireThat(cert.end == b.length);
++        Tlv tbs = tlv(b, cert.end, cert.start);
++        tbs.require(0, 16, true);
++        Tlv v = tlv(b, cert.end, tbs.end);
++        v.require(0, 16, true);
++        v = tlv(b, cert.end, v.end);
++        v.require(0, 3, false);
++        requireThat(v.end == cert.end);
++        int at = tbs.start;
++        v = tlv(b, tbs.end, at);
++        if (v.cls == 2 && v.tag == 0 && v.constructed) at = v.end;
++        // Skip serial, algorithm, issuer, validity, subject and SPKI.
++        for (int i = 0; i < 6; i++) {
++            v = tlv(b, tbs.end, at);
++            v.require(0, i == 0 ? 2 : 16, i != 0);
++            at = v.end;
++        }
++        while (at < tbs.end) {
++            v = tlv(b, tbs.end, at);
++            at = v.end;
++            if (v.cls == 2 && (v.tag == 1 || v.tag == 2) && !v.constructed) continue;
++            v.require(2, 3, true);
++            requireThat(at == tbs.end);
++            Tlv exts = tlv(b, v.end, v.start);
++            exts.require(0, 16, true);
++            requireThat(exts.end == v.end);
++            int p = exts.start;
++            while (p < exts.end) {
++                Tlv ext = tlv(b, exts.end, p);
++                ext.require(0, 16, true);
++                p = ext.end;
++                Tlv oid = tlv(b, ext.end, ext.start);
++                oid.require(0, 6, false);
++                Tlv data = tlv(b, ext.end, oid.end);
++                if (data.cls == 0 && data.tag == 1 && !data.constructed) {
++                    requireThat(data.end - data.start == 1 && b[data.start] == -1);
++                    data = tlv(b, ext.end, data.end);
++                }
++                data.require(0, 4, false);
++                requireThat(data.end == ext.end);
++                boolean match = oid.end - oid.start == OID.length;
++                for (int i = 0; match && i < OID.length; i++) {
++                    match = b[oid.start + i] == OID[i];
++                }
++                if (match) attestation(b, data, f);
++            }
++        }
++        return f;
++    }
++}
+--- /dev/null
++++ b/keystore/java/android/security/keystore/A6lBootloaderCompatPolicy.java
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package android.security.keystore;
++
++import android.content.Context;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.content.pm.Signature;
++import android.os.Build;
++import android.provider.Settings;
++
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++
++/**
++ * Per-user, signer-bound user choice for A6L certificate compatibility.
++ * @hide
++ */
++public final class A6lBootloaderCompatPolicy {
++    private static final String PREFIX = "a6l_bootloader_compat_";
++    private static final String DEFAULT_PACKAGE = "fr.laposte.idn";
++    private static final String DEFAULT_SIGNER =
++            "33f9b88a9f7b9329300f7e72e1a5970e8f7529d3b194eee3109f1b695c72e01e";
++
++    private A6lBootloaderCompatPolicy() {}
++
++    private static boolean validPackage(String name) {
++        return name != null && name.length() <= 255
++                && name.matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+");
++    }
++
++    /** Read only this package's choice in the supplied user's context. @hide */
++    public static boolean isEnabled(Context context, String packageName) {
++        if (!"a6l".equals(Build.DEVICE) || context == null || !validPackage(packageName)) {
++            return false;
++        }
++        try {
++            final String value = Settings.Secure.getString(context.getContentResolver(),
++                    PREFIX + packageName);
++            final String digest;
++            if (value == null && DEFAULT_PACKAGE.equals(packageName)) {
++                // Preserve the already working, original-signer La Poste configuration.
++                digest = DEFAULT_SIGNER;
++            } else if (value != null && value.startsWith("1:") && value.length() == 66) {
++                digest = value.substring(2);
++            } else {
++                return false;
++            }
++            final byte[] signer = decodeDigest(digest);
++            return signer != null && context.getPackageManager().hasSigningCertificate(
++                    packageName, signer, PackageManager.CERT_INPUT_SHA256);
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    /** Requires WRITE_SECURE_SETTINGS; binds enablement to the installed signer. @hide */
++    public static boolean setEnabled(Context context, String packageName, boolean enabled) {
++        if (!"a6l".equals(Build.DEVICE) || context == null || !validPackage(packageName)) {
++            return false;
++        }
++        try {
++            String value = "0"; // Explicit off also overrides the La Poste default.
++            if (enabled) {
++                final PackageInfo info = context.getPackageManager().getPackageInfo(packageName,
++                        PackageManager.GET_SIGNING_CERTIFICATES);
++                final Signature[] signers = info.signingInfo == null ? null
++                        : info.signingInfo.getApkContentsSigners();
++                if (signers == null || signers.length != 1) return false;
++                final byte[] digest = MessageDigest.getInstance("SHA-256")
++                        .digest(signers[0].toByteArray());
++                final StringBuilder hex = new StringBuilder(64);
++                for (byte b : digest) {
++                    hex.append(Character.forDigit((b >>> 4) & 15, 16));
++                    hex.append(Character.forDigit(b & 15, 16));
++                }
++                value = "1:" + hex;
++            }
++            return Settings.Secure.putString(context.getContentResolver(), PREFIX + packageName,
++                    value);
++        } catch (PackageManager.NameNotFoundException | NoSuchAlgorithmException
++                | RuntimeException unavailable) {
++            return false;
++        }
++    }
++
++    private static byte[] decodeDigest(String value) {
++        if (value.length() != 64) return null;
++        final byte[] result = new byte[32];
++        for (int i = 0; i < result.length; i++) {
++            final int hi = Character.digit(value.charAt(i * 2), 16);
++            final int lo = Character.digit(value.charAt(i * 2 + 1), 16);
++            if (hi < 0 || lo < 0) return null;
++            result[i] = (byte) ((hi << 4) | lo);
++        }
++        return result;
++    }
++}
