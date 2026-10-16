@@ -1,0 +1,281 @@
+From: A6L bring-up
+Subject: [PATCH] Input: edt-ft5x06 - A6L: FT8719 charger mode follows the external power supply
+
+touch-charger-20261016: with USB plugged in (laptop port, SDP 5 V) the FT8719 misses most touch-downs: it raises no
+interrupt at all (charger common-mode noise). FocalTech firmware has a charger mode for this: FTS_REG_CHARGER_MODE_EN
+(0x8b) = 1 while a charger is present. Follow the external power supplies with a power_supply notifier (any
+non-battery, non-device-scope supply online; pm660-charger on the A6L), write 0x8b on a change (logged once,
+"A6L_TOUCH charger mode 1/0") and again after every controller reset (LCD power-on, 0xff frame) and at probe; read back
+and retry. Online 0 must last a6l_chg_off_ms (1000) before 0 is written. a6l_charger=0 disables it (A/B).
+Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
+
+--- a/drivers/input/touchscreen/edt-ft5x06.c	2026-10-16 12:14:19.684657899 +0200
++++ b/drivers/input/touchscreen/edt-ft5x06.c	2026-10-16 12:14:19.689295309 +0200
+@@ -37,6 +37,8 @@
+ #include <linux/ktime.h>
+ #include <linux/of.h>
+ #include <linux/workqueue.h>
++#include <linux/notifier.h>
++#include <linux/power_supply.h>
+ #include <drm/drm_panel.h>
+ 
+ #define WORK_REGISTER_THRESHOLD		0x00
+@@ -170,9 +172,20 @@
+ 	unsigned int a6l_trace_left;
+ 	u8 a6l_last[63];
+ 	u8 a6l_off_frame[63];
++	/* A6L charger mode (touch-charger-20261016): FocalTech reg 0x8b follows the external power supply */
++	struct notifier_block a6l_psy_nb;
++	bool a6l_psy_registered;
++	struct delayed_work a6l_chg_work;
++	int a6l_chg;			/* external power online, as last logged: -1 not known yet, 0, 1 */
++	bool a6l_chg_applied;		/* value in the controller's 0x8b: 0 after every reset (LCD on, 0xff frame) */
++	bool a6l_chg_off_pending;	/* online 0 seen, waiting a6l_chg_off_ms before charger mode 0 */
++	unsigned long a6l_chg_off_since;
++	unsigned long a6l_chg_due;	/* no 0x8b write before this (controller firmware up after a reset) */
++	unsigned int a6l_chg_tries;
+ 	struct {
+ 		u32 lcd_on, lcd_off, frames, off_irqs, settle, replay, abnormal, reset, read_errors;
+ 		u32 lifted_lcd, prc_reads, prc_recovered, prc_lifted;
++		u32 chg_writes, chg_errors;
+ 	} a6l_st;
+ };
+ 
+@@ -376,6 +389,14 @@
+  *  - lifts slots missing from a frame (input_mt_drop_unused), drops implausible frames (vendor checks);
+  *  - point report check: a6l_prc_ms without an interrupt while contacts are down -> one read; new data is reported
+  *    (lost edge), unchanged data lifts every contact.
++ *  - charger mode (touch-charger-20261016): with USB plugged in, charger common-mode noise makes the controller miss
++ *    most touch-downs (no interrupt at all). FocalTech firmware has a charger mode for this, FTS_REG_CHARGER_MODE_EN
++ *    (0x8b) = 1 while a charger is present, 0 otherwise. A power_supply notifier follows the external supplies
++ *    (any non-battery, non-device-scope supply with online = 1, i.e. pm660-charger on the A6L); a change writes 0x8b
++ *    and is logged once ("A6L_TOUCH charger mode 1/0"). The controller loses the register with every reset, so 1 is
++ *    written again A6L_CHG_APPLY_MS after each LCD power-on and each 0xff (restart) frame, like the vendor
++ *    fts_ex_mode_recovery(); writes are read back and retried. Online 0 must last a6l_chg_off_ms before 0 is
++ *    written (the charger reports online 0 for a moment during USB host enumeration). a6l_charger=0: never written.
+  */
+ static bool a6l_tddi = true;
+ module_param(a6l_tddi, bool, 0444);
+@@ -392,6 +413,17 @@
+ static unsigned int a6l_trace_frames;
+ module_param(a6l_trace_frames, uint, 0644);
+ MODULE_PARM_DESC(a6l_trace_frames, "A6L: log the first N frames after each LCD power-on (0: off)");
++static bool a6l_charger = true;
++module_param(a6l_charger, bool, 0644);
++MODULE_PARM_DESC(a6l_charger, "A6L: FT8719 charger mode, reg 0x8b = 1 while external power is online (0: never written; takes effect at the next LCD on or charger change)");
++static unsigned int a6l_chg_off_ms = 1000;
++module_param(a6l_chg_off_ms, uint, 0644);
++MODULE_PARM_DESC(a6l_chg_off_ms, "A6L: external power must stay offline this long before charger mode 0");
++
++#define A6L_REG_CHARGER_MODE	0x8b	/* FocalTech FTS_REG_CHARGER_MODE_EN */
++#define A6L_CHG_APPLY_MS	200	/* after a controller reset, as the vendor fts_reset_proc(200) */
++#define A6L_CHG_RETRY_MS	50
++#define A6L_CHG_TRIES		6
+ 
+ static unsigned int edt_a6l_active(struct edt_ft5x06_ts_data *tsdata)
+ {
+@@ -448,6 +480,129 @@
+ 	       rdbuf[5] == 0xff && rdbuf[6] == 0xff;
+ }
+ 
++/* a6l_lock held. The controller was reset (LCD power-on, 0xff frame): its 0x8b is 0 again, write it after the reset */
++static void edt_a6l_chg_lost(struct edt_ft5x06_ts_data *tsdata)
++{
++	tsdata->a6l_chg_applied = false;
++	tsdata->a6l_chg_tries = 0;
++	tsdata->a6l_chg_due = jiffies + msecs_to_jiffies(A6L_CHG_APPLY_MS);
++	if (tsdata->a6l_chg == 1 && !READ_ONCE(tsdata->a6l_dying))
++		mod_delayed_work(system_wq, &tsdata->a6l_chg_work, msecs_to_jiffies(A6L_CHG_APPLY_MS));
++}
++
++/* power_supply_for_each_psy() callback: 1 (stops the walk) for an external supply that is online */
++static int edt_a6l_psy_online(struct power_supply *psy, void *data)
++{
++	union power_supply_propval val;
++
++	if (psy->desc->type == POWER_SUPPLY_TYPE_BATTERY)
++		return 0;
++	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_SCOPE, &val) && val.intval == POWER_SUPPLY_SCOPE_DEVICE)
++		return 0;
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val))
++		return 0;
++	return val.intval > 0;
++}
++
++static void edt_a6l_chg_work_fn(struct work_struct *work)
++{
++	struct edt_ft5x06_ts_data *t = container_of(to_delayed_work(work), struct edt_ft5x06_ts_data, a6l_chg_work);
++	struct device *dev = &t->client->dev;
++	unsigned long next = 0, off_end;
++	unsigned int val = 0;
++	bool online, want;
++	int error;
++
++	if (READ_ONCE(t->a6l_dying))
++		return;
++	online = power_supply_for_each_psy(NULL, edt_a6l_psy_online) > 0;	/* outside a6l_lock: may sleep */
++
++	mutex_lock(&t->a6l_lock);
++	if (online) {
++		t->a6l_chg_off_pending = false;
++	} else if (t->a6l_chg == 1) {
++		if (!t->a6l_chg_off_pending) {
++			t->a6l_chg_off_pending = true;
++			t->a6l_chg_off_since = jiffies;
++		}
++		off_end = t->a6l_chg_off_since + msecs_to_jiffies(a6l_chg_off_ms);
++		if (time_before(jiffies, off_end)) {
++			online = true;			/* not confirmed yet: keep the charger mode */
++			next = off_end - jiffies;
++		} else {
++			t->a6l_chg_off_pending = false;
++		}
++	}
++	if (t->a6l_chg != online) {
++		t->a6l_chg = online;
++		t->a6l_chg_tries = 0;
++		dev_info(dev, "A6L_TOUCH charger mode %d%s\n", online,
++			 !a6l_charger ? " (a6l_charger=0: not written)" :
++			 !t->a6l_lcd_on ? " (LCD off: written after the next LCD on)" : "");
++	}
++
++	want = a6l_charger && t->a6l_chg == 1;
++	if (want != t->a6l_chg_applied && t->a6l_lcd_on && !t->factory_mode && t->a6l_chg_tries < A6L_CHG_TRIES) {
++		if (time_before(jiffies, t->a6l_chg_due)) {
++			if (!next || t->a6l_chg_due - jiffies < next)
++				next = t->a6l_chg_due - jiffies;
++		} else {
++			error = regmap_write(t->regmap, A6L_REG_CHARGER_MODE, want);
++			if (!error)
++				error = regmap_read(t->regmap, A6L_REG_CHARGER_MODE, &val);
++			if (!error && val == want) {
++				t->a6l_chg_applied = want;
++				t->a6l_chg_tries = 0;
++				t->a6l_st.chg_writes++;
++			} else {
++				t->a6l_st.chg_errors++;
++				if (++t->a6l_chg_tries < A6L_CHG_TRIES) {
++					if (!next || msecs_to_jiffies(A6L_CHG_RETRY_MS) < next)
++						next = msecs_to_jiffies(A6L_CHG_RETRY_MS);
++				} else if (error) {
++					dev_warn(dev, "A6L_TOUCH charger mode %d: write failed (%d), retried at the next LCD on or change\n",
++						 want, error);
++				} else {
++					/* written without error, but 0x8b does not read back: keep it, do not rewrite it forever */
++					t->a6l_chg_applied = want;
++					dev_warn(dev, "A6L_TOUCH charger mode %d: 0x8b reads back 0x%02x\n", want, val);
++				}
++			}
++		}
++	}
++	if (next && !READ_ONCE(t->a6l_dying))
++		mod_delayed_work(system_wq, &t->a6l_chg_work, next);
++	mutex_unlock(&t->a6l_lock);
++}
++
++static int edt_a6l_psy_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct edt_ft5x06_ts_data *t = container_of(nb, struct edt_ft5x06_ts_data, a6l_psy_nb);
++	struct power_supply *psy = data;
++
++	/* battery (fuel gauge) updates are frequent and never change the external power state */
++	if (event != PSY_EVENT_PROP_CHANGED || !psy || psy->desc->type == POWER_SUPPLY_TYPE_BATTERY ||
++	    READ_ONCE(t->a6l_dying))
++		return NOTIFY_DONE;
++	mod_delayed_work(system_wq, &t->a6l_chg_work, 0);
++	return NOTIFY_OK;
++}
++
++/* probe: follow the external power supplies; the first run logs the initial state */
++static void edt_a6l_charger_start(struct edt_ft5x06_ts_data *tsdata)
++{
++	int ret;
++
++	tsdata->a6l_psy_nb.notifier_call = edt_a6l_psy_notify;
++	ret = power_supply_reg_notifier(&tsdata->a6l_psy_nb);
++	if (ret) {
++		dev_warn(&tsdata->client->dev, "A6L_TOUCH: no charger mode, power_supply notifier: %d\n", ret);
++		return;
++	}
++	tsdata->a6l_psy_registered = true;
++	mod_delayed_work(system_wq, &tsdata->a6l_chg_work, 0);
++}
++
+ enum edt_a6l_why { EDT_A6L_IRQ, EDT_A6L_KICK, EDT_A6L_PRC };
+ 
+ static void edt_a6l_handle(struct edt_ft5x06_ts_data *tsdata, enum edt_a6l_why why)
+@@ -515,6 +670,7 @@
+ 	if (edt_a6l_reset_state(tsdata, rdbuf)) {
+ 		tsdata->a6l_st.reset++;
+ 		tsdata->a6l_st.lifted_lcd += edt_a6l_lift_all(tsdata);
++		edt_a6l_chg_lost(tsdata);
+ 		goto unlock;
+ 	}
+ 	if (!edt_a6l_frame_ok(tsdata, rdbuf)) {
+@@ -586,6 +742,7 @@
+ 		 t->a6l_st.prc_reads, t->a6l_st.prc_recovered, t->a6l_st.prc_lifted);
+ 	if (!READ_ONCE(t->a6l_dying))
+ 		mod_delayed_work(system_wq, &t->a6l_work, msecs_to_jiffies(a6l_settle_ms + 10));
++	edt_a6l_chg_lost(t);
+ 	mutex_unlock(&t->a6l_lock);
+ 	return 0;
+ }
+@@ -598,6 +755,7 @@
+ 	mutex_lock(&t->a6l_lock);
+ 	t->a6l_lcd_on = false;
+ 	t->a6l_kick = false;
++	t->a6l_chg_applied = false;	/* the touch half goes down with the LCD */
+ 	n = edt_a6l_lift_all(t);
+ 	t->a6l_st.lifted_lcd += n;
+ 	t->a6l_st.lcd_off++;
+@@ -700,11 +858,14 @@
+ 	struct edt_ft5x06_ts_data *tsdata = arg;
+ 
+ 	WRITE_ONCE(tsdata->a6l_dying, true);
++	if (tsdata->a6l_psy_registered)
++		power_supply_unreg_notifier(&tsdata->a6l_psy_nb);
+ 	cancel_delayed_work_sync(&tsdata->a6l_follow_work);
+ 	if (tsdata->a6l_following)
+ 		drm_panel_remove_follower(&tsdata->a6l_follower);	/* no callback after this */
+ 	synchronize_irq(tsdata->client->irq);			/* a running handler finished; new ones see a6l_dying */
+ 	cancel_delayed_work_sync(&tsdata->a6l_work);
++	cancel_delayed_work_sync(&tsdata->a6l_chg_work);
+ }
+ 
+ static void edt_a6l_init(struct edt_ft5x06_ts_data *tsdata)
+@@ -712,8 +873,11 @@
+ 	mutex_init(&tsdata->a6l_lock);
+ 	INIT_DELAYED_WORK(&tsdata->a6l_work, edt_a6l_work_fn);
+ 	INIT_DELAYED_WORK(&tsdata->a6l_follow_work, edt_a6l_follow_work_fn);
++	INIT_DELAYED_WORK(&tsdata->a6l_chg_work, edt_a6l_chg_work_fn);
+ 	tsdata->a6l_lcd_on = true;
+ 	tsdata->a6l_last_frame = jiffies;
++	tsdata->a6l_chg = -1;
++	tsdata->a6l_chg_due = jiffies;
+ 	tsdata->a6l = true;
+ }
+ 
+@@ -965,12 +1129,13 @@
+ 		return sysfs_emit(buf, "a6l=0\n");
+ 	mutex_lock(&t->a6l_lock);
+ 	len = sysfs_emit(buf,
+-			 "a6l=1 follow=%d lcd=%d active=%u since_frame_ms=%u lcd_on=%u lcd_off=%u frames=%u off_irqs=%u settle=%u replay=%u abnormal=%u reset=%u read_errors=%u lifted_lcd=%u prc_reads=%u prc_recovered=%u prc_lifted=%u\n",
++			 "a6l=1 follow=%d lcd=%d active=%u since_frame_ms=%u lcd_on=%u lcd_off=%u frames=%u off_irqs=%u settle=%u replay=%u abnormal=%u reset=%u read_errors=%u lifted_lcd=%u prc_reads=%u prc_recovered=%u prc_lifted=%u chg=%d chg_applied=%d chg_writes=%u chg_errors=%u\n",
+ 			 t->a6l_following, t->a6l_lcd_on, edt_a6l_active(t),
+ 			 jiffies_to_msecs(jiffies - t->a6l_last_frame), t->a6l_st.lcd_on, t->a6l_st.lcd_off,
+ 			 t->a6l_st.frames, t->a6l_st.off_irqs, t->a6l_st.settle, t->a6l_st.replay,
+ 			 t->a6l_st.abnormal, t->a6l_st.reset, t->a6l_st.read_errors, t->a6l_st.lifted_lcd,
+-			 t->a6l_st.prc_reads, t->a6l_st.prc_recovered, t->a6l_st.prc_lifted);
++			 t->a6l_st.prc_reads, t->a6l_st.prc_recovered, t->a6l_st.prc_lifted,
++			 t->a6l_chg, t->a6l_chg_applied, t->a6l_st.chg_writes, t->a6l_st.chg_errors);
+ 	mutex_unlock(&t->a6l_lock);
+ 	return len;
+ }
+@@ -1757,6 +1922,7 @@
+ 			return error;
+ 		edt_a6l_add_panel_property(tsdata);
+ 		edt_a6l_follow(tsdata);
++		edt_a6l_charger_start(tsdata);
+ 	}
+ 
+ 	edt_ft5x06_ts_prepare_debugfs(tsdata);
