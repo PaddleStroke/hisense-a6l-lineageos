@@ -199,8 +199,8 @@ It was calibrated against the r3 intermediates: a regenerated `vendor_sepolicy.c
      - userdebug: `adb root; adb shell 'sqlite3 /data/data/com.google.android.gsf/databases/gservices.db "select value from main where name=\"android_id\""'`.
      - user build: no root and no sqlite3, so use a "Device ID" app (it shows the GSF ID) or `adb shell content query --uri content://com.google.android.gsf.gservices --where "name='android_id'"` (may need a permission shell does not have).
   3. Go to `https://www.google.com/android/uncertified`, sign in with the Google account, and paste the ID. The page takes the decimal ID; a GSF app shows both forms. There is a limit of **100 registered IDs per account**.
-  4. Clear data of Google Play Store and Google Play services (and GSF), wait up to several minutes, reboot, then sign in.
-  5. **Every factory reset or new install produces a new GSF ID**, which must be registered again.
+  4. **Correction, 15 October:** preserve GSF and Google Play services data while diagnosing registration. Clearing them can replace the identity being registered. Check the current registration/check-in state first; do not use a blanket data reset as the routine repair.
+  5. A factory reset or clearing identity data can produce a new ID and require registration again. A keep-data ROM update does not by itself prove that the ID changed. On the installed Android17 Google stack, ordinary ID apps can receive null from the public Gservices provider; that is not proof the authoritative check-in ID is missing.
 - **Props:** keep the honest fingerprint, `Hisense/lineage_gsi_a6l/a6l:17/<build id>/<incr>:user/release-keys` after signing. **Do not spoof another device's fingerprint** (misrepresentation, and it breaks attestation consistency anyway). `ro.product.*` = Hisense/A6L is already set. Release builds must be `user` + `release-keys`. `ro.adb.secure=1` comes with user builds.
 - **Play Integrity limits:**
   - Unlocked bootloader (ORANGE) plus software KeyMint means no hardware key attestation, so **`MEETS_STRONG_INTEGRITY` is impossible**.

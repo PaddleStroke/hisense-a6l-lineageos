@@ -5,11 +5,11 @@ a rear 720x1440 e-ink panel. It is built on a mainline-based Linux 7.2 kernel, M
 for the cameras and an A6L-specific e-ink stack (mirror, LCD/e-ink switching, lock-screen clock).
 
 This repository holds the device tree, kernel patches and device-tree overlays, the flashing
-tools and the dated engineering notes. An experimental **user build** is available in [Releases](https://github.com/PaddleStroke/hisense-a6l-lineageos/releases)). See [Installation](#4-installation) before you plan anything.
+tools and the dated engineering notes. An experimental **user build** is available in [Releases](https://github.com/PaddleStroke/hisense-a6l-lineageos/releases). See [Installation](#4-installation) before you plan anything.
 
 ## 1. Status
 
-The maintained checklist is [docs/port-status.md](docs/port-status.md). In short (13 Oct 2026):
+The maintained checklist is [docs/port-status.md](docs/port-status.md). As of 16 Oct 2026:
 
 **Works** (checked on the phone):
 - boot and restart; SELinux **enforcing**;
@@ -21,7 +21,6 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). In short
 - speaker, earpiece, wired headset, microphone;
 - Wi-Fi, Bluetooth, GNSS, sensors;
 - charging and battery status, thermal mitigation;
-- Google apps and the Play Store.
 
 **Partial:**
 - Mobile data, calls and SMS work. **VoLTE does not**: the tested carrier (Orange France) refuses Hisense devices on
@@ -30,12 +29,16 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). In short
 - The release ("user") build works, with known bugs. See [4.4](#44-user-release-build-vs-userdebug-build).
 
 **Not working / open:**
+- **Google Play currently blocks access** with an uncertified-device warning. Registration and an original-ROM comparison have not resolved it; see [current investigation](docs/laposte-change-audit-20261016.md).
+- Intermittent missed or slow touches after first wake/long idle remain under investigation.
 - **Stability.** Occasional hard resets and freezes under heavy load were seen on several days. The cause is unknown.
 - **No /data encryption.** /data is plain ext4 (no FBE). Anyone holding the phone can read it.
 - **Apps that require an unmodified, certified device** may refuse to run: banking, identity, some DRM apps. The
   bootloader is unlocked (`verifiedbootstate=orange`), there is an option to hide the unlocked bootloader to some apps. You can toggle it in App info.
 - adb drops at every suspend (USB is not kept alive while asleep).
 - No fingerprint reader support, no Widevine DRM, no Vulkan. The Wi-Fi MAC address is random at every boot.
+
+La Poste’s original Identité Numérique app passed activation and account use with the [per-app compatibility option](docs/per-app-bootloader-compat-20261015.md). This does not provide Google certification or guarantee other apps will accept the device.
 
 ## 2. Warnings
 

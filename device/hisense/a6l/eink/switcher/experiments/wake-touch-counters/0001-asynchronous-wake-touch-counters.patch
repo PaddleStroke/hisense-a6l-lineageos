@@ -1,0 +1,110 @@
+diff --git a/native/a6l_dualux.c b/native/a6l_dualux.c
+index 0c2ea93..99f8dc1 100644
+--- a/native/a6l_dualux.c
++++ b/native/a6l_dualux.c
+@@ -57,6 +57,7 @@
+ #endif
+ #ifdef A6L_ANDROID_LOG
+ #include <android/log.h>
++#include <pthread.h>
+ #endif
+
+ #define KEY_EINK 616
+@@ -162,6 +163,71 @@ static void find_lcd_dpms(void) {	/* DRM connector whose mode list has 1080x2340
+         if (rd_str(p, m, sizeof m) > 0 && strstr(m, "1080x2340")) { snprintf(lcd_dpms, sizeof lcd_dpms, "/sys/class/drm/%s/dpms", e->d_name); break; } }
+     closedir(dir); if (lcd_dpms[0]) LOG("LCD on/off from %s", lcd_dpms); else { static int w; if (!w++) LOG("WARN no LCD connector with 1080x2340 in /sys/class/drm: using vendor.eink.state"); }
+ }
++/* Scalar-only wake snapshots. Reads run outside the power-key loop: a stuck
++ * I2C driver must never stall key handling. No coordinates or key values here. */
++#ifdef A6L_ANDROID_LOG
++static pthread_mutex_t touch_diag_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t touch_diag_cond = PTHREAD_COND_INITIALIZER;
++static unsigned touch_diag_generation;
++static int touch_diag_awake, touch_diag_started;
++static void *touch_diag_worker(void *unused) {
++    (void)unused;
++    unsigned seen = 0;
++    for (;;) {
++        pthread_mutex_lock(&touch_diag_mutex);
++        while (seen == touch_diag_generation)
++            pthread_cond_wait(&touch_diag_cond, &touch_diag_mutex);
++        seen = touch_diag_generation;
++        int awake = touch_diag_awake;
++        pthread_mutex_unlock(&touch_diag_mutex);
++        if (!awake) continue;
++        const long delay_ms[] = {100, 400, 1500};
++        for (unsigned i = 0; i < sizeof(delay_ms) / sizeof(delay_ms[0]); ++i) {
++            struct timespec delay = {delay_ms[i] / 1000, (delay_ms[i] % 1000) * 1000000};
++            while (nanosleep(&delay, &delay) && errno == EINTR) {}
++            pthread_mutex_lock(&touch_diag_mutex);
++            int current = touch_diag_awake && seen == touch_diag_generation;
++            pthread_mutex_unlock(&touch_diag_mutex);
++            if (!current) break;
++            char value[512];
++            int n = rd_str("/sys/bus/i2c/devices/1-0038/a6l_stats", value, sizeof value), error = errno;
++            if (n > 0 && !strncmp(value, "a6l=", 4) &&
++                strspn(value, "abcdefghijklmnopqrstuvwxyz_0123456789= ") == strlen(value))
++                LOG("wake touch counters sample=%u generation=%u %s", i + 1, seen, value);
++            else
++                LOG("wake touch counters unavailable sample=%u generation=%u errno=%d", i + 1, seen, n > 0 ? EINVAL : error);
++        }
++    }
++    return NULL;
++}
++static void touch_diag_init(void) {
++    pthread_t thread;
++    /* The existing watchdog/control handlers must stay on the main thread. */
++    sigset_t blocked, previous;
++    sigemptyset(&blocked);
++    sigaddset(&blocked, SIGALRM);
++    sigaddset(&blocked, SIGINT);
++    sigaddset(&blocked, SIGTERM);
++    int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
++    if (error) { LOG("WARN wake touch counter signal setup errno=%d", error); return; }
++    error = pthread_create(&thread, NULL, touch_diag_worker, NULL);
++    pthread_sigmask(SIG_SETMASK, &previous, NULL);
++    if (!error) { pthread_detach(thread); touch_diag_started = 1; }
++    else LOG("WARN wake touch counter worker unavailable errno=%d", error);
++}
++static void touch_diag_notify(int awake) {
++    if (!touch_diag_started) return;
++    pthread_mutex_lock(&touch_diag_mutex);
++    touch_diag_awake = awake;
++    ++touch_diag_generation;
++    pthread_cond_signal(&touch_diag_cond);
++    pthread_mutex_unlock(&touch_diag_mutex);
++}
++#else
++static void touch_diag_init(void) {}
++static void touch_diag_notify(int awake) { (void)awake; }
++#endif
++
+ static int read_awake(void) {
+     char v[64];
+     if (awake_file) return rd_str(awake_file, v, sizeof v) > 0 && (!strcmp(v, "On") || !strcmp(v, "1"));
+@@ -503,6 +569,8 @@ int main(int argc, char **argv) {
+     prop_set(P_PREPARE, "");
+     publish(); enforce_backlight(); apply_grabs(); enforce_frontlight();
+     LOG("start: screen=%s awake=%d eink_key=%s power_long=%d ms fl=%s uinput=%s", dx_state_name(&S), S.awake, S.cfg.ekey_in_eink ? "clear" : "sleep", S.cfg.power_long_ms, fl_dir[0] ? fl_dir : "none", S.no_inject ? "NO (power key left to Android)" : "yes");
++    touch_diag_init();
++    touch_diag_notify(S.awake && S.screen == DX_LCD);
+     double t0 = now(), next_slow = 0, next_scan = now() + 5;
+     while (!stop && (!exit_after || now() - t0 < exit_after)) {
+         wd_heartbeat();	/* r5 pass2 F20: a hung loop must not keep the power key grabbed (0016: suspend-aware) */
+@@ -520,6 +588,7 @@ int main(int argc, char **argv) {
+              * eink-round5: 3 s (einklock polls every 250 ms, then holds its own lock through its 0.8 s entry delay); the rc
+              * now grants CAP_BLOCK_SUSPEND: until then this write was EPERM and Android suspended ~0.1-0.7 s after the
+              * screen went off (as soon as the mirror's "power off" released a6l_epdd_crtc), before the lock picture. */
++            touch_diag_notify(aw && S.screen == DX_LCD);
+             reader_last_act = t;	/* eink-round11 */
+             if (aw && reader_armed) { if (reader_key) reader_inject_at = t + 0.15; reader_set(0, reader_key ? "awake: page turn in 0.15 s" : "woken by another key"); }
+             if (!aw && S.screen == DX_EINK && prop_int("persist.sys.a6l.eink.lock", 1) && !reader_armed) {
+@@ -536,7 +605,7 @@ int main(int argc, char **argv) {
+             if (aw && S.appearance_hold == 1 && appearance_deadline < now() + 3.0) { appearance_deadline = now() + 3.0; LOG("appearance %s: deadline restarted at wake-up", appearance_req); } }
+         char rq[96]; if (prop_get(P_REQ, rq, sizeof rq) > 0 && strcmp(rq, req_last)) { snprintf(req_last, sizeof req_last, "%s", rq);
+             const char *cmd = strchr(rq, ' '); cmd = cmd ? cmd + 1 : rq; o = dx_request(&S, cmd); handle(&o, "request"); }
+-        { static int last_screen = -1; if (S.screen != last_screen) { last_screen = S.screen; reader_last_act = t; } }	/* eink-round11 */
++        { static int last_screen = -1; if (S.screen != last_screen) { last_screen = S.screen; reader_last_act = t; touch_diag_notify(S.awake && S.screen == DX_LCD); } }	/* eink-round11 */
+         appearance_tick(); enforce_backlight(); enforce_frontlight();
+         reader_tick(t);
+         if (t >= next_slow) { next_slow = t + 1; read_cfg(); }

@@ -1,0 +1,14 @@
+--- a/app/src/main/java/org/lineageos/jelly/webview/WebClient.kt
++++ b/app/src/main/java/org/lineageos/jelly/webview/WebClient.kt
+@@ -88,7 +88,10 @@
+             if (!webViewExt.isIncognito
+                 && needsLookup
+                 && startActivityForUrl(view, url)
+-                && !request.isRedirect
++                // An app-only redirect has already been delivered to its handler.
++                // Do not let WebView also load it and show ERR_UNKNOWN_URL_SCHEME.
++                && (!request.isRedirect
++                    || !UrlUtils.ACCEPTED_URI_SCHEMA.matcher(url).matches())
+             ) {
+                 return true
+             } else if (webViewExt.requestHeaders.isNotEmpty()) {

@@ -1,20 +1,32 @@
 # A6L port checklist
 
-## Current status — 13 Oct 2026 (project paused)
+## Current status — 16 Oct 2026
 
-**Builds:**
-- **Round 29b, userdebug.** The recommended development ROM. Boot 9f96cd55 (SELinux **enforcing**), dtbo 69251122, vendor 4f7e6654, system 83226f56 (round 23). Laptop kit `rom-r7c-round29b-20261006`.
-- **User/release-keys build.** Installed on the spare on 13 Oct. Boot 9f96cd55, vendor 339693b6, system d7ed7fdf. Kit `rom-r7c-user-20261013`. The way back is the wipe kit `rom-r7c-round29b-rewipe-20261013`.
-- Builds and audits live in `firmware/extracted/pm-logging-20261005/` (`build-round29-image.py`, `audit-round29-vendor.py`, `stage-round4-kit.py`) and `firmware/extracted/user-build-20261012/` (`build-user.sh`, `wipe-mode/`).
-- Full history: `docs/handoff-20261005-claude.md`. Upstreaming notes: `docs/upstreaming.md`.
+Latest signed user ROM restored and verified on the spare: boot ed338859,
+system 4a2753bb, vendor 00e7eb2c, DTBO 69251122; corrected Settings d5c04705
+is a platform-signed system-app update. API37/user/release-keys/orange/Enforcing.
+See [current handoff](handoff-20261005-claude.md) for exact hashes and installers.
 
-**Why the user build was made, and the result:** the user build was meant to run La Poste "L'Identité Numérique" (`fr.laposte.idn`). It still refuses the device. Its protection library crashes the app on purpose at launch. Ruled out:
-- USB debugging;
-- root (none on the user build);
-- the build type (user/release-keys);
-- the device identity (Hisense/A6L).
+La Poste's original app passed activation/SMS/login and the owner's INPI filing
+with permanent per-app compatibility. App info has the optional switch; other
+apps default off. This does not provide Google certification or signed hardware
+attestation. See [feature details](per-app-bootloader-compat-20261015.md).
 
-The remaining signals are the unlocked bootloader (`ro.boot.verifiedbootstate=orange`), the hardware attestation and the lack of Google certification. They are not addressed on purpose, because addressing them would mean spoofing an integrity check. The bootloader cannot be relocked with non-Hisense-signed images.
+**Google Play currently blocks access.** Registered IDs were verified, resets
+and normal check-ins did not resolve it, and a clean original signed-ROM
+comparison also remained blocked with Google data/versions held stable. Latest
+working ROM is restored; the owner reports continued failure after attempting
+Google sign-in. Cause unknown. Stop blind resets/registrations; see
+[change audit](laposte-change-audit-20261016.md).
+
+The common-init quiet-console wake fix is installed. Intermittent first-wake or
+long-idle touch/wake issues are unresolved. The optional counter diagnostic is
+prepared but not installed; browser redirect work is also prepared only. Both
+are parked outside automatic build paths.
+
+The table retains the 13 October broad hardware acceptance baseline except for
+these updated open items. Earlier development builds and full history are in
+the [archive](archive/handoff-20261005-20261016-history.md).
 
 Legend: **OK** = verified on the phone (by Pierre where noted) · **PARTIAL** = works with known gaps · **UNTESTED** = built in,
 not yet exercised · **OPEN** = not working / not started.
@@ -22,7 +34,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Area | Status | Evidence / notes | Next |
 |---|---|---|---|
 | Boot, restart | OK | Restart from Android works under enforcing (13 Oct, back in 45 s). | The first boot after the user wipe landed in the diagnostic recovery once; it was left with a sysrq reboot. The wipe flow should end with a reboot, not a power-off. |
-| LCD display, touch, GPU | OK | — | — |
+| LCD display, touch, GPU | PARTIAL | Normal awake UI works; intermittent missed/slow first-wake touches reported. | Long-idle/first-wake diagnosis; optional counter patch remains uninstalled. |
 | E-ink mirror, LCD<->e-ink switch, e-ink key wake, lock clock | OK (Pierre, 29b enforcing) | Enforcing needed the mirror rule `gpu_device:dir search` (round 29b) and `hal_graphics_composer_default:fd use` (in the tree and the user build). TPS65185 latched-UVLO fix: tps65185.ko 0cc74f3b (round 29+), see `firmware/extracted/eink-tps-20261013`. | — |
 | CPU frequency (CPRh + OSM) | OK | Both clusters reach the top frequency (1843/2208 MHz). | Closed-loop CPR. |
 | CPU idle / suspend power | PARTIAL | Overnight drain on 12-13 Oct was 349 mA: the gold cluster busy-looped in s2idle on PSCI states the TZ rejects. Fix F1: `init.a6l.cpuidle.rc` (WFI + CPU power collapse only, `persist.vendor.a6l.cpuidle.pc_only=1`, round 29+). Live test: CLOCK_MONOTONIC frozen 93 % of the time while screen off. See `firmware/extracted/battery-20261012/README.md`. | Measure an unplugged overnight run (`measure/a6l-pm-log.sh`). Phase 2: L2 power collapse via DT (`dt-psci-idle/`). mdss_ahb fix. |
@@ -36,7 +48,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Thermal | OK | Skin mitigation in the thermal HAL (round 28). | Charging skin budget in the guard. |
 | SELinux | **OK, enforcing** (13 Oct) | Feature pass on 29b enforcing: camera ×3, video, Gallery/YouTube, BT, Wi-Fi, e-ink, restart. Remaining denials are AOSP/GMS noise. | — |
 | User build (release keys) | PARTIAL | Builds, signs and audits; the wipe install works. | **Bug:** USB debugging is ON by default (`persist.sys.usb.config=adb` is set at runtime; the images do not set it; source not found yet). First-boot setup with USB plugged in: Google "Copy apps & data" crashes (`UsbD2dMigrateService` NPE) and loops the wizard; unplug USB during setup. |
-| Google apps / Play Store | OK | Maps installs (GLES property, round 24). | — |
+| Google apps / Play Store | OPEN | Store blocks access with UncertifiedDeviceActivity, including original-ROM comparison. | Investigate retained/backend compliance state and Google updates; preserve registered ID/data. |
 | **Stability** | **OPEN** | SMPL resets under load on 9 Oct and 12 Oct, with no BCL/LMh current limiting. On 13 Oct, on the user build, two hard resets (`powerup_reason=HRST`, FSCK at next boot) during heavy use: an app crash loop, and the Play Store. The user build keeps no kernel log, so the cause is unknown. Round 29b was not soak-tested. | Soak 29b (userdebug keeps kmsg in /data via a6l_bootlog_data). Ramoops/pstore. BCL register path. |
 | USB while asleep | OPEN | adb drops at every suspend (dwc3 not kept in L2). | Keep the link in L2 like stock. |
 | /data encryption | OPEN | /data is plain ext4 (no FBE/metadata encryption). | — |
