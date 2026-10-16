@@ -6,24 +6,26 @@ This supersedes the overlapping daily updates. The complete earlier record is
 
 ## Current phone and installed build
 
-Wake diagnostics remain installed (boot890a0afc/vendor0327f57e,
-runtime boot5bdec573-53a9-4314-8960-21d7b7647060). The owner confirmed that
-the captured two-press sequence was due to debug configuration. Stay Awake=15
-left Android awake behind zero-brightness DIM; first Power slept, second woke.
-Both interrupts worked. Stay Awake is now persistently0, read back.
-The three-float brightness candidate was cancelled and **never installed**;
+**Diagnostic cleanup completed and verified on 16 October at20:36UTC.**
+Normal booted338859/vendor4ddfbd57 are restored; the temporary PMIC counters
+and diagnostic dualux worker are removed. Charger-mode touch a5cf9191 is retained.
+Guarded updater readback passed, protected-region hashes unchanged, no wipe and
+no partition snapshots. System/DTBO were unchanged and skipped. Android completed
+boot as API37/user/release-keys/orange/debuggable0/Enforcing; Stay Awake remains0.
+No collector, app tester, updater or reboot is pending.
+
+The owner confirmed that the captured two-press sequence was a debug-configuration
+effect: Stay Awake=15 left Android awake behind zero-brightness DIM. First Power
+slept, second woke; both interrupts worked. Automatic sleep was restored.
+The extra three-float brightness candidate was cancelled and **never installed**;
 its production source changes were withdrawn. Do not flash the DIM candidate.
-Restore normal booted338859/vendor4ddfbd57 with the verified
-`rom-r7c-wake-power-diag-revert-20261016` kit when USB is available. This retains
-touch a5cf9191, apps and data. Latest check found no USB device; no collector,
-flash or reboot is running. The normal hashes below are the restore target.
-See [wake investigation](wake-two-press-20261016.md).
+See [wake investigation](wake-two-press-20261016.md) for receipts and history.
 
 Spare A6L only: Android serial `1e529013`, recovery `HLTE730T-PROBE`, laptop USB
 port 3-2. The main phone `3c99e8` must not be touched. Latest verified boot:
-`2ad6ecdd-e80d-4e71-98a5-4f3a0e557774`, Android boot completed after the touch update;
+`4162e831-d05a-4234-b147-2c2b052f810c`, Android boot completed after diagnostic removal;
 USB-connected touch and touch after owner-reported 20-minute sleep passed.
-Wake needed two Power presses; USB returned and boot ID was unchanged.
+Earlier two-press behavior was explained by debug Stay Awake; the captured trace showed healthy Power events.
 
 The latest working signed **user/release-keys**, API37, SELinux **Enforcing** ROM
 was restored on 16 October after a controlled original-ROM comparison. Actual
@@ -55,13 +57,13 @@ Source patch0005 includes the correction for rebuilding it into a later image.
   account/registration state rather than restarting the earlier reset loop.
 - Owner confirms USB unplug restores touch. Reviewed charger-mode candidate is
   **installed and booted** on 16 October; USB touch and post-sleep touch passed.
-  Waking still needed two Power presses. All80 host checks and 97 ABI imports pass; vendor4ddfbd57 changes only edt-ft5x06.ko. Live stats
+  The two-press report was subsequently explained by debug configuration. All80 host checks and 97 ABI imports pass; vendor4ddfbd57 changes only edt-ft5x06.ko. Live stats
   are denied to release shell; the later diagnostic worker verified charger-mode
   readback and wake reapplication (chg1/applied1/writes2/errors0). See
   [integration/frequency findings](touch-charger-integration-20261016.md).
 - Quiet-console handling was moved into common init so user builds retain the
-  measured wake-delay fix. Intermittent missed/slow first-wake touches remain
-  unresolved; one short wake test passed, long-idle acceptance is missing.
+  measured wake-delay fix. USB-connected touch and post-sleep touch passed the
+  owner tests; broader intermittent-touch acceptance remains limited to those tests.
 - Cameras, hardware video, audio/mic/calls, e-ink, CPU scaling and other port
   features had the 13 October enforcing acceptance pass. Image quality, idle
   power and historical hard resets still have open items in
@@ -156,7 +158,8 @@ is plugged can enter the charging-mode trap and erase crash records. Recovery
 back to Android: `adb -s HLTE730T-PROBE shell 'echo b > /proc/sysrq-trigger'`.
 Laptop adb needs standard `install -r`; it does not support --no-incremental.
 Shell cannot read `/proc/sys/kernel/printk` under this release policy; do not
-loosen policy just to inspect it. Existing stay-awake setting15 was preserved.
+loosen policy just to inspect it. At that earlier stage Stay Awake15 was preserved;
+it was later identified as the two-press trigger and reset to0.
 
 Local detailed receipts/scripts are in
 `firmware/extracted/wake-google-20261015/` (ignored, not shipped), with copies on
@@ -182,7 +185,8 @@ passed. Revert kit `rom-r7c-touch-charger-revert-20261016` remains available.
 Android booted; owner reports reliable USB-connected taps/swipes. Lock/wake
 test: owner left it asleep approximately 20 minutes, needed two Power presses
 to wake, then touch worked correctly. USB returned, same boot ID confirmed.
-Two-press wake remains open. No Google/app data was changed.
+The later captured two-press report was explained by debug Stay Awake; see the
+current status above. No Google/app data was changed.
 Module a5cf9191 / vendor4ddfbd57 pairs with current booted338859 and retains all
 other installed bits. No full Android rebuild/stale r5 modules were used. The
 reviewed patch no longer reports a mismatching register read as applied.

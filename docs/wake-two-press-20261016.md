@@ -11,9 +11,10 @@ This closes the captured two-press report as a debugging-configuration effect;
 no lost Power event or kernel wake failure was found. The targeted three-float
 brightness candidate was **cancelled, never installed**, and its production
 source changes withdrawn. Historical build details below are not deployment instructions.
-Temporary diagnostics remain installed until USB returns. Restore only the normal
-kernel/logger with `rom-r7c-wake-power-diag-revert-20261016`; retain the touch fix.
-The latest laptop check saw no USB device. No collector or updater is running.
+**Cleanup is complete:** `rom-r7c-wake-power-diag-revert-20261016` restored
+normal booted338859/vendor4ddfbd57 with the touch fix retained. Readback and
+protected-region checks passed. Android completed boot at20:36UTC; Stay Awake0.
+No collector or updater is running. See the final cleanup receipt below.
 Details and exact failed-capture timeline are below. Earlier uncertainty in this
 document records the investigation before that decisive sample.
 
@@ -179,14 +180,19 @@ default to -2; DIM actually defaults to 0.05 and minimum subtraction to 0.04.
 Evidence: laptop/local ignored `failed-first-wake-20261016T153105Z.json`,
 `after-two-press-display-state.json`, `restore-normal-auto-sleep.json`.
 
-## Targeted correction and prepared final installer
+## Automatic-sleep correction and cancelled brightness experiment
 
 The immediate persistent correction is applied: `stay_on_while_plugged_in=0`.
 This removes the old debugging setting and restores the owner's normal 60-second
 automatic sleep. A normal first-press wake after this change is pending owner
 confirmation; do not silently re-enable Stay Awake during the acceptance test.
 
-Three float resources are corrected in the maintained A6L framework overlay:
+The following brightness experiment was built before the owner clarified the debug
+configuration, then **cancelled without installation**. The three resources were
+removed again from production source (commit30cb366). Retain this section only
+as historical build evidence; do not deploy its kits.
+
+The experiment changed three float resources:
 
 - minimum brightness 0.000006;
 - DIM brightness 0.000006;
@@ -206,7 +212,7 @@ matches the deployed APK, and signature verification passes. Existing overlay
 checks: 47 pass. Their obsolete blanket-`cp` staging assertion was updated to
 the existing `sync-rom-inputs.py` command; staging behavior itself is unchanged.
 
-Final normal-user candidate:
+Cancelled, uninstalled candidate:
 
 | Artifact | SHA-256 |
 |---|---|
@@ -224,7 +230,29 @@ Laptop kits `rom-r7c-dim-wake-20261016` and `rom-r7c-dim-wake-revert-20261016`
 pass checksums, stage verification and dry runs. The candidate predecessor is
 the installed diagnostic boot890a0afc/vendor0327f57e. Revert restores normal
 booted338859/vendor4ddfbd57 while retaining the touch fix. Use the guarded
-coordinator with hash-only backup, no wipe. These final kits are **not flashed
-yet**; owner wake/USB availability is pending. After installation, verify live
-float resources, DIM nonzero, automatic sleep and a first-press wake before
-calling the complete correction accepted.
+coordinator with hash-only backup, no wipe. These kits were **never flashed and are cancelled**. Diagnostic removal uses the
+separate `rom-r7c-wake-power-diag-revert-20261016` kit, which restores the exact
+normal kernel/logger with the reviewed touch fix and no brightness-resource change.
+
+
+## Final diagnostic cleanup — 16 October20:36UTC
+
+The owner woke the spare and USB returned. The guarded hash-only updater
+completed session `capture-rom-update-update-20261016T203301Z` with worker_exit0,
+services_restored=true, readback_verified=true, invariants_unchanged=true, no error.
+Only boot and vendor were written; system and DTBO were unchanged and skipped.
+No userdata wipe, account/app reset, or partition backup was performed.
+
+Normal booted338859 and vendor4ddfbd57 remove the temporary PMIC diagnostic
+counters and diagnostic dualux worker while retaining touch module a5cf9191.
+Android booted successfully as user/release-keys/API37/orange/debuggable0/Enforcing,
+boot ID `4162e831-d05a-4234-b147-2c2b052f810c`; `stay_on_while_plugged_in=0` was read back.
+The release-shell denial reading `/vendor/bin/a6l_dualux` was left intact;
+removal is established by complete boot/vendor readback, not by relaxing policy.
+No app launch or unlock test was required for this cleanup. Normal automatic
+sleep is enabled; no collector, updater or other background test is running.
+
+Small receipts are stored locally under ignored
+`firmware/extracted/wake-two-press-20261016/diagnostics-removal-receipt.json`
+and `diagnostics-removal-android-verification.json`, also in the matching laptop
+folder. Cancelled DIM installers remain historical artifacts, not deployment targets.

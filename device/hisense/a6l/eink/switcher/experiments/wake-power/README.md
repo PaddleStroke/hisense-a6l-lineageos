@@ -9,8 +9,9 @@ Android stayed awake under the leftover debug Stay Awake setting. The driver
 received both Power presses. See the investigation for the live settings
 correction. The owner confirmed the debug configuration explains the report.
 The extra display-overlay candidate was cancelled and never installed.
-Use `rom-r7c-wake-power-diag-revert-20261016` to remove these temporary
-diagnostics while retaining the working charger-mode touch fix; pending USB availability.
+`rom-r7c-wake-power-diag-revert-20261016` removed these temporary diagnostics
+on16October; full readback and normal Android boot were verified. The working
+charger-mode touch fix remains installed.
 
 `power-driver-diagnostics.patch` applies to the exact checksum-pinned deployed
 PM8941 driver, under the kernel root. It adds an A6L/KEY_POWER-only read-only

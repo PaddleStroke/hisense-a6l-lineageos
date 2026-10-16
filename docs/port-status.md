@@ -2,15 +2,14 @@
 
 ## Current status — 16 Oct 2026
 
-Temporary wake diagnostics remain installed: boot890a0afc / vendor0327f57e;
-reviewed touch fix retained. The owner confirmed the captured two-press sequence
-was a debugging-configuration effect: Stay Awake=15 left Android awake behind
-a zero-brightness DIM screen. Both Power presses worked. Stay Awake is now0.
-The extra brightness candidate was cancelled, never flashed, and withdrawn from
-production source. Normal kernel/logger restoration is pending USB availability:
-use `rom-r7c-wake-power-diag-revert-20261016` (booted338859/vendor4ddfbd57).
-No collector or updater is running. See [wake investigation](wake-two-press-20261016.md).
-The normal hashes below are the pre-diagnostic baseline and restore target.
+Temporary wake diagnostics have been removed and normal booted338859 /
+vendor4ddfbd57 restored, retaining the reviewed touch fix. Readback and protected
+regions passed; Android boot completion verified at20:36UTC on16October.
+The captured two-press sequence was a debugging-configuration effect: Stay Awake15
+left Android awake behind zero-brightness DIM. Both Power presses worked.
+Stay Awake is now0. The extra brightness candidate was cancelled, never flashed,
+and withdrawn from production source. No collector or updater remains running.
+See [wake investigation](wake-two-press-20261016.md).
 
 Latest signed user ROM restored and verified on the spare: boot ed338859,
 system 4a2753bb, vendor 4ddfbd57, DTBO 69251122; corrected Settings d5c04705
@@ -28,7 +27,7 @@ account/registration state; the [earlier audit](laposte-change-audit-20261016.md
 remains historical evidence, not an instruction to resume resets.
 
 The common-init quiet-console wake fix is installed. The captured two-press wake report is closed as a debug-configuration effect;
-USB-connected touch passed the owner tests and charger-register readback. The optional counter diagnostic is temporarily installed as described above;
+USB-connected touch passed the owner tests and charger-register readback. The temporary Power-counter diagnostic has been removed;
 browser redirect work remains prepared only. Both source experiments are outside
 automatic build paths.
 
