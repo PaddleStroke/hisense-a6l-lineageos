@@ -42,7 +42,7 @@ exp "lcd density 400" "$(c $A/rom/rom.mk | grep -o 'ro.sf.lcd_density=[0-9]*')" 
 #         rom/ is copied whole into the tree by tools/stage-rom-v2-prebuilts.sh)
 exp "lineage_gsi_a6l.mk inherits rom.mk" "$(c $A/lineage_gsi_a6l.mk | grep -c '^\$(call inherit-product, device/hisense/a6l/rom/rom.mk)')" 1
 exp "rom.mk inherits rom/android/android.mk" "$(c $A/rom/rom.mk | grep -c '^\$(call inherit-product, device/hisense/a6l/rom/android/android.mk)')" 1
-exp "stage-rom-v2-prebuilts copies rom/ whole" "$(c $A/../../../tools/stage-rom-v2-prebuilts.sh | grep -c 'cp -r $R/device/hisense/a6l/rom/. $T/')" 1
+exp "stage-rom-v2-prebuilts syncs rom/ source" "$(c $A/../../../tools/stage-rom-v2-prebuilts.sh | grep -F -c 'python3 "$R/tools/sync-rom-inputs.py" "$R/device/hisense/a6l/rom" "$T"')" 1
 exp "overlay dir wired" "$(c $H/android.mk | grep -c '^DEVICE_PACKAGE_OVERLAYS += $(A6L_ANDROID_DIR)/overlay')" 1
 PK=$(c $H/android.mk | sed -n '/^PRODUCT_PACKAGES/,/^$/p' | grep -v PRODUCT_PACKAGES | tr -d '\\ ' | grep -v '^$' | grep -v '^#' | sort)
 BP=$(c $H/Android.bp | grep -A1 -E '^runtime_resource_overlay \{' | grep -o 'name: "[^"]*"' | sed 's/name: "//;s/"//' | sort)

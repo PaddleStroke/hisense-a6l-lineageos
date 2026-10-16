@@ -4,7 +4,11 @@ This is a temporary diagnostic pair for the intermittent two-press LCD wake.
 It is outside the production build and patch series. It was installed on the
 spare on 16 October 2026, retaining the reviewed charger-mode touch module.
 See [the investigation](../../../../../../../docs/wake-two-press-20261016.md).
-No wake fix or root cause is established yet.
+The later failed-sequence capture identified a zero-brightness DIM state while
+Android stayed awake under the leftover debug Stay Awake setting. The driver
+received both Power presses. See the investigation for the live settings
+correction and prepared display-overlay fix; the final installer removes these
+temporary diagnostics.
 
 `power-driver-diagnostics.patch` applies to the exact checksum-pinned deployed
 PM8941 driver, under the kernel root. It adds an A6L/KEY_POWER-only read-only

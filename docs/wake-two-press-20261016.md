@@ -1,5 +1,15 @@
 # Intermittent two-press LCD wake — 16 October 2026
 
+**Current finding:** the captured two-press sequence is explained by an awake,
+zero-brightness LCD, not a discarded Power interrupt. The leftover debug setting
+`stay_on_while_plugged_in=15` prevented automatic sleep. At manual brightness
+0.014550098, Android's default DIM subtraction of 0.04 produced brightness 0.
+The first press then slept the already-awake phone; the second woke it.
+Normal automatic sleep has been restored persistently (`15 -> 0`, read back).
+The targeted three-float overlay fix is built and staged, **not installed yet**.
+Details and exact failed-capture timeline are below. Earlier uncertainty in this
+document records the investigation before that decisive sample.
+
 ## Evidence before diagnostics
 
 The reviewed charger-mode touch update is installed (vendor4ddfbd57, booted338859).
@@ -126,3 +136,88 @@ and record that observation; then one second press can wake the device so the ri
 Do not reboot before collecting it. Compare which IRQs were recorded, whether
 debounce/errors/state suppressed one, and when InputReader/PowerManager saw the
 event. Remove the temporary diagnostics after a targeted fix is established.
+
+## Captured two-press sequence: zero-brightness DIM while awake
+
+The owner reported two presses after leaving the phone for over an hour. The
+same boot remained active and USB returned. The driver ring retains every
+Power edge since boot, with zero debounce rejections, register errors or key
+state discrepancies. The decisive display/PowerManager history (Paris time):
+
+- 16:07:28: previous successful first-press wake; manual brightness 0.014550098.
+- 16:08:25: policy changes to DIM and brightness becomes **0**, while display
+  state stays ON and Android stays Awake. Stay Awake is enabled on USB.
+- 17:30:03: IRQ5/6 records the first recent down/up pair. Dualux is `awake=1`,
+  `screen=0` (LCD), `grabbed=0`. PowerManager says **Going to sleep**.
+- 17:30:06: IRQ7/8 records the second pair. PowerManager says **Waking up**;
+  screen-on takes 594 ms. Both presses worked according to the logical state.
+
+The phone did not actually enter system suspend during that hour-long black
+interval: monotonic and boottime advance together between the two recorded
+wakes. This matches the display history and PowerManager's keep-awake state.
+
+Live `dumpsys display` independently reproduces policy=DIM, brightness0,
+display ON; `dumpsys power` shows Awake and `mStayOn=true`. The same source
+formula in Android 17 `DisplayDimModifier` is:
+
+```text
+max(min(currentBrightness - minimumDimAmount, dimBrightness), 0)
+max(min(0.014550098 - 0.04, 0.05), 0) = 0
+```
+
+The A6L overlay copied old integer brightness values but did not override the
+modern float DIM resources. Its old comment incorrectly said all float variants
+default to -2; DIM actually defaults to 0.05 and minimum subtraction to 0.04.
+
+Evidence: laptop/local ignored `failed-first-wake-20261016T153105Z.json`,
+`after-two-press-display-state.json`, `restore-normal-auto-sleep.json`.
+
+## Targeted correction and prepared final installer
+
+The immediate persistent correction is applied: `stay_on_while_plugged_in=0`.
+This removes the old debugging setting and restores the owner's normal 60-second
+automatic sleep. A normal first-press wake after this change is pending owner
+confirmation; do not silently re-enable Stay Awake during the acceptance test.
+
+Three float resources are corrected in the maintained A6L framework overlay:
+
+- minimum brightness 0.000006;
+- DIM brightness 0.000006;
+- minimum additional DIM subtraction 0.0.
+
+For the A6L's unknown-scale/passthrough 4095-step WLED, the deployed compositor's
+HLG conversion maps that nonzero floor to 17 backlight steps, close to stock's
+1/255 minimum. DIM never becomes brighter than the user's BRIGHT setting and
+does not subtract low brightness down to 0. OFF continues through Android's
+separate screen-off path; no Power/input/suspend algorithm is changed.
+
+Only the small auto-generated vendor framework-overlay APK was rebuilt. Its
+deployed unsigned entries exactly matched retained product output before the
+change. The final APK resource audit changes exactly those three floats; every
+other resource and the binary manifest are unchanged. Release certificate
+matches the deployed APK, and signature verification passes. Existing overlay
+checks: 47 pass. Their obsolete blanket-`cp` staging assertion was updated to
+the existing `sync-rom-inputs.py` command; staging behavior itself is unchanged.
+
+Final normal-user candidate:
+
+| Artifact | SHA-256 |
+|---|---|
+| normal boot restored |ed33885970bafa8122a57361056aa797a28ea38ca1447c69e4e893eae55ce524|
+| vendor with corrected DIM overlay |f91e405efc09526e88d41cd9490cfae65330378323d7524e4029e0395db8f4a4|
+| corrected overlay APK |53b7a4afa88d398ad4c0fd5aca066915798aace9d0de946c0c792aad5f532223|
+
+Compared with normal touch vendor4ddfbd57, a 1,516-record audit changes only
+`overlay/framework-res__lineage_gsi_a6l__auto_generated_rro_vendor.apk`.
+The final installer also restores the normal kernel and production dualux,
+removing the temporary diagnostics. Touch module a5cf9191, all other modules,
+system/DTBO, SELinux, release keys and app/account data are retained.
+
+Laptop kits `rom-r7c-dim-wake-20261016` and `rom-r7c-dim-wake-revert-20261016`
+pass checksums, stage verification and dry runs. The candidate predecessor is
+the installed diagnostic boot890a0afc/vendor0327f57e. Revert restores normal
+booted338859/vendor4ddfbd57 while retaining the touch fix. Use the guarded
+coordinator with hash-only backup, no wipe. These final kits are **not flashed
+yet**; owner wake/USB availability is pending. After installation, verify live
+float resources, DIM nonzero, automatic sleep and a first-press wake before
+calling the complete correction accepted.

@@ -6,13 +6,16 @@ This supersedes the overlapping daily updates. The complete earlier record is
 
 ## Current phone and installed build
 
-Wake diagnostics are **installed and booted** at the owner's request: boot890a0afc,
-vendor0327f57e, runtime boot5bdec573-53a9-4314-8960-21d7b7647060. PMIC/touch
-counter reads are verified. First diagnostic wake passed after 43 min 40 s, with
-no PMIC/debounce/read errors and 591 ms screen-on; charger mode reapplied/read
-back successfully. The bounded laptop collector has exited. See [wake investigation](wake-two-press-20261016.md). Root cause
-is not confirmed and no wake fix is applied. The normal hashes below are the
-revert target; the touch fix is retained in both diagnostic and revert images.
+Wake diagnostics remain installed (boot890a0afc/vendor0327f57e,
+runtime boot5bdec573-53a9-4314-8960-21d7b7647060). The reproduced two-press
+sequence identified the cause: debug Stay Awake=15 plus low-brightness DIM=0
+left Android Awake behind a black LCD. First Power slept, second woke; IRQs
+were healthy. Stay Awake is now persistently0, read back. The small three-float
+DIM correction is built/staged as `rom-r7c-dim-wake-20261016`, not flashed yet;
+it restores normal booted338859/production dualux and retains touch a5cf9191.
+Final vendor will be f91e405e. Owner first-press check/USB availability is pending.
+No background collector is running. See [wake investigation](wake-two-press-20261016.md).
+The normal hashes below are the pre-DIM-correction revert target.
 
 Spare A6L only: Android serial `1e529013`, recovery `HLTE730T-PROBE`, laptop USB
 port 3-2. The main phone `3c99e8` must not be touched. Latest verified boot:

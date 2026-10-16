@@ -2,12 +2,13 @@
 
 ## Current status — 16 Oct 2026
 
-Temporary wake diagnostics are now installed: boot890a0afc / vendor0327f57e;
-reviewed touch fix retained. The owner is testing an intermittent two-press
-wake; the first diagnostic wake passed after 43 min 40 s, but no root cause or
-wake fix is confirmed. Charger-mode readback/reapplication is verified. See
-[wake investigation](wake-two-press-20261016.md). The normal hashes below are
-the pre-diagnostic baseline and revert target.
+Temporary wake diagnostics are installed: boot890a0afc / vendor0327f57e;
+reviewed touch fix retained. A captured two-press case is explained by an
+Awake/zero-brightness DIM state under the leftover debug Stay Awake=15.
+That setting is now0. The three-float DIM correction and normal kernel/logger
+restoration are built/staged, not flashed: final booted338859/vendorf91e405e.
+See [wake investigation](wake-two-press-20261016.md). The normal hashes below
+are the pre-diagnostic baseline and revert target.
 
 Latest signed user ROM restored and verified on the spare: boot ed338859,
 system 4a2753bb, vendor 4ddfbd57, DTBO 69251122; corrected Settings d5c04705

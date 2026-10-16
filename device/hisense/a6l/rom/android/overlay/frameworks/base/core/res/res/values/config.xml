@@ -35,14 +35,20 @@
     <bool name="config_dozePulsePickup">false</bool>
     <bool name="config_supportDoubleTapWake">false</bool>
 
-    <!-- Brightness slider range = STOCK A6L values (Hisense framework-res: minimum 1, maximum 255, default 77, dim 1, doze 17;
-         AOSP 10/255/102/10/1). Integer 0..255 scale (the *Float variants stay -2 = derived from these); the Lineage lights
-         HAL scales 0..255 to the WLED's 4095 steps. Auto-brightness curve: rom/r6/overlay (stock curve). -->
+    <!-- Keep the stock legacy integer range for compatibility. Modern DisplayDimModifier reads FLOAT resources:
+         its default 0.04 subtraction turned low manual brightness (e.g. 0.01455) into zero while policy stayed DIM.
+         With debug Stay Awake enabled, the LCD was black indefinitely although Android was awake, so the first
+         Power press slept and the second woke it. A6L WLED is passthrough: HLG(0.000006) * 4095 gives 17 nonzero
+         backlight steps, close to stock's minimum 1/255. Do not force an extra subtraction below this dim level.
+         OFF still uses the separate screen-off strategy. Auto-brightness curve: rom/r6/overlay (stock curve). -->
     <integer name="config_screenBrightnessSettingMinimum">1</integer>
     <integer name="config_screenBrightnessSettingMaximum">255</integer>
     <integer name="config_screenBrightnessSettingDefault">77</integer>
     <integer name="config_screenBrightnessDim">1</integer>
     <integer name="config_screenBrightnessDoze">17</integer>
+    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.000006</item>
+    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.000006</item>
+    <item name="config_screenBrightnessMinimumDimAmountFloat" format="float" type="dimen">0.0</item>
     <!-- Hotspot: Lineage sets net.tethering.noprovisioning=true; no carrier provisioning app. Tethering interface
          regexes stay the module defaults (wlan\d/softap\d, rndis\d/usb\d, ncm\d, bt-pan) = what the Wi-Fi HAL and
          the USB gadget HAL create; config_mobile_hotspot_provision_app stays empty (AOSP default). -->
