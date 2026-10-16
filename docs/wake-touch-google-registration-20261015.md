@@ -1,5 +1,9 @@
 # Intermittent wake/touch and Google registration — 15 October 2026
 
+**Latest16October:** the owner reports Google Play works again; cause unknown.
+The proposed full-userdata wipe was not performed by this agent. Preserve the
+working state. Earlier failed tests/pending states below are historical.
+
 Both issues remain open; no fix is claimed. La Poste's working per-app
 certificate compatibility configuration and activated data were preserved.
 No new image was flashed. After the check-in alone failed, only Play Store

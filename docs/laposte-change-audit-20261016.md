@@ -1,5 +1,9 @@
 # La Poste change audit — 16 October 2026
 
+**Latest16October:** the owner reports Google Play works again; cause unknown.
+The proposed full-userdata wipe was not performed by this agent. Preserve the
+working state. Earlier failed tests/pending states below are historical.
+
 The earlier check of live properties and selected runtime hashes was not a full
 change audit. This report expands it to the project worktree, all Android repo
 projects, saved experiment code, kernel build and deployment inventories.

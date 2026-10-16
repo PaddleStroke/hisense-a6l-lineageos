@@ -12,12 +12,10 @@ with permanent per-app compatibility. App info has the optional switch; other
 apps default off. This does not provide Google certification or signed hardware
 attestation. See [feature details](per-app-bootloader-compat-20261015.md).
 
-**Google Play currently blocks access.** Registered IDs were verified, resets
-and normal check-ins did not resolve it, and a clean original signed-ROM
-comparison also remained blocked with Google data/versions held stable. Latest
-working ROM is restored; the owner reports continued failure after attempting
-Google sign-in. Cause unknown. Stop blind resets/registrations; see
-[change audit](laposte-change-audit-20261016.md).
+**Google Play access is restored**, confirmed by the owner on16October; cause
+unknown. No full userdata wipe was performed by this agent. Preserve the working
+account/registration state; the [earlier audit](laposte-change-audit-20261016.md)
+remains historical evidence, not an instruction to resume resets.
 
 The common-init quiet-console wake fix is installed. Intermittent first-wake or
 long-idle touch/wake issues are unresolved. The optional counter diagnostic is
@@ -34,7 +32,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Area | Status | Evidence / notes | Next |
 |---|---|---|---|
 | Boot, restart | OK | Restart from Android works under enforcing (13 Oct, back in 45 s). | The first boot after the user wipe landed in the diagnostic recovery once; it was left with a sysrq reboot. The wipe flow should end with a reboot, not a power-off. |
-| LCD display, touch, GPU | PARTIAL | Normal awake UI works; intermittent missed/slow first-wake touches reported. | Long-idle/first-wake diagnosis; optional counter patch remains uninstalled. |
+| LCD display, touch, GPU | PARTIAL | Normal awake UI works; owner confirms missed touches improve when USB is unplugged. | Charger-mode touch candidate prepared, not installed; see touch-charger-integration-20261016.md. |
 | E-ink mirror, LCD<->e-ink switch, e-ink key wake, lock clock | OK (Pierre, 29b enforcing) | Enforcing needed the mirror rule `gpu_device:dir search` (round 29b) and `hal_graphics_composer_default:fd use` (in the tree and the user build). TPS65185 latched-UVLO fix: tps65185.ko 0cc74f3b (round 29+), see `firmware/extracted/eink-tps-20261013`. | — |
 | CPU frequency (CPRh + OSM) | OK | Both clusters reach the top frequency (1843/2208 MHz). | Closed-loop CPR. |
 | CPU idle / suspend power | PARTIAL | Overnight drain on 12-13 Oct was 349 mA: the gold cluster busy-looped in s2idle on PSCI states the TZ rejects. Fix F1: `init.a6l.cpuidle.rc` (WFI + CPU power collapse only, `persist.vendor.a6l.cpuidle.pc_only=1`, round 29+). Live test: CLOCK_MONOTONIC frozen 93 % of the time while screen off. See `firmware/extracted/battery-20261012/README.md`. | Measure an unplugged overnight run (`measure/a6l-pm-log.sh`). Phase 2: L2 power collapse via DT (`dt-psci-idle/`). mdss_ahb fix. |
@@ -48,7 +46,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Thermal | OK | Skin mitigation in the thermal HAL (round 28). | Charging skin budget in the guard. |
 | SELinux | **OK, enforcing** (13 Oct) | Feature pass on 29b enforcing: camera ×3, video, Gallery/YouTube, BT, Wi-Fi, e-ink, restart. Remaining denials are AOSP/GMS noise. | — |
 | User build (release keys) | PARTIAL | Builds, signs and audits; the wipe install works. | **Bug:** USB debugging is ON by default (`persist.sys.usb.config=adb` is set at runtime; the images do not set it; source not found yet). First-boot setup with USB plugged in: Google "Copy apps & data" crashes (`UsbD2dMigrateService` NPE) and loops the wizard; unplug USB during setup. |
-| Google apps / Play Store | OPEN | Store blocks access with UncertifiedDeviceActivity, including original-ROM comparison. | Investigate retained/backend compliance state and Google updates; preserve registered ID/data. |
+| Google apps / Play Store | OK (owner,16Oct) | Access restored; cause unknown. Earlier controlled comparison remained blocked. | Preserve current account/registration state. |
 | **Stability** | **OPEN** | SMPL resets under load on 9 Oct and 12 Oct, with no BCL/LMh current limiting. On 13 Oct, on the user build, two hard resets (`powerup_reason=HRST`, FSCK at next boot) during heavy use: an app crash loop, and the Play Store. The user build keeps no kernel log, so the cause is unknown. Round 29b was not soak-tested. | Soak 29b (userdebug keeps kmsg in /data via a6l_bootlog_data). Ramoops/pstore. BCL register path. |
 | USB while asleep | OPEN | adb drops at every suspend (dwc3 not kept in L2). | Keep the link in L2 like stock. |
 | /data encryption | OPEN | /data is plain ext4 (no FBE/metadata encryption). | — |

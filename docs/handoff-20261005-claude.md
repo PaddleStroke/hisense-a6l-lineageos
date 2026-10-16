@@ -35,9 +35,13 @@ Source patch0005 includes the correction for rebuilding it into a later image.
   phone restarts on 15 October. The latest images and exact Settings update were
   restored/verified on 16 October; App info opens. La Poste itself was not
   relaunched after this final restoration. Its data/activation were not cleared.
-- **Google Play is still blocked.** The owner reports it still fails after the
-  latest restoration and attempted sign-in. Do not mark this fixed or assume
-  missing Google sign-in explains it. Root cause remains unknown.
+- **Google Play now works**, owner-confirmed 16 October; cause unknown. The proposed
+  full userdata wipe was not performed by this agent. Preserve the working
+  account/registration state rather than restarting the earlier reset loop.
+- Owner confirms USB unplug restores touch. Reviewed charger-mode candidate is
+  built and packaged for later; **not installed**. All80 host checks and 97 ABI
+  imports pass; candidate vendor4ddfbd57 changes only edt-ft5x06.ko. See
+  [integration/frequency findings](touch-charger-integration-20261016.md).
 - Quiet-console handling was moved into common init so user builds retain the
   measured wake-delay fix. Intermittent missed/slow first-wake touches remain
   unresolved; one short wake test passed, long-idle acceptance is missing.
@@ -46,7 +50,7 @@ Source patch0005 includes the correction for rebuilding it into a later image.
   power and historical hard resets still have open items in
   [port status](port-status.md). No broad new hardware acceptance was done here.
 
-## Google investigation: preserve these facts
+## Google investigation history: access now restored, cause unknown
 
 Both the historical and current Google registration IDs were confirmed listed
 by the owner. Current ID digest is
@@ -152,3 +156,17 @@ checked/aligned with production so a direct incremental build cannot silently
 retain the uninstalled counter worker. Patch blank context lines were normalized
 and checksums regenerated; applied source matches are unchanged. No phone action
 or new ROM build was part of this cleanup. No push was requested.
+
+## Touch candidate prepared after Claude commit38c0342
+
+The owner requested preparation only. Kits `rom-r7c-touch-charger-20261016` and
+`rom-r7c-touch-charger-revert-20261016` are verified on the laptop; no phone action.
+Module a5cf9191 / vendor4ddfbd57 pairs with current booted338859 and retains all
+other installed bits. No full Android rebuild/stale r5 modules were used. The
+reviewed patch no longer reports a mismatching register read as applied.
+
+Second lead: stock PM660 selects 650 kHz on 5 V USB and 1050 kHz on removal, via protected
+register 0x1950 (encodings 0x0e/0x08). Our current charger driver does not program
+it. Live value is still unknown, so a bootloader-initialized correct value is
+possible. No frequency change was made; measure first, then test separately if
+needed. Details/secure-write caveat are in the integration report.

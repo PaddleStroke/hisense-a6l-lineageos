@@ -1,8 +1,16 @@
 # Front touch misses touch-downs while USB is plugged in (16 Oct 2026)
 
-**Nothing here was installed or flashed. Nothing on the phone or laptop was touched.** No commits; `device/` in the
-workspace, the WSL ROM tree, the kernel trees and out dirs are unchanged (patches only, builds under overlays);
-`logs/` and signing keys untouched.
+**Current integration, 16 October:** the reviewed candidate is built, ABI-checked
+and packaged for later testing, but has not been installed. One review correction
+keeps failed read-back marked unverified; host tests now pass 80/80. The current
+installed-kernel candidate module is **a5cf9191** (the original 6c9fcebb below is
+historical). The ready vendor-only image is **4ddfbd57**. See
+[the integration report](../../../../docs/touch-charger-integration-20261016.md)
+for full hashes, kits, test plan and the stock switching-frequency findings.
+
+The original Claude investigation and original build results follow. They do
+not establish that this firmware implements 0x8b or that USB noise is the cause.
+No phone action was performed during the subsequent review/build.
 
 ## Summary
 
@@ -93,7 +101,7 @@ unchanged.
 |---|---|
 | Presence | `power_supply_for_each_psy()`: charger = any supply that is not `POWER_SUPPLY_TYPE_BATTERY`, not `SCOPE_DEVICE`, and has `online > 0`. On the A6L that means `pm660-charger` (qcom_smbx, type USB; online = USBIN valid). It is name-agnostic, so it also works for DCP, CDP and QC and if the charger driver is renamed. With no external supply registered (charger group not loaded) it gives 0, exactly today's behaviour. `power_supply_is_system_supplied()` was not used: it reports 1 when no supply exists, and its SCOPE query bypasses the property check (`qcom_smbx` would log "invalid property" on every call). |
 | Events | `power_supply_reg_notifier()`. The callback only queues `a6l_chg_work`, and ignores BATTERY supplies (fuel-gauge updates are frequent). `qcom_smbx` calls `power_supply_changed()` at plug-in/out, at the APSD result (+1.5 s) and at ICL changes. Registration also signals (deferred register work). |
-| Write | `a6l_chg_work` runs under `a6l_lock`, the same lock as the ISR and follower callbacks. It does no I2C while the LCD is off (the touch half is down). It writes 0x8b = want, reads it back, and retries every 50 ms, 6 tries at most. On a failed write it logs and waits for the next LCD on or change. On a write that succeeds but reads back wrong it logs `0x8b reads back 0x..`, keeps the value and stops rewriting it. |
+| Write | `a6l_chg_work` runs under `a6l_lock`, the same lock as the ISR and follower callbacks. It does no I2C while the LCD is off (the touch half is down). It writes 0x8b = want, reads it back, and retries every 50 ms, 6 tries at most. On a failed write it logs and waits for the next LCD on or change. On a write that succeeds but reads back wrong it logs `0x8b reads back 0x..` and stops at the retry limit, while keeping `chg_applied` unverified. |
 | Re-apply | `panel_prepared` (every LCD power-on: the panel driver resets the TDDI) and the 0xff restart frame both mark 0x8b as lost and write 1 again after `A6L_CHG_APPLY_MS` = 200 ms, the vendor post-reset wait. `panel_unpreparing` marks it lost. Probe evaluates once, which also logs the initial state. |
 | Debounce | Online 0 must last `a6l_chg_off_ms` (1000) before 0 is written. pm660-charger reports online=0 for a moment during USB host enumeration (docs/rom-r6d-20260930.md, chg-guard Q7). Plug-in applies at once. |
 | Log | One line per state change: `A6L_TOUCH charger mode 1`, or `0`. A change seen with the LCD off adds `(LCD off: written after the next LCD on)`; with the parameter off it adds `(a6l_charger=0: not written)`. Re-applies at LCD on are silent; they are counted in `a6l_stats`. |
