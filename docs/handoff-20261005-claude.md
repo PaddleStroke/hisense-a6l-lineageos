@@ -8,8 +8,9 @@ This supersedes the overlapping daily updates. The complete earlier record is
 
 Wake diagnostics are **installed and booted** at the owner's request: boot890a0afc,
 vendor0327f57e, runtime boot5bdec573-53a9-4314-8960-21d7b7647060. PMIC/touch
-counter reads are verified; a bounded15-minute laptop collector is running
-(PID1003824). See [wake investigation](wake-two-press-20261016.md). Root cause
+counter reads are verified. First diagnostic wake passed after 43 min 40 s, with
+no PMIC/debounce/read errors and 591 ms screen-on; charger mode reapplied/read
+back successfully. The bounded laptop collector has exited. See [wake investigation](wake-two-press-20261016.md). Root cause
 is not confirmed and no wake fix is applied. The normal hashes below are the
 revert target; the touch fix is retained in both diagnostic and revert images.
 
@@ -50,7 +51,8 @@ Source patch0005 includes the correction for rebuilding it into a later image.
 - Owner confirms USB unplug restores touch. Reviewed charger-mode candidate is
   **installed and booted** on 16 October; USB touch and post-sleep touch passed.
   Waking still needed two Power presses. All80 host checks and 97 ABI imports pass; vendor4ddfbd57 changes only edt-ft5x06.ko. Live stats
-  are denied to release shell, so charger-register readback is not yet observed. See
+  are denied to release shell; the later diagnostic worker verified charger-mode
+  readback and wake reapplication (chg1/applied1/writes2/errors0). See
   [integration/frequency findings](touch-charger-integration-20261016.md).
 - Quiet-console handling was moved into common init so user builds retain the
   measured wake-delay fix. Intermittent missed/slow first-wake touches remain

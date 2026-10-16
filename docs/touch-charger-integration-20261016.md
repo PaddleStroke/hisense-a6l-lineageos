@@ -75,7 +75,10 @@ release-keys/orange/debuggable0/Enforcing retained. USB power is present and the
 existing stay-awake value15 is retained. Release shell is denied access
 to the module file, module parameters and `a6l_stats`; filtered logcat has no
 driver messages. Thus the installed vendor is verified by partition readback,
-but live `chg=1 chg_applied=1` is **not yet observed**. No policy was weakened.
+but live readback was initially unavailable. The subsequent targeted wake
+diagnostic worker verified `chg=1 chg_applied=1 chg_writes=2 chg_errors=0` after
+LCD wake: the register accepts the mode and reapplication succeeds. See
+[wake capture](wake-two-press-20261016.md). No policy was weakened.
 The owner reports reliable USB-connected taps/swipes in the first post-flash
 test. They then left the phone asleep for approximately 20 minutes: waking
 required **two Power presses**, but touch worked correctly afterward. USB

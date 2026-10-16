@@ -4,7 +4,8 @@
 
 Temporary wake diagnostics are now installed: boot890a0afc / vendor0327f57e;
 reviewed touch fix retained. The owner is testing an intermittent two-press
-wake; no root cause or wake fix is confirmed. See
+wake; the first diagnostic wake passed after 43 min 40 s, but no root cause or
+wake fix is confirmed. Charger-mode readback/reapplication is verified. See
 [wake investigation](wake-two-press-20261016.md). The normal hashes below are
 the pre-diagnostic baseline and revert target.
 

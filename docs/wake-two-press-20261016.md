@@ -95,11 +95,34 @@ at 13:20 UTC. Android boot 5bdec573-53a9-4314-8960-21d7b7647060 completed, owner
 unlocked, user/release-keys/orange/debuggable0/Enforcing retained. Both new PMIC
 and existing touch counters were readable by the worker at startup. The initial
 snapshot reports 15,625 us debounce, zero PMIC IRQs/errors, and no suspend cycles.
-A bounded 15-minute laptop collector (PID1003824) now saves only tagged
-PowerManager/display/dualux logs to `live-wake.log`; it records no PIN or touch
-coordinates. The owner is performing the first recorded diagnostic sleep test.
-No wake fix has been applied yet. On a failed first press, wait 10 seconds and record that
-observation; then one second press can wake the device so the ring is collected.
+The bounded 15-minute laptop collector (PID1003824) has exited; a stop marker
+was also placed. No host collector/tester remains active. The owner's eventual
+wake was collected directly before log rotation. No wake fix has been applied.
+
+## First recorded diagnostic wake: healthy
+
+The owner reports a normal first-press wake. The IRQ ring measures 2619.924 s
+between the lock release and wake press (about 43 min 40 s). Boot ID is unchanged.
+There are exactly four IRQ records: lock down/up, then wake down/up; raw status
+is 1/0, with no synthetic press, debounce rejection, cached/input-state mismatch
+or register-read error. There are 54 suspend callbacks and 54 resume callbacks; the
+last IRQ wake enable/disable return codes are 0. Android reports 591 ms screen-on.
+The wake debounce deadline was 159136617 us and the wake IRQ monotonic time was
+353092297 us, so this wake was well outside the debounce window. These healthy
+measurements do not exclude an intermittent failure on another wake.
+
+Touch snapshots confirm charger mode: sample 1 after wake still has
+`chg=1 chg_applied=0`; sample 2 has `chg=1 chg_applied=1 chg_writes=2 chg_errors=0`,
+and sample 3 retains that state. The firmware accepts the charger register and
+the driver successfully reapplies it after LCD wake. This complements the
+owner's physical touch pass; it does not prove every missed-touch case is fixed.
+
+Selected trace and analysis: local ignored
+`firmware/extracted/wake-two-press-20261016/diagnostic-first-wake-{result,analysis}.json`
+and the matching laptop folder. The diagnostic image is left installed for a
+real recurrence during ordinary use; no additional blind change or flash was
+made after this successful comparison. On a failed first press, wait 10 seconds
+and record that observation; then one second press can wake the device so the ring is collected.
 Do not reboot before collecting it. Compare which IRQs were recorded, whether
 debounce/errors/state suppressed one, and when InputReader/PowerManager saw the
 event. Remove the temporary diagnostics after a targeted fix is established.
