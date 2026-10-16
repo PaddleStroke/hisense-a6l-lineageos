@@ -2,13 +2,15 @@
 
 ## Current status — 16 Oct 2026
 
-Temporary wake diagnostics are installed: boot890a0afc / vendor0327f57e;
-reviewed touch fix retained. A captured two-press case is explained by an
-Awake/zero-brightness DIM state under the leftover debug Stay Awake=15.
-That setting is now0. The three-float DIM correction and normal kernel/logger
-restoration are built/staged, not flashed: final booted338859/vendorf91e405e.
-See [wake investigation](wake-two-press-20261016.md). The normal hashes below
-are the pre-diagnostic baseline and revert target.
+Temporary wake diagnostics remain installed: boot890a0afc / vendor0327f57e;
+reviewed touch fix retained. The owner confirmed the captured two-press sequence
+was a debugging-configuration effect: Stay Awake=15 left Android awake behind
+a zero-brightness DIM screen. Both Power presses worked. Stay Awake is now0.
+The extra brightness candidate was cancelled, never flashed, and withdrawn from
+production source. Normal kernel/logger restoration is pending USB availability:
+use `rom-r7c-wake-power-diag-revert-20261016` (booted338859/vendor4ddfbd57).
+No collector or updater is running. See [wake investigation](wake-two-press-20261016.md).
+The normal hashes below are the pre-diagnostic baseline and restore target.
 
 Latest signed user ROM restored and verified on the spare: boot ed338859,
 system 4a2753bb, vendor 4ddfbd57, DTBO 69251122; corrected Settings d5c04705
@@ -25,10 +27,10 @@ unknown. No full userdata wipe was performed by this agent. Preserve the working
 account/registration state; the [earlier audit](laposte-change-audit-20261016.md)
 remains historical evidence, not an instruction to resume resets.
 
-The common-init quiet-console wake fix is installed. Intermittent first-wake or
-long-idle touch/wake issues are unresolved. The optional counter diagnostic is
-prepared but not installed; browser redirect work is also prepared only. Both
-are parked outside automatic build paths.
+The common-init quiet-console wake fix is installed. The captured two-press wake report is closed as a debug-configuration effect;
+USB-connected touch passed the owner tests and charger-register readback. The optional counter diagnostic is temporarily installed as described above;
+browser redirect work remains prepared only. Both source experiments are outside
+automatic build paths.
 
 The table retains the 13 October broad hardware acceptance baseline except for
 these updated open items. Earlier development builds and full history are in
@@ -40,7 +42,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Area | Status | Evidence / notes | Next |
 |---|---|---|---|
 | Boot, restart | OK | Restart from Android works under enforcing (13 Oct, back in 45 s). | The first boot after the user wipe landed in the diagnostic recovery once; it was left with a sysrq reboot. The wipe flow should end with a reboot, not a power-off. |
-| LCD display, touch, GPU | PARTIAL | Normal awake UI works; owner confirms missed touches improve when USB is unplugged. | Charger-mode touch candidate installed and booted 16 Oct; USB taps/swipes and touch after owner-reported 20-minute sleep passed; two-press wake remains open; see touch-charger-integration-20261016.md. |
+| LCD display, touch, GPU | PARTIAL | Normal awake UI works; owner confirms missed touches improve when USB is unplugged. | Charger-mode touch candidate installed and booted 16 Oct; USB taps/swipes and touch after owner-reported 20-minute sleep passed; two-press report explained by debug Stay Awake; see touch-charger-integration-20261016.md. |
 | E-ink mirror, LCD<->e-ink switch, e-ink key wake, lock clock | OK (Pierre, 29b enforcing) | Enforcing needed the mirror rule `gpu_device:dir search` (round 29b) and `hal_graphics_composer_default:fd use` (in the tree and the user build). TPS65185 latched-UVLO fix: tps65185.ko 0cc74f3b (round 29+), see `firmware/extracted/eink-tps-20261013`. | — |
 | CPU frequency (CPRh + OSM) | OK | Both clusters reach the top frequency (1843/2208 MHz). | Closed-loop CPR. |
 | CPU idle / suspend power | PARTIAL | Overnight drain on 12-13 Oct was 349 mA: the gold cluster busy-looped in s2idle on PSCI states the TZ rejects. Fix F1: `init.a6l.cpuidle.rc` (WFI + CPU power collapse only, `persist.vendor.a6l.cpuidle.pc_only=1`, round 29+). Live test: CLOCK_MONOTONIC frozen 93 % of the time while screen off. See `firmware/extracted/battery-20261012/README.md`. | Measure an unplugged overnight run (`measure/a6l-pm-log.sh`). Phase 2: L2 power collapse via DT (`dt-psci-idle/`). mdss_ahb fix. |

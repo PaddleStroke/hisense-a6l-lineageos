@@ -6,7 +6,14 @@ zero-brightness LCD, not a discarded Power interrupt. The leftover debug setting
 0.014550098, Android's default DIM subtraction of 0.04 produced brightness 0.
 The first press then slept the already-awake phone; the second woke it.
 Normal automatic sleep has been restored persistently (`15 -> 0`, read back).
-The targeted three-float overlay fix is built and staged, **not installed yet**.
+The owner subsequently confirmed that a debug setting had disabled normal locking/sleep.
+This closes the captured two-press report as a debugging-configuration effect;
+no lost Power event or kernel wake failure was found. The targeted three-float
+brightness candidate was **cancelled, never installed**, and its production
+source changes withdrawn. Historical build details below are not deployment instructions.
+Temporary diagnostics remain installed until USB returns. Restore only the normal
+kernel/logger with `rom-r7c-wake-power-diag-revert-20261016`; retain the touch fix.
+The latest laptop check saw no USB device. No collector or updater is running.
 Details and exact failed-capture timeline are below. Earlier uncertainty in this
 document records the investigation before that decisive sample.
 
@@ -20,7 +27,7 @@ A subsequent owner-controlled single-press test after roughly seven minutes
 asleep woke normally. The owner then deliberately put it back to sleep and woke
 it again; the temporary lack of USB during that interval was not a crash.
 
-Two-press wake is intermittent and **not fixed or causally explained yet**.
+At this earlier investigation stage, two-press wake was not yet causally explained (superseded by the finding above).
 The touch improvement must not be reported as a Power-button fix.
 
 The existing `a6l_dualux` / PowerManager / display logs show only one down/up

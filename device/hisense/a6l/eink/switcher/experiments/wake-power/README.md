@@ -7,8 +7,10 @@ See [the investigation](../../../../../../../docs/wake-two-press-20261016.md).
 The later failed-sequence capture identified a zero-brightness DIM state while
 Android stayed awake under the leftover debug Stay Awake setting. The driver
 received both Power presses. See the investigation for the live settings
-correction and prepared display-overlay fix; the final installer removes these
-temporary diagnostics.
+correction. The owner confirmed the debug configuration explains the report.
+The extra display-overlay candidate was cancelled and never installed.
+Use `rom-r7c-wake-power-diag-revert-20261016` to remove these temporary
+diagnostics while retaining the working charger-mode touch fix; pending USB availability.
 
 `power-driver-diagnostics.patch` applies to the exact checksum-pinned deployed
 PM8941 driver, under the kernel root. It adds an A6L/KEY_POWER-only read-only

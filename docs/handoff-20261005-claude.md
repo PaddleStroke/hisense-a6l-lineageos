@@ -7,15 +7,17 @@ This supersedes the overlapping daily updates. The complete earlier record is
 ## Current phone and installed build
 
 Wake diagnostics remain installed (boot890a0afc/vendor0327f57e,
-runtime boot5bdec573-53a9-4314-8960-21d7b7647060). The reproduced two-press
-sequence identified the cause: debug Stay Awake=15 plus low-brightness DIM=0
-left Android Awake behind a black LCD. First Power slept, second woke; IRQs
-were healthy. Stay Awake is now persistently0, read back. The small three-float
-DIM correction is built/staged as `rom-r7c-dim-wake-20261016`, not flashed yet;
-it restores normal booted338859/production dualux and retains touch a5cf9191.
-Final vendor will be f91e405e. Owner first-press check/USB availability is pending.
-No background collector is running. See [wake investigation](wake-two-press-20261016.md).
-The normal hashes below are the pre-DIM-correction revert target.
+runtime boot5bdec573-53a9-4314-8960-21d7b7647060). The owner confirmed that
+the captured two-press sequence was due to debug configuration. Stay Awake=15
+left Android awake behind zero-brightness DIM; first Power slept, second woke.
+Both interrupts worked. Stay Awake is now persistently0, read back.
+The three-float brightness candidate was cancelled and **never installed**;
+its production source changes were withdrawn. Do not flash the DIM candidate.
+Restore normal booted338859/vendor4ddfbd57 with the verified
+`rom-r7c-wake-power-diag-revert-20261016` kit when USB is available. This retains
+touch a5cf9191, apps and data. Latest check found no USB device; no collector,
+flash or reboot is running. The normal hashes below are the restore target.
+See [wake investigation](wake-two-press-20261016.md).
 
 Spare A6L only: Android serial `1e529013`, recovery `HLTE730T-PROBE`, laptop USB
 port 3-2. The main phone `3c99e8` must not be touched. Latest verified boot:
