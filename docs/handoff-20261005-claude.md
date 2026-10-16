@@ -8,7 +8,9 @@ This supersedes the overlapping daily updates. The complete earlier record is
 
 Spare A6L only: Android serial `1e529013`, recovery `HLTE730T-PROBE`, laptop USB
 port 3-2. The main phone `3c99e8` must not be touched. Latest verified boot:
-`48679e19-3359-48a8-af82-bad7cde4c17f`, owner unlocked, returned Home.
+`2ad6ecdd-e80d-4e71-98a5-4f3a0e557774`, Android boot completed after the touch update;
+USB-connected touch and touch after owner-reported 20-minute sleep passed.
+Wake needed two Power presses; USB returned and boot ID was unchanged.
 
 The latest working signed **user/release-keys**, API37, SELinux **Enforcing** ROM
 was restored on 16 October after a controlled original-ROM comparison. Actual
@@ -20,7 +22,7 @@ without FBE. No background tester, flash, account operation or reboot is pending
 | boot | ed33885970bafa8122a57361056aa797a28ea38ca1447c69e4e893eae55ce524 |
 | dtbo | 6925112258af276ad2d16757df054bbc6e98148b5273f0a214e7d8ddd5044e7e |
 | system | 4a2753bbdca2fc647d6b910c2668f1f51181f5ce566ca3d81cd54723a9a63226 |
-| vendor | 00e7eb2c61ee536b59cb06943348b0f4464f04c3939c983ebfc8f23e3faa13b2 |
+| vendor | 4ddfbd571655a9446b410f282a96a2aaac4b0a4b5eabc0cf8413026d18812ca8 |
 | framework.jar | 8f51ae63798b82e5cb1fd6454e75f3c728e377e2673f6addba4bc0d5506b66b5 |
 | Active Settings update | d5c047058aab5a9cbcc4838a7a8b3d84b450565908e03e2db39b992e67173e15 |
 
@@ -39,8 +41,9 @@ Source patch0005 includes the correction for rebuilding it into a later image.
   full userdata wipe was not performed by this agent. Preserve the working
   account/registration state rather than restarting the earlier reset loop.
 - Owner confirms USB unplug restores touch. Reviewed charger-mode candidate is
-  built and packaged for later; **not installed**. All80 host checks and 97 ABI
-  imports pass; candidate vendor4ddfbd57 changes only edt-ft5x06.ko. See
+  **installed and booted** on 16 October; USB touch and post-sleep touch passed.
+  Waking still needed two Power presses. All80 host checks and 97 ABI imports pass; vendor4ddfbd57 changes only edt-ft5x06.ko. Live stats
+  are denied to release shell, so charger-register readback is not yet observed. See
   [integration/frequency findings](touch-charger-integration-20261016.md).
 - Quiet-console handling was moved into common init so user builds retain the
   measured wake-delay fix. Intermittent missed/slow first-wake touches remain
@@ -157,10 +160,15 @@ retain the uninstalled counter worker. Patch blank context lines were normalized
 and checksums regenerated; applied source matches are unchanged. No phone action
 or new ROM build was part of this cleanup. No push was requested.
 
-## Touch candidate prepared after Claude commit38c0342
+## Touch candidate installed after Claude commit38c0342
 
-The owner requested preparation only. Kits `rom-r7c-touch-charger-20261016` and
-`rom-r7c-touch-charger-revert-20261016` are verified on the laptop; no phone action.
+The owner returned and authorized flashing. Kit `rom-r7c-touch-charger-20261016`
+was installed vendor-only with hash-only backup policy; readback and invariants
+passed. Revert kit `rom-r7c-touch-charger-revert-20261016` remains available.
+Android booted; owner reports reliable USB-connected taps/swipes. Lock/wake
+test: owner left it asleep approximately 20 minutes, needed two Power presses
+to wake, then touch worked correctly. USB returned, same boot ID confirmed.
+Two-press wake remains open. No Google/app data was changed.
 Module a5cf9191 / vendor4ddfbd57 pairs with current booted338859 and retains all
 other installed bits. No full Android rebuild/stale r5 modules were used. The
 reviewed patch no longer reports a mismatching register read as applied.

@@ -30,7 +30,7 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). As of 16
 - The release ("user") build works, with known bugs. See [4.4](#44-user-release-build-vs-userdebug-build).
 
 **Not working / open:**
-- Front touch can miss contacts while USB is connected; unplugging fixes it in the owner’s test. A charger-aware candidate is [prepared for testing](docs/touch-charger-integration-20261016.md).
+- Front touch can miss contacts while USB is connected; unplugging fixes it in the owner’s test. A charger-aware candidate is [installed; USB touch and post-sleep touch tests passed, two-press wake remains open](docs/touch-charger-integration-20261016.md).
 - **Stability.** Occasional hard resets and freezes under heavy load were seen on several days. The cause is unknown.
 - **No /data encryption.** /data is plain ext4 (no FBE). Anyone holding the phone can read it.
 - **Apps that require an unmodified, certified device** may refuse to run: banking, identity, some DRM apps. The

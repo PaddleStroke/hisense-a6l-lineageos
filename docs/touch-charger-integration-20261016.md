@@ -2,9 +2,11 @@
 
 The owner confirmed that unplugging USB restores front-touch responsiveness and
 requested review/integration of Claude's commit38c0342. This is a candidate for
-physical validation, not yet a proven touch fix. The owner requested **prepare
-for later**: no phone command, flash, reset, account change or live register
-access was performed during this integration.
+physical validation, not yet a proven touch fix. Initially prepared without
+touching the phone, it was installed with the owner's authorization at
+12:38–12:40 UTC on 16 October. The vendor readback passed, protected regions
+were unchanged, and Android finished booting. Initial physical touch checks
+passed; the two-press wake issue remains open.
 
 ## Reviewed driver and correction
 
@@ -23,7 +25,8 @@ successful enable can write0 at the next supply notification.
 
 FocalTech reference drivers use 0x8b for charger mode, but the stock Hisense
 driver does not. Successful read-back will establish that the register accepts
-the value; a real tap/wake test is still needed to establish usefulness.
+the value. Initial physical tap/wake tests passed, but an A/B comparison and
+longer use are still needed to establish effectiveness against an intermittent bug.
 
 ## Build and audit
 
@@ -50,7 +53,7 @@ by private build overlays. Public source and the host tests are maintained in
 the repository; detailed receipts/scripts remain in the ignored local folder
 `firmware/extracted/touch-integration-20261016/`.
 
-## Ready installers and later test
+## Installed candidate and physical test
 
 Both kits are on the laptop under `~/A6L-usb-20260915/`, with checksums, stage
 verification and offline dry runs passed:
@@ -61,10 +64,28 @@ verification and offline dry runs passed:
   candidate, with the same boot/system/DTBO.
 
 Use the standard guarded recovery coordinator with `--backup-policy hash-only`.
-No wipe, user-data backup or large partition snapshot is required. Neither kit
-has been installed. When the owner returns, install the candidate once, confirm
-charger state and successful read-back (`chg=1 chg_applied=1`, nonzero writes,
-zero errors), then compare taps/swipes with USB attached and after lock/wake.
+No wipe, user-data backup or large partition snapshot was made. The candidate
+was installed; the revert kit remains unused. The coordinator returned exit0,
+services restored, readback verified, and protected-region invariants unchanged.
+Its worker log confirms only vendor was written; boot/DTBO/system were skipped.
+Receipt: local ignored `firmware/extracted/touch-integration-20261016/install-receipt.json`.
+
+Android boot ID is `2ad6ecdd-e80d-4e71-98a5-4f3a0e557774`, boot completed, user
+release-keys/orange/debuggable0/Enforcing retained. USB power is present and the
+existing stay-awake value15 is retained. Release shell is denied access
+to the module file, module parameters and `a6l_stats`; filtered logcat has no
+driver messages. Thus the installed vendor is verified by partition readback,
+but live `chg=1 chg_applied=1` is **not yet observed**. No policy was weakened.
+The owner reports reliable USB-connected taps/swipes in the first post-flash
+test. They then left the phone asleep for approximately 20 minutes: waking
+required **two Power presses**, but touch worked correctly afterward. USB
+returned and the boot ID stayed unchanged, excluding a reboot in that interval.
+This is an initial touch pass, not proof against all intermittent recurrence.
+Two-press wake remains open and must not be marked fixed by this touch patch.
+Selected power/display/dualux logs are retained as `wake-selected.log` alongside
+`owner-20min-wake-result.json` in the local integration folder. Logs show
+Android processing wake and display-on completion, but do not establish why
+the first physical press did not visibly wake the phone.
 Observe disconnected behavior too. Do not record PIN/touch coordinates; input
 counts and scalar status suffice. A mismatch or no improvement leaves the fix
 unproven and supports reverting or moving to the frequency test below.
