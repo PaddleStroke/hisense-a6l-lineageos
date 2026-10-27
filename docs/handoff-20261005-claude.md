@@ -7,10 +7,11 @@ This supersedes the overlapping daily updates. The complete earlier record is
 ## Source changes after the last phone update — 27 October
 
 [GitHub issue review](github-issues-20261027.md): haptics startup-cache patch and
-missing-radio-default safeguard are prepared locally. Only the vibrator library
-was rebuilt; no new vendor image, flash or release was made. The installed phone
+missing-radio-default safeguard are pushed to main (74b64d2). Only the vibrator library
+was rebuilt; no new vendor image, flash or binary release was made. The installed phone
 hashes below remain the last verified state. Rootless remote-unit diagnostics
-and physical haptics acceptance are described in that review.
+and physical haptics acceptance are described in that review. The reporter has
+been asked to retest; the issues remain open.
 
 ## Current phone and installed build
 

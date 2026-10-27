@@ -1,9 +1,17 @@
 # GitHub issue review — 27 October 2026
 
 Reviewed all three open issues and their comments (none at review time).
-This records local investigation and fixes, not a published release or remote
-hardware acceptance. No phone was flashed, no user data was changed, and no
-issue comments or closure messages were posted.
+Source fixes were pushed to `main` as commit74b64d2 at the owner's request.
+This is not an updated binary release or remote hardware acceptance. No phone
+was flashed and no user data was changed. The issues remain open pending feedback.
+
+Follow-ups posted at the owner's request:
+- [#1 installation details / vbmeta source](https://github.com/PaddleStroke/hisense-a6l-lineageos/issues/1#issuecomment-6436712050)
+- [#2 modem diagnostics and retest](https://github.com/PaddleStroke/hisense-a6l-lineageos/issues/2#issuecomment-6436711202)
+- [#3 haptic fix and cold-boot retest](https://github.com/PaddleStroke/hisense-a6l-lineageos/issues/3#issuecomment-6436707439)
+
+Each bug follow-up makes clear that the downloadable October13 images have not
+changed and asks whether the reporter can build source or needs a test image.
 
 ## #1 Windows 11 installation report
 

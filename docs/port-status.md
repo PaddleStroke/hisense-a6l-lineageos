@@ -7,8 +7,8 @@ recorded in README. A startup capability-cache fix for missing keyboard/touch
 haptics passed real-source sanitizer regression tests and a targeted library
 build. A missing/empty radio-enable property now defaults on after persisted
 properties load, preserving explicit0. The public vendor image already defaults
-radio=1; the reporter's unset runtime value remains unexplained. Changes are local
-and not yet published/flashed; hardware acceptance on the reporting unit is pending.
+radio=1; the reporter's unset runtime value remains unexplained. Source changes are pushed to main; no updated ROM images have been published
+or flashed. Reporter follow-ups are posted; hardware acceptance remains pending.
 
 ## Current status — 16 Oct 2026
 
