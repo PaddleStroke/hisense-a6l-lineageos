@@ -1,5 +1,15 @@
 # A6L port checklist
 
+## GitHub reports reviewed — 27 Oct 2026
+
+[Issue review](github-issues-20261027.md): Windows11 installation success is now
+recorded in README. A startup capability-cache fix for missing keyboard/touch
+haptics passed real-source sanitizer regression tests and a targeted library
+build. A missing/empty radio-enable property now defaults on after persisted
+properties load, preserving explicit0. The public vendor image already defaults
+radio=1; the reporter's unset runtime value remains unexplained. Changes are local
+and not yet published/flashed; hardware acceptance on the reporting unit is pending.
+
 ## Current status — 16 Oct 2026
 
 Temporary wake diagnostics have been removed and normal booted338859 /

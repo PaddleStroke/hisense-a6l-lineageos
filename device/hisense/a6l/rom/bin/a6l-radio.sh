@@ -1,7 +1,7 @@
 #!/vendor/bin/sh
 # A6L rom-v1/rom-v2 radio bring-up (agent flash; rom-v2 IPA hook by agent merge). Modem + Wi-Fi + Bluetooth, the radio2 sequence proven on 23 Sep
 # (diag-router over QRTR before the modem, 300 s crashes=0, Wi-Fi scan, real MAC from persist; BT hci0).
-# RF: runs only when persist.vendor.a6l.radio=1 (set by Pierre). Logged to kmsg with prefix A6L_ROM_RADIO.
+# RF: runs only when persist.vendor.a6l.radio=1 (installed-ROM default). Logged to kmsg with prefix A6L_ROM_RADIO.
 # usage: a6l-radio.sh start | rmtfs | diag | stop
 # r5 review fix F8 (28 Sep 2026): the modem is only started when every prerequisite is met. With IPA required (default),
 # the IPA module group must load, ipa2-lite must be bound and rmnet_ipa0 must exist BEFORE any modem module (qcom_q6v5_mss)

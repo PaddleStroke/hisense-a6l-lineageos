@@ -9,7 +9,7 @@ tools and the dated engineering notes. An experimental **user build** is availab
 
 ## 1. Status
 
-The maintained checklist is [docs/port-status.md](docs/port-status.md). As of 16 Oct 2026:
+The maintained checklist is [docs/port-status.md](docs/port-status.md). Hardware baseline: 16 Oct 2026; [GitHub issue review and pending fixes](docs/github-issues-20261027.md): 27 Oct 2026.
 
 **Works** (checked on the phone):
 - boot and restart; SELinux **enforcing**;
@@ -30,7 +30,8 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). As of 16
 - The release ("user") build works, with known bugs. See [4.4](#44-user-release-build-vs-userdebug-build).
 
 **Not working / open:**
-- Front touch can miss contacts while USB is connected; unplugging fixes it in the owner’s test. A charger-aware candidate is [installed; USB touch and post-sleep touch tests passed, two-press wake remains open](docs/touch-charger-integration-20261016.md).
+- Front touch can miss contacts while USB is connected; unplugging fixes it in the owner’s test. A charger-aware candidate is [installed; USB touch and post-sleep touch tests passed; the two-press report was explained by debug Stay Awake](docs/touch-charger-integration-20261016.md).
+- **Touch/keyboard haptics:** the public October 13 build can drop effect-based vibrations. A [tested HAL fix](docs/github-issues-20261027.md#3-touch-and-keyboard-haptics) is prepared; it is not yet in a published ROM.
 - **Stability.** Occasional hard resets and freezes under heavy load were seen on several days. The cause is unknown.
 - **No /data encryption.** /data is plain ext4 (no FBE). Anyone holding the phone can read it.
 - **Apps that require an unmodified, certified device** may refuse to run: banking, identity, some DRM apps. The
@@ -91,7 +92,7 @@ La Poste’s original Identité Numérique app passed activation and account use
 ### 4.1 Read this first
 
 - **Images:** the latest user build (boot, dtbo, system, vendor) is on the [Releases](https://github.com/PaddleStroke/hisense-a6l-lineageos/releases) page, with
-  checksums and an install route by `fastboot flash` that is **not yet verified on this bootloader**. The flash kits,
+  checksums and an install route by `fastboot flash`. A [community Windows 11 installation](#45-community-windows-11-installation-report) succeeded; the developer has not independently reproduced it. The flash kits,
   the stock firmware backup and the build outputs are not published (see `.gitignore`).
 - **The tools are not plug-and-play for another phone.** On purpose, they hard-code and check:
   - the developer's phone serial and its Sahara/EDL identity;
@@ -245,6 +246,24 @@ python3 Launch-RomUpdateV1.py --mode update --wipe-data --confirm-wipe <phone se
 - After the flash, the first boot formats /data and takes about 3 minutes. If it lands in the diagnostic recovery
   instead, reboot with the sysrq command above.
 - Updates between two builds signed with the **same** keys keep data with the normal kit.
+
+### 4.5 Community Windows 11 installation report
+
+[Issue #1](https://github.com/PaddleStroke/hisense-a6l-lineageos/issues/1) reports a successful installation of
+`v0.1-user-20261013` on another HLTE730T with an already-unlocked bootloader, using Windows 11 and the
+community **A9 fastboot** linked from [these A6L notes](https://github.com/tombaczynski/Hisense-A6L/blob/main/rooting.md).
+The reporter used a USB 2.0 hub, `fastboot -S 256M flash system system.img`, and wiped metadata/userdata for the
+initial installation. The command list and driver workaround are in the issue. These are one tester's results,
+not an independently reproduced general Windows installer.
+
+The report also flashed the phone's `vbmeta` using `--disable-verity --disable-verification`.
+**The release does not include a `vbmeta.img`.** The report does not identify its source or hash, so do not use
+an arbitrary vbmeta image or assume that extra write is required. The developer's guarded EDL/recovery route
+retains and verifies the phone's existing stock vbmeta. Never erase userdata when merely updating an existing
+compatible installation; the first-install wipe in the report destroys apps and data.
+
+For the public build's radio and haptic reports, see the
+[issue review and non-root diagnostics](docs/github-issues-20261027.md).
 
 ## 5. Building from source
 

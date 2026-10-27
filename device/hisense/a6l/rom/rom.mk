@@ -98,8 +98,8 @@ PRODUCT_VENDOR_PROPERTIES += \
 # rom-v2 integration (agent merge, 25 Sep 2026): everything proven or built on 23-25 Sep, merged into ONE product.
 # Ledger: docs/rom-integration-ledger.md. Details: docs/merge-20260925.md. Kernel modules/firmware are staged by
 # tools/stage-rom-v2-prebuilts.sh (rom-files.mk); the V75 DTB is built by tools/build-rom-v2-dt.sh.
-# RF stays OFF by default (persist.vendor.a6l.radio=0: Pierre enables it); charger driver and IPA are loaded only when
-# their property is set (attended C2 / ipa2b walk first).
+# Radio, charger and IPA default to enabled on installed ROMs. An explicit persisted radio=0 remains respected.
+# IPA is loaded before the modem (see a6l-radio.sh); RAM bring-up RF gates are separate historical procedures.
 # =====================================================================================================================
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.a6l.rom.variant=v2 \
@@ -113,7 +113,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 # merge r4 (28 Sep 2026; docs/merge-20260928.md): persist.vendor.a6l.ipa now defaults to 1 - ipa4 (data3) proven on the
 # phone 27 Sep (data call, ping/DNS/HTTP) and the IPA driver MUST be loaded before the modem starts (a modem without the
-# AP IPA asserts when IMS comes up; order enforced in rom/bin/a6l-radio.sh). RF itself stays off (persist.vendor.a6l.radio=0).
+# AP IPA asserts when IMS comes up; order enforced in rom/bin/a6l-radio.sh). RF defaults on in installed ROMs (persist.vendor.a6l.radio=1).
 
 # --- charger policy (power 26 Sep / pwr27 27 Sep / merge r4): software JEITA + input-current guard for qcom_smbx, started
 # by init only when the charger group is enabled (persist.vendor.a6l.charger=1). Stock limits: rom/modules/charger.txt.

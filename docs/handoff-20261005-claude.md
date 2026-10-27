@@ -4,6 +4,14 @@ This supersedes the overlapping daily updates. The complete earlier record is
 [archived](archive/handoff-20261005-20261016-history.md); do not treat its old
 “current” images, pending tests or temporary observers as installed now.
 
+## Source changes after the last phone update — 27 October
+
+[GitHub issue review](github-issues-20261027.md): haptics startup-cache patch and
+missing-radio-default safeguard are prepared locally. Only the vibrator library
+was rebuilt; no new vendor image, flash or release was made. The installed phone
+hashes below remain the last verified state. Rootless remote-unit diagnostics
+and physical haptics acceptance are described in that review.
+
 ## Current phone and installed build
 
 **Diagnostic cleanup completed and verified on 16 October at20:36UTC.**

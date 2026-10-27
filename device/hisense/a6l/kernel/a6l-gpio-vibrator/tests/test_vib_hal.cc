@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
+#include <vector>
 #include "vib_test_api.h"
 
 #define ALOGE(...) ((void)0)
@@ -29,6 +30,21 @@ public:
 private:
     int write_value(const char *file, const char *value);
 };
+
+// Only the types used by the extracted production getSupportedEffects() method.
+namespace ndk {
+struct ScopedAStatus { static ScopedAStatus ok() { return {}; } };
+}
+enum class Effect { CLICK, DOUBLE_CLICK, TICK, THUD, POP, HEAVY_CLICK,
+                    RINGTONE_12, RINGTONE_13, RINGTONE_14, RINGTONE_15 };
+class VibratorOL {
+public:
+    LedVibratorDevice ledVib;
+    struct { bool mSupportEffects = false; } ff;
+    struct { int mEnabled = 0; } Offload;
+    ndk::ScopedAStatus getSupportedEffects(std::vector<Effect>* effects);
+};
+#include "effect_methods.inc"
 
 static int fails;
 #define CHECK(c) do { if (c) printf("ok   %s\n", #c); else { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
@@ -70,12 +86,35 @@ int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // ordering: the service constructs its devices once; before the module is loaded nothing is detected
     { LedVibratorDevice early; CHECK(!early.mDetected); }
+    // Android queries/caches effects before misc loads the motor driver. The
+    // unpatched getter returns six effects here; perform later rejects them.
+    std::vector<Effect> cached;
+    { VibratorOL early;
+      CHECK(!early.ledVib.mDetected);
+      early.getSupportedEffects(&cached); CHECK(cached.empty());
+      cached = {Effect::CLICK};
+      early.getSupportedEffects(&cached); CHECK(cached.empty());
+      early.Offload.mEnabled = 1;
+      early.getSupportedEffects(&cached); CHECK(cached.empty());
+      // A real FF effect backend still reports its six (or ten offload) effects.
+      early.ff.mSupportEffects = true; early.Offload.mEnabled = 0;
+      early.getSupportedEffects(&cached); CHECK(cached.size() == 6);
+      early.Offload.mEnabled = 1;
+      early.getSupportedEffects(&cached); CHECK(cached.size() == 10);
+    }
     // failed LED registration fails the probe (no half-registered vibrator)
     kd_set_led_register_err(-EEXIST); CHECK(kd_probe() == -EEXIST); kd_set_led_register_err(0);
     CHECK(kd_probe() == 0);
     CHECK(std::string(kd_led_name()) == "vibrator");
     LedVibratorDevice led;
     CHECK(led.mDetected);           // VibratorOL uses this backend in on()/off(); caps = ON_CALLBACK only
+    { VibratorOL restarted;
+      CHECK(restarted.ledVib.mDetected);
+      restarted.getSupportedEffects(&cached); CHECK(cached.empty());
+      // Reusing an output vector must not retain previously reported FF effects.
+      cached = {Effect::CLICK}; restarted.ff.mSupportEffects = true;
+      restarted.getSupportedEffects(&cached); CHECK(cached.empty());
+    }
     CHECK(!led.mIsLdo);             // no 50..15000 ms HAL clamp: the driver caps
     CHECK(kd_gpio() == 0);
     // on(400): state=1, duration=400, activate=1 -> GPIO high for 400 ms, then low

@@ -8,7 +8,7 @@
 #                that never returned). post-fs-data waits for it BOUNDED (a6l_display_wait, <= 45 s) before the EGL copy.
 #   fs         : mount_all (userdata formatted on first boot, persist read-only)
 #   boot       : USB gadget controller; sensor registry + ADSP + audio card + TMD3702 (a6l-modules.sh adsp)
-#   radio      : ONLY when persist.vendor.a6l.radio=1 (RF: needs Pierre's explicit go) -> a6l-radio.sh
+#   radio      : ONLY when persist.vendor.a6l.radio=1 (enabled by default; explicit 0 keeps RF off) -> a6l-radio.sh
 import /vendor/etc/init/hw/init.a6l.usb.rc
 
 on early-init
@@ -70,6 +70,10 @@ on post-fs-data
     # publishes vendor.a6l.gpu within 30 s of its start, even if an insmod hangs (then angle), so the copy below is final.
     exec_start a6l_display_wait
     setprop persist.graphics.egl ${vendor.a6l.gpu:-angle}
+    # A rootless user install must not need adb root to bootstrap the modem.
+    # Default only an absent/empty value; preserve a persisted explicit 0.
+    # load_persist_props runs before this vendor post-fs-data action (see above).
+    setprop persist.vendor.a6l.radio ${persist.vendor.a6l.radio:-1}
 
 # merge2 (25 Sep 2026, Astra R14): debug-variant adb key pre-trust (ro.vendor.a6l.debug.adbkey=1) moved to
 # rom/debug/init.a6l.adbkey-debug.rc on system_ext by selinux-20261007 pass 2: writing /data/misc/adb (core data) from a
@@ -152,8 +156,8 @@ on property:init.svc.vendor.a6l_modules_adsp=stopped
 # r5 review fix F49 (29 Sep 2026): vendor.qti.vibrator (class hal) probes its devices ONCE in its constructor, normally
 # before the misc group has loaded a6l_gpio_vib.ko -> no device -> on() "succeeds" with no effect. Restart it once the
 # misc group (insmod probes synchronously) is done, so it finds /sys/class/leds/vibrator. `restart` starts it if it is
-# not running yet; the framework's vibrator HalController reconnects after the restart (capabilities unchanged:
-# CAP_ON_CALLBACK with or without a device).
+# not running yet. getSupportedEffects must report an empty list even before the LED exists: Android caches that
+# early list. See rom/android/patches/vendor/qcom/opensource/vibrator/0001-gpio-haptics-fallback.patch.
 on property:init.svc.vendor.a6l_modules_misc=stopped
     restart vendor.qti.vibrator
 
@@ -192,8 +196,9 @@ service a6l_bootinfo /vendor/bin/a6l-modules.sh bootinfo
     stdio_to_kmsg
     seclabel u:r:vendor_modprobe:s0
 
-# ---- radio (modem, Wi-Fi, Bluetooth): OFF unless Pierre enables it --------------------------------------------
-# adb shell setprop persist.vendor.a6l.radio 1   (then reboot, or: adb shell setprop ctl.start a6l_radio)
+# ---- radio (modem, Wi-Fi, Bluetooth): ON by default; explicit persisted 0 keeps RF off -------------------------
+# User builds need no root for startup. Normal mobile-radio control uses Android's SIM/airplane-mode settings.
+# a6l_radio is a one-shot starter: init.svc.a6l_radio=stopped after success is expected; inspect vendor.a6l.radio.state.
 # rmtfs serves the REAL modemst1/modemst2/fsg/fsc partitions (normal installed-ROM behaviour). rom-v1 default is
 # READ-ONLY (-r: the modem's EFS writes stay in RAM and are lost at reboot); persist.vendor.a6l.rmtfs_rw=1 makes it
 # write through to modemst1/modemst2 like stock. See docs/flash-20260924.md.

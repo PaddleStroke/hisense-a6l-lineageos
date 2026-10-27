@@ -1,0 +1,27 @@
+From: A6L port maintainers
+Subject: [PATCH] vibrator: do not cache FF effects before the GPIO motor probes
+
+A6L uses an on/off GPIO motor through LedVibratorDevice. With no backend
+present at first enumeration, getSupportedEffects() still returned six FF
+effects. Android caches those; restarting the HAL after the LED probes does
+not replace the cached list. perform() then rejects every cached effect.
+Return an explicitly empty list for LED and absent-effect backends, so the
+framework uses its stock fallback waveforms. Preserve actual FF backends.
+
+--- a/aidl/VibratorOL/Vibrator.cpp
++++ b/aidl/VibratorOL/Vibrator.cpp
+@@ -693,8 +693,13 @@
+ }
+
+ ndk::ScopedAStatus VibratorOL::getSupportedEffects(std::vector<Effect>* _aidl_return) {
+-    if (ledVib.mDetected)
++    // Android caches this list before the A6L GPIO motor may be probed. Do not
++    // advertise FF effects without an FF effect backend: after the LED-backed
++    // HAL restarts, perform() rejects them and Android skips its fallback.
++    if (ledVib.mDetected || !ff.mSupportEffects) {
++        _aidl_return->clear();
+         return ndk::ScopedAStatus::ok();
++    }
+
+         if (Offload.mEnabled == 1) {
+             *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::THUD,
