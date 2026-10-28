@@ -4,6 +4,34 @@ This supersedes the overlapping daily updates. The complete earlier record is
 [archived](archive/handoff-20261005-20261016-history.md); do not treat its old
 “current” images, pending tests or temporary observers as installed now.
 
+## Local artifact cleanup — 28 October
+
+Obsolete images and output-only builds were removed at the owner's request to
+free C-drive space. Exact manifests/receipts are in ignored
+`logs/disk-cleanup-20261028/`. Windows cleanup removed failed stock-transfer
+archives, obsolete round23/27/28/29 images and old repeated recovery snapshots.
+The verified raw stock backup, original ROM-install stock capture and latest
+recovery capture remain. Personal media, sources and signing keys were kept.
+
+WSL: old kit image payloads, five early framework/QEMU payload pairs, redundant
+release staging/target-files archives and eight obsolete kernel O= output trees
+were removed. Historical kit scripts/logs remain, but those old kits no longer
+contain installable images. Current Android build intermediates, kernel sources,
+the V67/r5/release build outputs and the current kernel's idn-vma output remain.
+Small configs, symbols, Images and logs from removed O= trees are retained in
+`/home/a6l/cleanup-retained-metadata-20261028/`.
+
+The retained complete current installer is
+`/home/a6l/rom-v2/kit-r7c-wake-power-diag-revert-20261016/rom-v2`
+(booted338859/vendor4ddfbd57/system4a2753bb); full stage verification passed after
+cleanup. The public October13 installer `kit-r7c-user-20261013` also remains and
+its image hashes were verified. No phone action or flash was performed.
+
+WSL unused blocks were trimmed. Virtual-disk compaction is prepared but pending
+owner coordination because another RetroStoneVC WSL session was running; it also
+requires Windows Administrator elevation. Do not stop that session without the
+owner's confirmation. No cleanup job is left running.
+
 ## Source changes after the last phone update — 27 October
 
 [GitHub issue review](github-issues-20261027.md): haptics startup-cache patch and
