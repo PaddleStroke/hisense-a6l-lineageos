@@ -23,6 +23,11 @@
 # sees a wiped partition and formats it on the first boot ('formattable'). (Stock FDE footer: see docs/flash-20260924.md, restore.)
 /dev/block/by-name/userdata /data              ext4    noatime,nosuid,nodev,noauto_da_alloc  wait,check,formattable,reservedsize=128M
 # Stock calibration/persist data: READ-ONLY (WLAN MAC wlan_mac.bin, sensors sns.reg, BT/cal). 'noload' = never replay a journal.
+# /cache (stock GPT "cache", ext4 from stock): REQUIRED for OTA updates from Settings (20 Nov 2026 review). On a non-A/B
+# device RecoverySystem.installPackage/uncrypt write /cache/recovery/{uncrypt_file,block.map} and recovery reads the same
+# partition; without this mount /cache is a read-only directory of the system image and every install request fails.
+# nofail: a missing or damaged cache partition must never stop the boot. No `discard` (see r6e above).
+/dev/block/by-name/cache    /cache             ext4    noatime,nosuid,nodev                                      wait,check,formattable,nofail
 /dev/block/by-name/persist  /mnt/vendor/persist ext4   ro,nosuid,nodev,noexec,noload                             wait,nofail
 # Stock modem/DSP/BT firmware partitions (vfat/ext4, read-only, informational; the ROM ships its firmware in /vendor/firmware)
 /dev/block/by-name/modem    /mnt/vendor/firmware_mnt vfat ro,shortname=lower,uid=0,gid=1000,dmask=227,fmask=337    wait,nofail
