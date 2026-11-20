@@ -453,7 +453,14 @@ ScopedAStatus A6lRadioData::setupDataCall(int32_t serial, AccessNetwork accessNe
                                                                    : ::a6l::radio::Protocol::V4;
         LOG(INFO) << "[" << serial << "] setupDataCall proto=" << toString(proto) << " roaming=" << roaming;
         // DSDS: the IPA port (DPM + WDA data format) belongs to slot 1's manager
-        if (core.sub() > 0) ModemCore::get(1).data().prepareFormat();
+        if (core.sub() > 0 && !ModemCore::get(1).data().prepareFormat()) {
+            LOG(WARNING) << "[" << serial << "] setupDataCall: shared modem port setup failed";
+            res.cause = aidlData::DataCallFailCause::ERROR_UNSPECIFIED;
+            res.suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG;
+            res.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
+            respond()->setupDataCallResponse(noError(serial), res);
+            return;
+        }
         auto o = core.data().setup(rq);
         if (!o.ok) {
             LOG(WARNING) << "[" << serial << "] setupDataCall failed cause=0x" << std::hex << o.failCause << " "

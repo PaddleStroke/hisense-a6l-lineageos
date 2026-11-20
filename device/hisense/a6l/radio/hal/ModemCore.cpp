@@ -1110,8 +1110,12 @@ void ModemCore::pumpSms() {
 void ModemCore::smsClientReconnected() {
     {
         std::lock_guard<std::mutex> l(mSmsLock);
-        if (!mSmsQueue.empty() && mSmsQueue.front().delivered && mSmsQueue.front().gen == mSmsGen)
-            mSmsQueue.front().delivered = false;
+        if (!mSmsQueue.empty() && mSmsQueue.front().delivered) {
+            if (mSmsQueue.front().gen == mSmsGen)
+                mSmsQueue.front().delivered = false;
+            else
+                mSmsQueue.pop_front();  // the new client has no ACK pending for the old modem
+        }
     }
     post([this] { pumpSms(); });
 }

@@ -123,7 +123,10 @@ void LocClient::handlePacket(const QrtrAddr& from, const std::vector<uint8_t>& p
     }
     if (m.type == qmi::kResponse) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (waiting_.count(m.txn)) {
+        auto pending = waiting_.find(m.txn);
+        if (pending != waiting_.end() && pending->second.msgId == m.msgId &&
+            from.node == pending->second.peer.node && from.port == pending->second.peer.port &&
+            up_ && from.node == server_.node && from.port == server_.port && !done_.count(m.txn)) {
             done_[m.txn] = std::make_shared<qmi::Message>(m);
             cv_.notify_all();
         } else if (log_) {
@@ -131,7 +134,13 @@ void LocClient::handlePacket(const QrtrAddr& from, const std::vector<uint8_t>& p
         }
         return;
     }
-    if (m.type == qmi::kIndication && onInd_) onInd_(m);
+    if (m.type == qmi::kIndication && onInd_) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!up_ || from.node != server_.node || from.port != server_.port) return;
+        }
+        onInd_(m);
+    }
 }
 
 int LocClient::request(qmi::Message req, qmi::Message* resp, int timeoutMs) {
@@ -140,10 +149,12 @@ int LocClient::request(qmi::Message req, qmi::Message* resp, int timeoutMs) {
     uint16_t txn;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!up_) return -2;
         txn = nextTxn_++;
         if (nextTxn_ == 0) nextTxn_ = 1;
-        waiting_[txn] = true;
+        if (waiting_.count(txn)) return -1;
         to = server_;
+        waiting_.emplace(txn, ExpectedResponse{to, req.msgId});
     }
     req.type = qmi::kRequest;
     req.txn = txn;
@@ -155,19 +166,23 @@ int LocClient::request(qmi::Message req, qmi::Message* resp, int timeoutMs) {
         return -1;
     }
     std::unique_lock<std::mutex> lk(mu_);
+    auto sameServer = [&] { return up_ && to.node == server_.node && to.port == server_.port; };
     bool got = cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                            [&] { return done_.count(txn) || !up_ || !running_; });
+                            [&] { return done_.count(txn) || !sameServer() || !running_; });
     waiting_.erase(txn);
-    if (!got || !done_.count(txn)) {
+    if (!got || !sameServer() || !done_.count(txn)) {
         done_.erase(txn);
-        return up_ ? -1 : -2;
+        return sameServer() ? -1 : -2;
     }
     auto r = done_[txn];
     done_.erase(txn);
     lk.unlock();
     if (resp) *resp = *r;
     uint16_t result = 0, error = 0;
-    if (!r->getResult(&result, &error)) return 0;
+    if (!r->getResult(&result, &error)) {
+        if (log_) log_(kLogWarn, "QMI response missing or malformed result for message " + hex16(req.msgId));
+        return -1;
+    }
     if (result == 0) return 0;
     return error ? error : 0xffff;
 }

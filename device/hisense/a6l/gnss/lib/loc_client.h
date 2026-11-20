@@ -73,7 +73,11 @@ class LocClient {
     QrtrAddr server_;
     uint16_t nextTxn_ = 1;
     std::map<uint16_t, std::shared_ptr<qmi::Message>> done_;   // txn -> response
-    std::map<uint16_t, bool> waiting_;
+    struct ExpectedResponse {
+        QrtrAddr peer;
+        uint16_t msgId;
+    };
+    std::map<uint16_t, ExpectedResponse> waiting_;
 };
 
 struct EngineConfig {

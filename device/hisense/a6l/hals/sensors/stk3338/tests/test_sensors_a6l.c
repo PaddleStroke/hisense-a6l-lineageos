@@ -850,6 +850,7 @@ int main(int argc, char **argv)
 		mkdir(p, 0700);
 		static const char *files[][2] = { { "in_illuminance_raw", "100\n" }, { "in_illuminance_scale", "0.5\n" },
 			{ "in_proximity_raw", "40\n" }, { "events/in_proximity_thresh_rising_value", "600\n" },
+			{ "events/in_proximity_thresh_falling_value", "300\n" },
 			{ "events/in_proximity_thresh_rising_en", "1\n" }, { "events/in_proximity_thresh_falling_en", "1\n" },
 			{ "name", "stk3338\n" } };
 		for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {

@@ -189,9 +189,9 @@ ScopedAStatus Gnss::setCallback(const std::shared_ptr<IGnssCallback>& callback) 
 
 ScopedAStatus Gnss::close() {
     ALOGI("close");
+    std::lock_guard<std::mutex> lk(mMutex);
     mActive = false;
     if (mEngine) mEngine->setActive(false);
-    std::lock_guard<std::mutex> lk(mMutex);
     mCallback = nullptr;
     return ScopedAStatus::ok();
 }
@@ -199,16 +199,22 @@ ScopedAStatus Gnss::close() {
 ScopedAStatus Gnss::start() {
     ALOGI("start");
     ensureEngine();
-    mActive = true;
-    mEngine->setActive(true);
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mActive = true;
+        mEngine->setActive(true);
+    }
     if (auto c = cb()) c->gnssStatusCb(IGnssCallback::GnssStatusValue::SESSION_BEGIN);
     return ScopedAStatus::ok();
 }
 
 ScopedAStatus Gnss::stop() {
     ALOGI("stop");
-    mActive = false;
-    if (mEngine) mEngine->setActive(false);
+    {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mActive = false;
+        if (mEngine) mEngine->setActive(false);
+    }
     if (auto c = cb()) c->gnssStatusCb(IGnssCallback::GnssStatusValue::SESSION_END);
     return ScopedAStatus::ok();
 }

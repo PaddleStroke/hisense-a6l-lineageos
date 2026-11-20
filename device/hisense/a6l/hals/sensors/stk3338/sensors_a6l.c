@@ -453,11 +453,18 @@ static int a6l_poll(struct sensors_poll_device_t *d, sensors_event_t *out, int c
 		}
 		/* F4: the initial event stays pending until a valid reading exists */
 		if (n < count && c->prox_on && c->prox_initial) {
-			long raw = read_long(c, "in_proximity_raw", -1);
-			long thd = read_long(c, "events/in_proximity_thresh_rising_value", 120);
-			if (raw >= 0) {
+			long near = read_long(c, "in_proximity_near", -1);
+			if (near < 0) {
+				/* Older modules lack FLAG_NF access. Only report a definitive raw reading. */
+				long raw = read_long(c, "in_proximity_raw", -1);
+				long high = read_long(c, "events/in_proximity_thresh_rising_value", -1);
+				long low = read_long(c, "events/in_proximity_thresh_falling_value", -1);
+				if (raw >= 0 && low >= 0 && low < high && (raw > high || raw < low))
+					near = raw > high;
+			}
+			if (near == 0 || near == 1) {
 				c->prox_initial = 0;
-				ev_prox(&out[n++], raw >= thd);
+				ev_prox(&out[n++], near);
 			}
 		}
 		if (n < count && c->light_on && tnow >= c->light_next) {
@@ -512,7 +519,7 @@ static int a6l_poll(struct sensors_poll_device_t *d, sensors_event_t *out, int c
 			timeout = PROX_RETRY_MS;
 		int64_t dl[4];
 		int ndl = 0;
-		if (c->prox_on && c->evfd < 0)
+		if (c->prox_on && c->evfd < 0 && c->sys[0])
 			dl[ndl++] = c->evfd_retry;
 		if (c->prox_on && c->evfd >= 0)
 			dl[ndl++] = c->prox_live;		/* F4: liveness probe */

@@ -104,6 +104,7 @@ if '--stk' in args:
     open(d + '/in_illuminance_scale', 'w').write('0.5\n')
     open(d + '/in_proximity_raw', 'w').write('40\n')
     open(d + '/events/in_proximity_thresh_rising_value', 'w').write('600\n')
+    open(d + '/events/in_proximity_thresh_falling_value', 'w').write('300\n')
     for e in ('rising', 'falling'):   # r5 F3: the HAL drives the PS interrupt enable; driver default = enabled
         open(d + f'/events/in_proximity_thresh_{e}_en', 'w').write('1\n')
 feed.close()

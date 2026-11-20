@@ -65,16 +65,16 @@ ScopedAStatus RadioSim::areUiccApplicationsEnabled(int32_t serial) {
     return ok();
 }
 
-ScopedAStatus RadioSim::changeIccPin2ForApp(int32_t serial, const std::string& oldPin2,
-                                            const std::string& newPin2, const std::string& aid) {
-    LOG_NOT_SUPPORTED << oldPin2 << ' ' << newPin2 << ' ' << aid;
+ScopedAStatus RadioSim::changeIccPin2ForApp(int32_t serial, const std::string&,
+                                            const std::string&, const std::string&) {
+    LOG_NOT_SUPPORTED;
     respond()->changeIccPin2ForAppResponse(notSupported(serial), -1);
     return ok();
 }
 
-ScopedAStatus RadioSim::changeIccPinForApp(int32_t serial, const std::string& oldPin,
-                                           const std::string& newPin, const std::string& aid) {
-    LOG_NOT_SUPPORTED << oldPin << ' ' << newPin << ' ' << aid;
+ScopedAStatus RadioSim::changeIccPinForApp(int32_t serial, const std::string&,
+                                           const std::string&, const std::string&) {
+    LOG_NOT_SUPPORTED;
     respond()->changeIccPinForAppResponse(notSupported(serial), -1);
     return ok();
 }
@@ -253,9 +253,9 @@ ScopedAStatus RadioSim::setUiccSubscription(int32_t serial, const aidl::SelectUi
     LOG_AND_RETURN_DEPRECATED();
 }
 
-ScopedAStatus RadioSim::supplyIccPin2ForApp(int32_t serial, const std::string& pin2,
-                                            const std::string& aid) {
-    LOG_NOT_SUPPORTED << pin2 << ' ' << aid;
+ScopedAStatus RadioSim::supplyIccPin2ForApp(int32_t serial, const std::string&,
+                                            const std::string&) {
+    LOG_NOT_SUPPORTED;
     respond()->supplyIccPin2ForAppResponse(notSupported(serial), -1);
     return ok();
 }
@@ -268,23 +268,23 @@ ScopedAStatus RadioSim::supplyIccPinForApp(int32_t serial, const std::string& pi
     return ok();
 }
 
-ScopedAStatus RadioSim::supplyIccPuk2ForApp(int32_t serial, const std::string& puk2,
-                                            const std::string& pin2, const std::string& aid) {
-    LOG_NOT_SUPPORTED << puk2 << ' ' << pin2 << ' ' << aid;
+ScopedAStatus RadioSim::supplyIccPuk2ForApp(int32_t serial, const std::string&,
+                                            const std::string&, const std::string&) {
+    LOG_NOT_SUPPORTED;
     respond()->supplyIccPuk2ForAppResponse(notSupported(serial), -1);
     return ok();
 }
 
-ScopedAStatus RadioSim::supplyIccPukForApp(int32_t serial, const std::string& puk,
-                                           const std::string& pin, const std::string& aid) {
-    LOG_NOT_SUPPORTED << puk << ' ' << pin << ' ' << aid;
+ScopedAStatus RadioSim::supplyIccPukForApp(int32_t serial, const std::string&,
+                                           const std::string&, const std::string&) {
+    LOG_NOT_SUPPORTED;
     respond()->supplyIccPukForAppResponse(notSupported(serial), -1);
     return ok();
 }
 
-ScopedAStatus RadioSim::supplySimDepersonalization(int32_t serial, aidl::PersoSubstate pss,
-                                                   const std::string& controlKey) {
-    LOG_NOT_SUPPORTED << pss << ' ' << controlKey;
+ScopedAStatus RadioSim::supplySimDepersonalization(int32_t, aidl::PersoSubstate,
+                                                   const std::string&) {
+    LOG_NOT_SUPPORTED;
     return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 

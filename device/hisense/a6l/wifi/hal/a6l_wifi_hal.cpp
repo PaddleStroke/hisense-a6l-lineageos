@@ -285,6 +285,12 @@ wifi_error a6l_wait_for_driver_ready() {
             ALOGI("driver ready: %s present, vendor.a6l.wlan.state=%s after %d ms", ifname.c_str(), state, i * 100);
             return WIFI_SUCCESS;
         }
+        if (present && strcmp(state, "missing") == 0) {
+            // The one-shot radio setup finished waiting and will not touch
+            // this late interface's MAC address.
+            ALOGW("%s appeared after radio setup timed out; retaining its current MAC", ifname.c_str());
+            return WIFI_SUCCESS;
+        }
         if (!present && strcmp(radio, "1") != 0) {
             ALOGE("%s absent and persist.vendor.a6l.radio!=1: the modem (and so WCN3990 Wi-Fi) is not started",
                   ifname.c_str());

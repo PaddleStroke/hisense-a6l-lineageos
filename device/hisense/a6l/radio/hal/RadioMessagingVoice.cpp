@@ -323,8 +323,9 @@ ScopedAStatus A6lRadioVoice::dial(int32_t serial, const aidlVoice::Dial& d) {
             return;
         }
         auto r = qv::dial(slotCore().ctl(), req, &id);
+        const auto serving = slotCore().serving();
         LOG(INFO) << "[" << serial << "] dial slot" << slotCore().sub() + 1 << " -> " << r.describe() << " call id "
-                  << int(id) << " rat_before=" << (slotCore().serving() ? qmi::nas::radioIfList(*slotCore().serving()) : "?");
+                  << int(id) << " rat_before=" << (serving ? qmi::nas::radioIfList(*serving) : "?");
         respond()->dialResponse(r.ok() ? noError(serial) : errorResponse(serial, toRadioError(r)));
     });
     return ok();
