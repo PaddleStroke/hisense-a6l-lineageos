@@ -29,7 +29,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
 +	bool a6l_psy_registered;
 +	struct delayed_work a6l_chg_work;
 +	int a6l_chg;			/* external power online, as last logged: -1 not known yet, 0, 1 */
-+	bool a6l_chg_applied;		/* value in the controller's 0x8b: 0 after every reset (LCD on, 0xff frame) */
++	int a6l_chg_applied;		/* verified value in 0x8b, -1 if a write or its readback failed */
 +	bool a6l_chg_off_pending;	/* online 0 seen, waiting a6l_chg_off_ms before charger mode 0 */
 +	unsigned long a6l_chg_off_since;
 +	unsigned long a6l_chg_due;	/* no 0x8b write before this (controller firmware up after a reset) */
@@ -74,7 +74,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
 
  static unsigned int edt_a6l_active(struct edt_ft5x06_ts_data *tsdata)
  {
-@@ -446,6 +478,128 @@
+@@ -446,6 +478,129 @@
  {
  	return tsdata->tdata_offset == 3 && rdbuf[2] == 0xff && rdbuf[3] == 0xff && rdbuf[4] == 0xff &&
  	       rdbuf[5] == 0xff && rdbuf[6] == 0xff;
@@ -155,6 +155,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
 +				t->a6l_chg_tries = 0;
 +				t->a6l_st.chg_writes++;
 +			} else {
++				t->a6l_chg_applied = -1;
 +				t->a6l_st.chg_errors++;
 +				if (++t->a6l_chg_tries < A6L_CHG_TRIES) {
 +					if (!next || msecs_to_jiffies(A6L_CHG_RETRY_MS) < next)
@@ -203,7 +204,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  }
 
  enum edt_a6l_why { EDT_A6L_IRQ, EDT_A6L_KICK, EDT_A6L_PRC };
-@@ -515,6 +669,7 @@
+@@ -515,6 +670,7 @@
  	if (edt_a6l_reset_state(tsdata, rdbuf)) {
  		tsdata->a6l_st.reset++;
  		tsdata->a6l_st.lifted_lcd += edt_a6l_lift_all(tsdata);
@@ -211,7 +212,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  		goto unlock;
  	}
  	if (!edt_a6l_frame_ok(tsdata, rdbuf)) {
-@@ -586,6 +741,7 @@
+@@ -586,6 +742,7 @@
  		 t->a6l_st.prc_reads, t->a6l_st.prc_recovered, t->a6l_st.prc_lifted);
  	if (!READ_ONCE(t->a6l_dying))
  		mod_delayed_work(system_wq, &t->a6l_work, msecs_to_jiffies(a6l_settle_ms + 10));
@@ -219,7 +220,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  	mutex_unlock(&t->a6l_lock);
  	return 0;
  }
-@@ -598,6 +754,7 @@
+@@ -598,6 +755,7 @@
  	mutex_lock(&t->a6l_lock);
  	t->a6l_lcd_on = false;
  	t->a6l_kick = false;
@@ -227,7 +228,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  	n = edt_a6l_lift_all(t);
  	t->a6l_st.lifted_lcd += n;
  	t->a6l_st.lcd_off++;
-@@ -700,11 +857,14 @@
+@@ -700,11 +858,14 @@
  	struct edt_ft5x06_ts_data *tsdata = arg;
 
  	WRITE_ONCE(tsdata->a6l_dying, true);
@@ -242,7 +243,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  }
 
  static void edt_a6l_init(struct edt_ft5x06_ts_data *tsdata)
-@@ -712,8 +872,11 @@
+@@ -712,8 +873,11 @@
  	mutex_init(&tsdata->a6l_lock);
  	INIT_DELAYED_WORK(&tsdata->a6l_work, edt_a6l_work_fn);
  	INIT_DELAYED_WORK(&tsdata->a6l_follow_work, edt_a6l_follow_work_fn);
@@ -254,7 +255,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  	tsdata->a6l = true;
  }
 
-@@ -965,12 +1128,13 @@
+@@ -965,12 +1129,13 @@
  		return sysfs_emit(buf, "a6l=0\n");
  	mutex_lock(&t->a6l_lock);
  	len = sysfs_emit(buf,
@@ -270,7 +271,7 @@ Applies on top of a6l-edt-ft5x06-ft8719-tddi.patch; focaltech,ft8719 only.
  	mutex_unlock(&t->a6l_lock);
  	return len;
  }
-@@ -1757,6 +1921,7 @@
+@@ -1757,6 +1922,7 @@
  			return error;
  		edt_a6l_add_panel_property(tsdata);
  		edt_a6l_follow(tsdata);

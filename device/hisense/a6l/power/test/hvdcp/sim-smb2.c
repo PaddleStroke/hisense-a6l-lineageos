@@ -31,6 +31,7 @@ static struct {
 	int overshoot_uv;	/* added on FORCE_9V */
 	int pulse_uv;		/* QC3 step (200 mV normally) */
 	int noraise, stuck_hi;	/* adapter ignores raise / ignores FORCE_5V */
+	int vbus_read_fail, ramp_icl_fail;
 	int load_ua, ignore_icl;
 	int hot;
 	int pullup;		/* power29: USB gadget D+ pull-up on a wall charger -> APSD result OCP (1) or FLOAT (2), no HVDCP */
@@ -99,6 +100,7 @@ int regmap_write(struct regmap *map, unsigned int reg, unsigned int val)
 {
 	unsigned int off = reg - 0x1000;
 	(void)map; assert(reg >= 0x1000 && reg < 0x1800);
+	if (m.ramp_icl_fail && off == 0x370 && val == 40) return -EIO;
 	if (trace_on) fprintf(trace_f, "W 0x%04x 0x%02x\n", reg, val & 0xff);
 	if (off == 0x343) { cmd_hvdcp(val); return 0; }
 	if (off == 0x341) { if (val & 1) { m.n_apsd_rerun++; apsd_start(); } return 0; }
@@ -121,6 +123,7 @@ int iio_read_channel_processed(struct iio_channel *c, int *val)
 {
 	int icl = R(0x370) * 25000;
 	model_update();
+	if (c->which == 0 && m.vbus_read_fail) return -EIO;
 	if (!m.plugged) { *val = 0; return 0; }
 	if (R(0x340) & 1) { *val = c->which == 0 ? m.vbus : 0; return 0; }	/* suspended: VBUS still measured */
 	*val = c->which == 0 ? m.vbus : (m.ignore_icl ? m.load_ua : min_t(int, m.load_ua, icl));
@@ -393,6 +396,26 @@ static void run_all(void)
 	m.overshoot_uv = 0; unplug(); run_for(100); plug(AD_QC2); run_for(12000);
 	EXPECT("p30 fast replug (0.1 s): fresh detection, active 9 V", !strcmp(st(), "active") && m.vbus == 9000000);
 	EXPECT("p30 12 V never", m.n_force12 == 0);
+
+	/* Neither an unverified 5 V fallback nor a failed ramp ICL is a successful transition. */
+	reset_world(AD_QC2, 1, 1000000, 9000000); do_probe(); run_for(10000);
+	m.stuck_hi = 1; m.vbus_read_fail = 1;
+	set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(5000);
+	EXPECT("unreadable VBUS: disable latches failed and suspends input",
+	       !strcmp(st(), "failed") && (R(0x340) & 1) && icl_reg() == 500000);
+	int raises = m.n_force9;
+	set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1"); run_for(10000);
+	EXPECT("re-enable with same cable: remains suspended and does not negotiate",
+	       !strcmp(st(), "failed") && (R(0x340) & 1) && m.n_force9 == raises);
+	{ union power_supply_propval v = { .intval = 1 };
+	  EXPECT("unverified VBUS: userspace cannot resume input",
+	         the_psy.desc->set_property(&the_psy, POWER_SUPPLY_PROP_STATUS, &v) == -EAGAIN); }
+	unplug(); run_for(3000);
+	EXPECT("unverified VBUS: unplug releases driver-owned suspend", !(R(0x340) & 1));
+
+	reset_world(AD_QC2, 1, 1000000, 9000000); do_probe();
+	m.ramp_icl_fail = 1; run_for(12000);
+	EXPECT("failed ramp ICL: no 9 V request", m.n_force9 == 0 && !strcmp(st(), "failed"));
 }
 #endif
 

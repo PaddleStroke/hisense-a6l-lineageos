@@ -285,6 +285,7 @@ static void testAdoptAndHandBack() {
     CHECK(symlink((G() + "/functions/ffs.adb").c_str(), (G() + "/configs/b.1/f1").c_str()) == 0, "init link f1");
     wr(G() + "/UDC", "a800000.usb");
     wr(R + "/udc/a800000.usb/soft_connect", "init-connect");
+    wr(R + "/udc/a800000.usb/state", "configured\n");
     eps("adb", 2, true);
     CHECK(g.matches(compose(kAdb)), "init adb binding matches compose(adb)");
     CHECK(!g.matches(compose(kMtp | kAdb)), "init adb binding does not match mtp,adb");

@@ -76,6 +76,7 @@ class Gadget {
     bool functionAvailable(const std::string& fn) const;  // functions/<fn> exists
     bool ffsReady(const Composition& c) const;   // all endpoint files present
     bool bind();                                 // write UDC + soft_connect connect
+    bool configured() const;                    // a host has enumerated the current UDC binding
     // r6c: bound AND carries exactly this composition (idProduct + the ordered configs/b.1/f* link targets), e.g. the
     // pre-framework adb binding made by init.a6l.usb.rc; such a gadget is adopted instead of unbound and re-bound.
     bool matches(const Composition& c) const;

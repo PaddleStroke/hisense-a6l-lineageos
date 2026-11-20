@@ -23,7 +23,7 @@ c "sepolicy: file_contexts labels the binary" "nocr $U/sepolicy/vendor/file_cont
 c "sepolicy: dir in the default A6L_SEPOLICY_DIRS" "nocr $D/rom/BoardConfig-rom.mk | grep -q '^A6L_SEPOLICY_DIRS ?=.* usb/sepolicy/vendor'"
 c "BoardConfig.mk includes BoardConfig-rom.mk" "nocr $D/BoardConfig.mk | grep -q 'include device/hisense/a6l/rom/BoardConfig-rom.mk'"
 P=$R/tools/rom-v2-pipeline.sh
-c "pipeline: syncs usb/" "nocr $P | grep -Eq '^  for d in .* usb( [a-z]+)*; do rm -rf [$]T/[$]d; cp -r [$]D/[$]d [$]T/[$]d; done'"
+c "pipeline: syncs usb/" "nocr $P | grep -Eq '^  for d in .* usb( [a-z]+)*; do .*sync-rom-inputs[.]py'"
 c "pipeline: CRLF-normalises usb/" "nocr $P | grep -Eq 'crlf .*[$]T/usb( |;)'"
 c "pipeline: hals/usb-gadget stub still excluded" "nocr $P | grep -q '^  rm -rf \$T/hals/usb-gadget'"
 c "product: no second IUsbGadget provider" "! nocr $D/rom/rom.mk $D/lineage_gsi_a6l.mk $D/a6l-software-graphics.mk | grep -v '^ *#' | grep -q 'usb.gadget-service\\.\\(example\\|qti\\)\\|hals/hals.mk'"

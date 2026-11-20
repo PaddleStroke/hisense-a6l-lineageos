@@ -163,7 +163,7 @@
  };
  
  static enum power_supply_property smb_properties[] = {
-@@ -565,6 +684,645 @@
+@@ -565,6 +684,682 @@
  			    val_raw);
  }
  
@@ -330,10 +330,13 @@
 +	return rc;
 +}
 +
-+static void a6l_hv_set_icl(struct smb_chip *chip, unsigned int ua)
++static int a6l_hv_set_icl(struct smb_chip *chip, unsigned int ua)
 +{
-+	chip->hv_icl_ua = ua;
-+	smb_set_current_limit(chip, ua);
++	int ret = smb_set_current_limit(chip, ua);
++
++	if (!ret)
++		chip->hv_icl_ua = ua;
++	return ret;
 +}
 +
 +static int a6l_hv_hw_config(struct smb_chip *chip, bool on)
@@ -368,17 +371,19 @@
 +}
 +
 +/* cable present (USBIN plugin RT status; stays set while the input is suspended, unlike the power path) */
-+static bool a6l_hv_present(struct smb_chip *chip)
++static int a6l_hv_present(struct smb_chip *chip)
 +{
 +	unsigned int rt = 0;
++	int ret = regmap_read(chip->regmap, chip->base + INT_RT_STS, &rt);
 +
-+	return !regmap_read(chip->regmap, chip->base + INT_RT_STS, &rt) && (rt & USBIN_PLUGIN_RT_STS_BIT);
++	return ret < 0 ? ret : !!(rt & USBIN_PLUGIN_RT_STS_BIT);
 +}
 +
 +/* back to 5 V; called with hv_lock held */
-+static void a6l_hv_to_5v(struct smb_chip *chip, int next_state, unsigned int icl_ua, const char *reason)
++static bool a6l_hv_to_5v(struct smb_chip *chip, int next_state, unsigned int icl_ua, const char *reason)
 +{
-+	int i, uv = -1;
++	int i, ret, uv = -1;
++	bool safe;
 +
 +	if (reason)
 +		strscpy(chip->hv_reason, reason, sizeof(chip->hv_reason));
@@ -387,29 +392,39 @@
 +		msleep(A6L_HV_PULSE_MS);
 +	}
 +	chip->hv_pulses = 0;
-+	regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, FORCE_5V_BIT);
++	ret = regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, FORCE_5V_BIT);
++	if (ret < 0)
++		dev_err(chip->dev, "A6L_HVDCP FORCE_5V write failed: %d\n", ret);
 +	for (i = 0; i < 20; i++) {
 +		msleep(100);
 +		if (a6l_hv_read_uv(chip, &uv) >= 0 && uv < A6L_HV_LOW_OK_UV)
 +			break;
 +	}
 +	chip->hv_uv = uv;
-+	a6l_hv_set_icl(chip, icl_ua);
-+	if (uv >= A6L_HV_LOW_OK_UV) {
++	safe = uv >= 0 && uv < A6L_HV_LOW_OK_UV;
++	if (!safe) {
 +		unsigned int cmd = 0;
 +
 +		/* r5 bug hunt power: remember that WE suspended the input (not userspace) so the unplug can release it */
-+		if (regmap_read(chip->regmap, chip->base + USBIN_CMD_IL, &cmd) >= 0 && !(cmd & USBIN_SUSPEND_BIT) &&
-+		    regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL, USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT) >= 0)
-+			chip->hv_susp = true;
-+		dev_err(chip->dev, "A6L_HVDCP still %d uV after FORCE_5V -> USB input SUSPENDED (%s)\n",
-+			uv, chip->hv_reason);
++		ret = regmap_read(chip->regmap, chip->base + USBIN_CMD_IL, &cmd);
++		if (ret >= 0 && !(cmd & USBIN_SUSPEND_BIT)) {
++			ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++						 USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
++			if (!ret)
++				chip->hv_susp = true;
++		}
++		dev_err(chip->dev, "A6L_HVDCP 5 V unverified (usbin %d uV): USB input suspend %s (%s)\n",
++			uv, ret < 0 ? "failed" : "set", chip->hv_reason);
++		icl_ua = min_t(unsigned int, icl_ua, A6L_HV_FAIL_ICL_UA);
 +		next_state = A6L_HV_FAILED;
++	} else {
++		dev_warn(chip->dev, "A6L_HVDCP back to 5V: %s (usbin %d uV, ICL %u uA, state %s)\n",
++			 chip->hv_reason, uv, icl_ua, a6l_hv_state_names[next_state]);
 +	}
-+	dev_warn(chip->dev, "A6L_HVDCP back to 5V: %s (usbin %d uV, ICL %u uA, state %s)\n",
-+		 chip->hv_reason, uv, icl_ua, a6l_hv_state_names[next_state]);
++	a6l_hv_set_icl(chip, icl_ua);
 +	chip->hv_state = next_state;
 +	power_supply_changed(chip->chg_psy);
++	return safe;
 +}
 +
 +static void a6l_hv_abort(struct smb_chip *chip, const char *why, int val)
@@ -495,10 +510,14 @@
 +
 +static void a6l_hv_start_raise(struct smb_chip *chip)
 +{
-+	int target = a6l_hv_target_uv(), n, uv;
++	int target = a6l_hv_target_uv(), n, ret, uv;
 +
 +	chip->hv_target_uv = target;
-+	a6l_hv_set_icl(chip, min_t(unsigned int, hvdcp_icl_ua, A6L_HV_RAMP_ICL_UA));
++	ret = a6l_hv_set_icl(chip, min_t(unsigned int, hvdcp_icl_ua, A6L_HV_RAMP_ICL_UA));
++	if (ret < 0) {
++		a6l_hv_abort(chip, "QC ramp current limit failed", ret);
++		return;
++	}
 +	if (chip->hv_qc == 2) {
 +		if (target < A6L_HV_MAX_UV) {
 +			snprintf(chip->hv_reason, sizeof(chip->hv_reason), "QC2 needs 9V target");
@@ -530,25 +549,43 @@
 +{
 +	struct smb_chip *chip = container_of(work, struct smb_chip, hvdcp_work.work);
 +	unsigned int apsd = 0, res = 0, rt = 0, st2 = 0, icl_raw = 0;
-+	int uv = -1, ua = -1, next = 0;
++	int uv = -1, ua = -1, next = 0, present;
 +
 +	mutex_lock(&chip->hv_lock);
 +	if (chip->hv_removing)
 +		goto out;
++	present = a6l_hv_present(chip);
++	if (present < 0) {
++		next = 2000;
++		goto out;
++	}
 +
 +	/* runtime disable: back to 5 V, HVDCP detection off */
 +	if (!hvdcp_enable) {
-+		if (chip->hv_state == A6L_HV_VERIFY || chip->hv_state == A6L_HV_ACTIVE ||
-+		    (chip->hv_state != A6L_HV_OFF && a6l_hv_read_uv(chip, &uv) >= 0 && uv >= A6L_HV_LOW_OK_UV))
-+			a6l_hv_to_5v(chip, A6L_HV_OFF, chip->dcp_icl_ua ? chip->dcp_icl_ua : SDP_CURRENT_UA,
-+				     "hvdcp_enable=0");
-+		if (chip->hv_hw_on)
-+			a6l_hv_hw_config(chip, false);
-+		a6l_hv_reset(chip, A6L_HV_OFF);
-+		if (chip->hv_susp && !a6l_hv_present(chip))
++		if (present && !chip->hv_susp && chip->hv_state != A6L_HV_OFF &&
++		    (chip->hv_state == A6L_HV_VERIFY || chip->hv_state == A6L_HV_ACTIVE ||
++		     a6l_hv_read_uv(chip, &uv) < 0 || uv >= A6L_HV_LOW_OK_UV) &&
++		    !a6l_hv_to_5v(chip, A6L_HV_OFF, chip->dcp_icl_ua ? chip->dcp_icl_ua : SDP_CURRENT_UA,
++				  "hvdcp_enable=0")) {
++			next = 2000;
++			goto out;
++		}
++		if (chip->hv_hw_on && a6l_hv_hw_config(chip, false) < 0) {
++			next = 2000;
++			goto out;
++		}
++		if (!present)
 +			a6l_hv_release_susp(chip);
 +		if (chip->hv_susp)
 +			next = 2000;	/* watch for the unplug */
++		else
++			a6l_hv_reset(chip, A6L_HV_OFF);
++		goto out;
++	}
++
++	/* An unverified fallback stays latched through re-enable until unplug. */
++	if (present && chip->hv_susp) {
++		next = 2000;
 +		goto out;
 +	}
 +
@@ -561,7 +598,7 @@
 +		chip->hv_deadline = jiffies + msecs_to_jiffies(A6L_HV_DETECT_MS);
 +	}
 +
-+	if (!a6l_hv_present(chip)) {
++	if (!present) {
 +		if (chip->hv_state != A6L_HV_IDLE && chip->hv_state != A6L_HV_OFF)
 +			dev_info(chip->dev, "A6L_HVDCP unplugged (state %s) -> idle\n",
 +				 a6l_hv_state_names[chip->hv_state]);
@@ -714,8 +751,8 @@
 +	case A6L_HV_FAILED:
 +		if (uv >= A6L_HV_LOW_OK_UV && chip->hv_state == A6L_HV_DCP)
 +			a6l_hv_abort(chip, "unexpected high USBIN at 5 V, uV", uv);
-+		else if (uv >= A6L_HV_LOW_OK_UV && regmap_read(chip->regmap, chip->base + USBIN_CMD_IL, &st2) >= 0 &&
-+			 !(st2 & USBIN_SUSPEND_BIT))
++		else if (chip->hv_state == A6L_HV_FAILED && !chip->hv_susp &&
++			 (uv < 0 || uv >= A6L_HV_LOW_OK_UV))
 +			a6l_hv_to_5v(chip, A6L_HV_FAILED, A6L_HV_FAIL_ICL_UA, NULL);
 +		next = 2000;	/* watch for unplug and the adapter */
 +		break;
@@ -809,7 +846,7 @@
  static void smb_status_change_work(struct work_struct *work)
  {
  	unsigned int charger_type, current_ua;
-@@ -575,8 +1333,11 @@
+@@ -575,8 +1370,11 @@
  	chip = container_of(work, struct smb_chip, status_change_work.work);
  
  	smb_get_prop_usb_online(chip, &usb_online);
@@ -822,7 +859,7 @@
  
  	for (count = 0; count < 3; count++) {
  		dev_dbg(chip->dev, "get charger type retry %d\n", count);
-@@ -606,6 +1367,10 @@
+@@ -606,6 +1404,10 @@
  		break;
  	case POWER_SUPPLY_USB_TYPE_DCP:
  		current_ua = chip->batt_info->constant_charge_current_max_ua;
@@ -833,7 +870,7 @@
  		break;
  	case POWER_SUPPLY_USB_TYPE_SDP:
  	default:
-@@ -613,8 +1378,14 @@
+@@ -613,8 +1415,14 @@
  		break;
  	}
  
@@ -849,7 +886,7 @@
  }
  
  static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
-@@ -714,11 +1485,34 @@
+@@ -714,11 +1522,39 @@
  	struct smb_chip *chip = power_supply_get_drvdata(psy);
  
  	switch (psp) {
@@ -863,6 +900,11 @@
 +
 +		/* A6L: a userspace suspend/resume write takes the suspend bit over (the unplug no longer releases it) */
 +		mutex_lock(&chip->hv_lock);
++		if (val->intval && chip->hv_state == A6L_HV_FAILED &&
++		    (chip->hv_uv < 0 || chip->hv_uv >= A6L_HV_LOW_OK_UV)) {
++			mutex_unlock(&chip->hv_lock);
++			return -EAGAIN;
++		}
 +		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
 +					USBIN_SUSPEND_BIT, !val->intval);
 +		if (!rc)
@@ -889,7 +931,7 @@
  	default:
  		dev_err(chip->dev, "No setter for property: %d\n", psp);
  		return -EINVAL;
-@@ -759,6 +1553,10 @@
+@@ -759,6 +1595,10 @@
  	struct smb_chip *chip = data;
  
  	power_supply_changed(chip->chg_psy);
@@ -900,7 +942,7 @@
  
  	schedule_delayed_work(&chip->status_change_work,
  			      msecs_to_jiffies(1500));
-@@ -1012,6 +1810,17 @@
+@@ -1012,6 +1852,17 @@
  		return dev_err_probe(chip->dev, rc,
  				     "Failed to init status change work\n");
  
@@ -918,7 +960,7 @@
  	if (chip->batt_info->voltage_max_design_uv <= 0 ||
  	    chip->batt_info->voltage_max_design_uv > A6L_FV_MAX_UV) {
  		dev_warn(chip->dev, "A6L: float %d uV clamped to %d uV\n",
-@@ -1073,6 +1882,19 @@
+@@ -1073,6 +1924,19 @@
  		 fcc_max_ua, chip->batt_info->voltage_max_design_uv,
  		 jeita_hard ? "on" : "off");
  
@@ -938,7 +980,7 @@
  	/* Initialise charger state */
  	schedule_delayed_work(&chip->status_change_work, 0);
  
-@@ -1086,8 +1908,17 @@
+@@ -1086,8 +1950,17 @@
  };
  MODULE_DEVICE_TABLE(of, smb_match_id_table);
  

@@ -56,7 +56,7 @@
  	ret = driver->bind(udc->gadget, driver);
  	if (ret)
  		goto err_bind;
-@@ -1815,9 +1837,20 @@
+@@ -1815,9 +1837,22 @@
  
  	if (sysfs_streq(buf, "connect")) {
  		mutex_lock(&udc->connect_lock);
@@ -68,6 +68,8 @@
 +			/* Binding already started the driver and installed its IRQ. */
 +			udc->a6l_hold_connect = false;
 +			ret = usb_gadget_connect_locked(udc->gadget);
++			if (ret)
++				udc->a6l_hold_connect = true;
 +			dev_info(&udc->dev, "A6L_USB_CONNECT_RELEASE_END result=%zd\n", ret);
 +			mutex_unlock(&udc->connect_lock);
 +			if (ret)

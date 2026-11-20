@@ -282,16 +282,20 @@ static void t_charger_write_errors(void)
 	CHECK(mock_reg8b == 1 && T.a6l_st.chg_errors == 2 && T.a6l_chg_applied, "retried until written (errors=%u reg=%d)", T.a6l_st.chg_errors, mock_reg8b);
 	/* the bus is dead: bounded retries, no work left, tried again at the next LCD on */
 	lcd_off(); mock_write_fail = 1000; lcd_on(); advance(A6L_CHG_APPLY_MS + A6L_CHG_TRIES * A6L_CHG_RETRY_MS + 100);
-	CHECK(T.a6l_chg_tries == A6L_CHG_TRIES && !T.a6l_chg_work.pending && !T.a6l_chg_applied, "gave up after %d tries", A6L_CHG_TRIES);
+	CHECK(T.a6l_chg_tries == A6L_CHG_TRIES && !T.a6l_chg_work.pending && T.a6l_chg_applied == -1, "gave up after %d tries", A6L_CHG_TRIES);
 	mock_write_fail = 0; lcd_off(); lcd_on(); advance(A6L_CHG_APPLY_MS + 1);
 	CHECK(mock_reg8b == 1 && T.a6l_chg_applied, "next LCD on: written again");
 	/* 0x8b read-back mismatch: bounded retries, never reported as applied */
 	lcd_off(); mock_read8b_override = 0; lcd_on(); int w = mock_reg_writes;
 	advance(A6L_CHG_APPLY_MS + A6L_CHG_TRIES * A6L_CHG_RETRY_MS + 100);
-	CHECK(mock_reg_writes - w == A6L_CHG_TRIES && !T.a6l_chg_applied && !T.a6l_chg_work.pending, "unreadable 0x8b: %d writes, not verified", mock_reg_writes - w);
+	CHECK(mock_reg_writes - w == A6L_CHG_TRIES && T.a6l_chg_applied == -1 && !T.a6l_chg_work.pending, "unreadable 0x8b: %d writes, not verified", mock_reg_writes - w);
 	int stopped = mock_reg_writes;
 	plug(1, NULL); advance(1000);
-	CHECK(mock_reg_writes == stopped && !T.a6l_chg_applied, "read-back mismatch: later notification does not restart failed writes");
+	CHECK(mock_reg_writes == stopped && T.a6l_chg_applied == -1, "read-back mismatch: later notification does not restart failed writes");
+	mock_read8b_override = -1;
+	plug(0, NULL); advance(a6l_chg_off_ms + 100);
+	CHECK(mock_reg8b == 0 && T.a6l_chg_applied == 0, "unplug corrects a successful but unverified charger write");
+	plug(1, NULL); advance(1);
 	mock_read8b_override = -1; lcd_off(); lcd_on(); advance(A6L_CHG_APPLY_MS + 1);
 	CHECK(T.a6l_chg_applied, "read-back verification recovers after the next reset");
 	a6l_charger = false; plug(1, NULL); advance(1);

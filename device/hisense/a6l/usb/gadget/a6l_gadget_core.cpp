@@ -191,6 +191,14 @@ bool Gadget::unbind() {
     return true;
 }
 
+bool Gadget::configured() const {
+    std::string name, state;
+    if (!readFile(mPaths.gadget + "/UDC", &name)) return false;
+    name = trim(name);
+    return !name.empty() && name != "none" && name.find('/') == std::string::npos &&
+           readFile(mPaths.udcClass + "/" + name + "/state", &state) && trim(state) == "configured";
+}
+
 bool Gadget::unlinkAll() {
     const std::string cfg = mPaths.gadget + "/configs/b.1";
     DIR* d = opendir(cfg.c_str());
@@ -276,16 +284,24 @@ bool Gadget::bind() {
         return false;
     }
     int err = 0;
+    if (!unbind()) {
+        mBindErrs++;
+        return false;
+    }
     if (!writeFile(mPaths.gadget + "/UDC", name, &err)) {
         if (say) mLog(2, "bind: UDC " + name + ": " + strerror(err) + rep);
         mBindErrs++;
         return false;
     }
-    mBindErrs = 0;
     // a6l_manual_usb=1: the UDC core holds the D+ pull-up after every bind until soft_connect "connect"
     const std::string sc = mPaths.udcClass + "/" + name + "/soft_connect";
-    if (exists(sc) && !writeFile(sc, "connect", &err))
-        mLog(1, "bind: soft_connect connect: " + std::string(strerror(err)) + " (host may not see the device)");
+    if (!writeFile(sc, "connect", &err)) {
+        if (say) mLog(2, "bind: soft_connect connect: " + std::string(strerror(err)) + rep);
+        mBindErrs++;
+        unbind();
+        return false;
+    }
+    mBindErrs = 0;
     mLog(0, "bound to " + name);
     return true;
 }
@@ -391,13 +407,7 @@ void Controller::rewatchLocked() {
 
 bool Controller::tryBindLocked() {
     if (!mArmed) return false;
-    if (mGadget->bound()) {
-        if (!mApplied) {
-            mApplied = true;
-            mCv.notify_all();
-        }
-        return true;
-    }
+    if (mApplied && mGadget->bound()) return true;
     if (mApplied) mLog(1, "gadget unbound (FunctionFS daemon restarted?), waiting to re-bind");
     mApplied = false;
     if (!mGadget->ffsReady(mComp)) return false;
@@ -449,7 +459,8 @@ Controller::Result Controller::setFunctions(uint64_t functions, int64_t timeoutM
     const bool wasBound = mGadget->bound();
     // r6c: usbd asks for adb at boot while init's early-adb rule may already have bound exactly that (and adbd is
     // talking to the host): adopt it. Unbinding here would also make adbd close/re-open FunctionFS for nothing.
-    if (comp.supported && functions != kNone && wasBound && mGadget->matches(comp)) {
+    if (comp.supported && functions != kNone && wasBound && mGadget->matches(comp) &&
+        mGadget->configured()) {
         mFunctions = functions;
         mComp = comp;
         mArmed = true;
@@ -515,14 +526,16 @@ bool Controller::reset() {
     if (!mArmed || !mApplied) return false;
     const unsigned gen = mGeneration;
     if (!mGadget->unbind()) return false;
+    mArmed = false;
     mApplied = false;
     lk.unlock();
     std::this_thread::sleep_for(std::chrono::milliseconds(mDisconnectWaitMs ? mDisconnectWaitMs : 1));
     lk.lock();
-    if (gen != mGeneration) return true;  // a newer request owns the gadget now
-    tryBindLocked();
+    if (gen != mGeneration) return false;  // a newer request owns the gadget now
+    mArmed = true;
+    const bool applied = tryBindLocked();
     wakeMonitor();
-    return true;
+    return applied;
 }
 
 uint64_t Controller::currentFunctions() const {

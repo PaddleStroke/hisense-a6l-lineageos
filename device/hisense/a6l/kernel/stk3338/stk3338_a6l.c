@@ -253,11 +253,25 @@ static IIO_CONST_ATTR(in_illuminance_integration_time_available,
 static IIO_CONST_ATTR(in_proximity_integration_time_available,
 		      STK3310_IT_AVAILABLE);
 
+static ssize_t in_proximity_near_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct stk3310_data *data = iio_priv(dev_to_iio_dev(dev));
+	unsigned int far;
+	int ret;
+
+	mutex_lock(&data->lock);
+	ret = regmap_field_read(data->reg_flag_nf, &far);
+	mutex_unlock(&data->lock);
+	return ret < 0 ? ret : sysfs_emit(buf, "%u\n", !far);
+}
+static IIO_DEVICE_ATTR_RO(in_proximity_near, 0);
+
 static struct attribute *stk3310_attributes[] = {
 	&iio_const_attr_in_illuminance_scale_available.dev_attr.attr,
 	&iio_const_attr_in_proximity_scale_available.dev_attr.attr,
 	&iio_const_attr_in_illuminance_integration_time_available.dev_attr.attr,
 	&iio_const_attr_in_proximity_integration_time_available.dev_attr.attr,
+	&iio_dev_attr_in_proximity_near.dev_attr.attr,
 	NULL,
 };
 
