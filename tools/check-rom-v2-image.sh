@@ -43,7 +43,10 @@ for k in ro.vendor.a6l.audio.capture_pcm=1 ro.vendor.a6l.ril.dpm_open_port=1 ro.
 grep -q "xtra3grcej" $V/etc/gps_debug.conf 2>/dev/null && ok "gps_debug.conf xtra3grcej" || echo "info gps_debug.conf: $(ls $V/etc/gps_debug.conf 2>&1 | head -1)"
 # merge r4 (28 Sep) items
 R=/mnt/c/Users/Pierre/Desktop/A6L/firmware/extracted
-pin qcom_smbx.ko "e2f64c51 08dbe9eb" "fastcharge-rom-20260929 hvdcp (v67|r5)"
+for f in qcom_smbx edt-ft5x06 stk3338_a6l; do
+  cmp -s "$M/$f.ko" "/home/a6l/android/a6l-lineage24/device/hisense/a6l/rom/prebuilt/vendor/lib/modules/$f.ko" &&
+    ok "$f matches the staged runtime build" || no "$f differs from the staged runtime build"
+done
 pin snd-soc-msm8916-analog.ko "167841f5 8b7c1610" "MBHC v2 + bh2k K2 (v67|r5)"
 pin btqca.ko "ea345ab1 1aedeebe" "no-MSFT (v67|r5 rebuild)"
 grep -q "^qcom_smbx.ko fcc_max_ua=2400000 jeita_hard=1 hvdcp_enable=1 hvdcp_max_uv=9000000 hvdcp_icl_ua=2000000" $V/etc/a6l/modules/charger.txt && ok "charger.txt stock FCC" || no "charger.txt params"
@@ -57,10 +60,17 @@ for k in xt_quota2.ko uid_sys_stats.ko qcom-wdt.ko; do grep -qx "$k" $V/etc/a6l/
 grep -q "service vendor.charger .*--charger" $V/etc/init/android.hardware.health-service.example.rc && ok "off-mode charger UI service" || no "charger UI service"
 cat $P 2>/dev/null | grep -q "^persist.vendor.a6l.watchdog=1" && no "watchdog on by default" || ok "watchdog opt-in (off by default)"
 cat $P 2>/dev/null | grep -q "^persist.vendor.a6l.btcall.bridge=1" && no "btcall bridge on by default" || ok "btcall bridge off by default"
-for k in bluetooth.profile.a2dp.source.enabled=true bluetooth.profile.hfp.ag.enabled=true bluetooth.hfp.software_datapath.enabled=true persist.sys.usb.config=adb; do cat $P 2>/dev/null | grep -q "^$k$" && ok "prop $k" || no "prop $k"; done
+for k in bluetooth.profile.a2dp.source.enabled=true bluetooth.profile.hfp.ag.enabled=true bluetooth.hfp.software_datapath.enabled=true; do cat $P 2>/dev/null | grep -q "^$k$" && ok "prop $k" || no "prop $k"; done
+if grep -qs '^ro.build.type=user$' $P; then
+  grep -qsE '^persist.sys.usb.config=([^,]*,)*adb(,|$)' $P && no "user build enables USB debugging" || ok "user build leaves USB debugging off"
+else
+  grep -qs '^persist.sys.usb.config=adb$' $P && ok "debug build enables USB debugging" || no "debug build ADB property missing"
+fi
 grep -qs "^lineage.updater.uri=https://updater.invalid/" $S/system_ext/etc/build.prop && ok "updater uri = unpublished placeholder (non-release)" || no "updater uri"
 [ -e $S/system_ext/priv-app/A6LDisplaySwitcher ] && ok "A6LDisplaySwitcher (e-ink settings)" || no "A6LDisplaySwitcher missing"
-grep -qsi "contrast.af\|^ *af:" $V/share/libcamera/ipa/simple/*.yaml && no "camera AF block shipped (not decided)" || ok "no camera AF block (as decided)"
+grep -qsi "^ *Af:" $V/share/libcamera/ipa/simple/imx576_a6l.yaml &&
+  grep -qs 'feature name="android.hardware.camera.autofocus"' $V/etc/permissions/a6l-camera-features.xml &&
+  ok "rear camera autofocus tuning and feature present" || no "rear camera autofocus tuning or feature missing"
 echo "-- feature XMLs (vendor + system):"; ls $V/etc/permissions $S/etc/permissions 2>/dev/null | grep -E "sensor|vulkan|camera|telephony|nfc|fingerprint" | sort | tr '\n' ' '; echo
 # senshal (26 Sep): the compass IS served by sensors.a6l (AK09918 via SMGR, proven 27 Sep) -> compass XML expected; no vulkan
 ls $V/etc/permissions 2>/dev/null | grep -q "sensor.compass" && ok "compass feature XML (sensors.a6l mag)" || no "compass feature XML missing"
@@ -127,3 +137,4 @@ rm -rf $XV
 grep -o 'target-level="[0-9]*"' $V/etc/vintf/manifest.xml | head -1
 ls -la $O/system.img $O/vendor.img 2>/dev/null
 echo "CHECK_ROM_V2_IMAGE $([ $bad = 0 ] && echo PASS || echo "FAIL ($bad)")"
+exit "$((bad != 0))"

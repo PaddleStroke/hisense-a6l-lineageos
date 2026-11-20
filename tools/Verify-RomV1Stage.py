@@ -6,6 +6,9 @@ usage: python3 Verify-RomV1Stage.py [--restore]   (--restore also verifies captu
 """
 import hashlib, importlib.util, json, sys
 from pathlib import Path
+if not __debug__:
+    raise SystemExit('kit verification requires Python assertions enabled')
+
 root = Path(__file__).resolve().parent
 rom = root / 'images'
 RESTORE = '--restore' in sys.argv

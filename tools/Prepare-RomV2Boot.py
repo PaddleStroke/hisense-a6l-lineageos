@@ -20,7 +20,7 @@ import gzip, hashlib, json, os, shutil, struct, subprocess, sys
 from pathlib import Path
 ROOT = Path('/mnt/c/Users/Pierre/Desktop/A6L')
 LT = Path('/home/a6l/android/a6l-lineage24')
-PROD = LT / 'out/target/product/a6l'
+PROD = Path(os.environ.get('A6L_PRODUCT_OUT', LT / 'out/target/product/a6l'))
 PACK = LT / 'system/tools/mkbootimg'
 KERNEL = ROOT / 'firmware/extracted/phone-kernel-v67-candidate-20260919'
 V74 = ROOT / 'firmware/extracted/recovery-v74-candidate-20260923'
@@ -115,7 +115,8 @@ def main():
     assert 'statically linked' in info and 'aarch64' in info, info
     rd = out / 'ramdisk-root'; (rd / 'lib/modules').mkdir(parents=True)
     shutil.copyfile(init, rd / 'init')
-    shutil.copyfile(ROMSRC / 'vendor-etc' / FSTAB_NAME, rd / 'fstab.qcom')
+    fstab = Path(os.environ.get('A6L_BOOT_FSTAB', ROMSRC / 'vendor-etc' / FSTAB_NAME))
+    shutil.copyfile(fstab, rd / 'fstab.qcom')
     if qemu:
         mods = [Path(p) for p in sys.argv[sys.argv.index('--qemu') + 1:]]   # virtio_mmio.ko virtio_blk.ko
     else:

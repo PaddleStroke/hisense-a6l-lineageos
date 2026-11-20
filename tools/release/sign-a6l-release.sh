@@ -20,7 +20,10 @@ for t in sign_target_files_apks ota_from_target_files; do command -v $t > /dev/n
 [ -f "$BOOTDIR/boot.img" ] || { echo "no $BOOTDIR/boot.img"; exit 1; }
 grep -q "androidboot.selinux=permissive" <(strings "$BOOTDIR/boot.img" | head -200) && echo "WARNING: boot.img cmdline still has androidboot.selinux=permissive (ignored by a user build, but rebuild it with A6L_SELINUX=enforcing for clarity)"
 mkdir -p "$OUTD"; W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
-unzip -p "$TF" META/misc_info.txt | grep -q "^build_type=user$\|ro.build.type=user" || unzip -p "$TF" SYSTEM/build.prop | grep -q "^ro.build.type=user$" || echo "WARNING: target-files is not a 'user' build"
+if ! grep -qx 'ro.build.type=user' < <(unzip -p "$TF" SYSTEM/build.prop); then
+  echo "refusing to sign target-files without ro.build.type=user" >&2
+  exit 1
+fi
 
 # 1. key mapping
 ARGS=()

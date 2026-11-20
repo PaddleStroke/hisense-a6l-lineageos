@@ -7,6 +7,7 @@ power off/reset only after all readbacks). No retry after any failure.
   --mode restore   write back the install backup (see docs/flash-20260924.md), readback, reset
 """
 import argparse
+import fcntl
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -189,7 +190,10 @@ def main():
     signal.signal(signal.SIGALRM, deadline)
     signal.alarm(DEADLINE_S)
     app = None
+    device_lock = None
     try:
+        device_lock = os.open(Path.home() / '.a6l-rom-flash.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(device_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         images, pins = load_images()
         save()
         manifest = json.loads((kit / 'manifest.json').read_text())
@@ -278,6 +282,8 @@ def main():
         print('rom-v1 operation stopped: ' + repr(error), flush=True)
     finally:
         signal.alarm(0)
+        if device_lock is not None:
+            os.close(device_lock)
         if app is not None and getattr(app, 'cdc', None) is not None and app.cdc.connected:
             app.cdc.close()
         report['finished_utc'] = datetime.now(timezone.utc).isoformat()

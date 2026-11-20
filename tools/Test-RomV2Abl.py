@@ -28,6 +28,8 @@ def main():
     try:
         boot = (OUT / 'boot.img').read_bytes(); dtbo_img = (OUT / 'dtbo.img').read_bytes()
         pk = json.loads((OUT / 'report.json').read_text()); assert sha(boot) == pk['boot_sha256'] and not pk['qemu_variant']
+        assert sha(dtbo_img) == pk['dtbo_sha256'], 'DTBO differs from the boot packaging report'
+        rep.update(boot_sha256=pk['boot_sha256'], dtbo_sha256=pk['dtbo_sha256'])
         body = boot[:pk['boot_body_bytes']]
         header = module('Test-CapturedAblHeader').check(boot[:4096]); rep['header'] = header
         assert header['status'] == '0x0' and header['image_size'] <= len(body), header

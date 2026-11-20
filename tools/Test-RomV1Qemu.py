@@ -17,16 +17,15 @@ from pathlib import Path
 RUN = Path(sys.argv[1]); QB = Path(sys.argv[2]); MIN = int(sys.argv[3]) if len(sys.argv) > 3 else 25
 ROOT = Path('/mnt/c/Users/Pierre/Desktop/A6L')
 P = Path(os.environ.get('A6L_QEMU_PRODUCT', '/home/a6l/android/a6l-lineage24/out/target/product/a6l'))   # r6c: A/B runs of kit images
-KERNEL = ROOT / 'firmware/extracted/phone-kernel-v67-candidate-20260919/Image'
-# r5 build (29 Sep 2026): A6L_KERNEL=r5 boots the r5 Image (the r5 ramdisk carries r5 modules: MODVERSIONS, V67 refuses them)
-if os.environ.get('A6L_KERNEL', 'v67') == 'r5':
-    KERNEL = ROOT / 'firmware/extracted/kernel-r5-20260930/Image'
-# r6b (30 Sep 2026): A6L_KERNEL_IMAGE=r5p = the CFI_PERMISSIVE debug Image (same module ABI as r5)
-if os.environ.get('A6L_KERNEL', 'v67') == 'r5' and os.environ.get('A6L_KERNEL_IMAGE', '') == 'r5p':
-    KERNEL = ROOT / 'firmware/extracted/kernel-r5p-20260930/Image'
-if os.environ.get('A6L_KERNEL', 'v67') == 'r5' and os.environ.get('A6L_KERNEL_IMAGE', '') == 'r5p-fencefix':
-    KERNEL = ROOT / 'firmware/extracted/kernel-r5p-fencefix-20261002/Image'
-    assert hashlib.sha256(KERNEL.read_bytes()).hexdigest() == 'c5b71f963cec190a5c249d10050937903cd09831d99a0f340015a3342fa0998a'
+boot_report = json.loads((QB / 'report.json').read_text())
+kernel_builds = {'v67': 'phone-kernel-v67-candidate-20260919', 'r5': 'kernel-r5-20260930',
+                 'r5p': 'kernel-r5p-20260930', 'r5p-fencefix': 'kernel-r5p-fencefix-20261002'}
+kernel_dir = kernel_builds.get(boot_report.get('kernel', 'v67'))
+if kernel_dir is None:
+    raise SystemExit('unknown kernel variant in QEMU boot report')
+KERNEL = ROOT / 'firmware/extracted' / kernel_dir / 'Image'
+if not boot_report['qemu_variant'] or hashlib.sha256(KERNEL.read_bytes()).hexdigest() != boot_report['kernel_sha256']:
+    raise SystemExit('QEMU kernel differs from the kernel used to prepare its ramdisk')
 RUN.mkdir(parents=True, exist_ok=False)
 MiB = 1 << 20
 
@@ -35,12 +34,23 @@ def trimmed(src, dst):
     with open(src, 'rb') as f:
         f.seek(1024); sb = f.read(128); assert sb[:4] == bytes.fromhex('e2e1f5e0'), 'not erofs'
         size = struct.unpack_from('<I', sb, 36)[0] << sb[12]
+        if size < 4096 or size % 4096 or size > src.stat().st_size:
+            raise ValueError(f'invalid EROFS size {size} in {src}')
         f.seek(0)
         with open(dst, 'wb') as o:
             left = size
             while left:
-                b = f.read(min(left, 1 << 24)); o.write(b); left -= len(b)
+                b = f.read(min(left, 1 << 24))
+                if not b:
+                    raise EOFError(f'EROFS image ended with {left} bytes left: {src}')
+                o.write(b)
+                left -= len(b)
     return size
+
+
+def image(name):
+    erofs = P / f'{name}.erofs'
+    return erofs if erofs.is_file() else P / f'{name}.img'
 
 
 def gpt_disk(path, parts):
@@ -97,7 +107,7 @@ def main():
         verified = {}
         import hashlib
         for name in ('system', 'vendor'):
-            with open(P / (name + '.img'), 'rb') as src, open(disk, 'rb') as dst:
+            with open(image(name), 'rb') as src, open(disk, 'rb') as dst:
                 src.seek(1024); sb = src.read(128)
                 assert sb[:4] == bytes.fromhex('e2e1f5e0'), 'not erofs'
                 size = struct.unpack_from('<I', sb, 36)[0] << sb[12]
@@ -113,7 +123,8 @@ def main():
         disk.rename(RUN / 'disk.img')
         (previous / 'disk-relocated.txt').write_text('Warm retry disk moved to ' + str(RUN / 'disk.img') + '\n')
     else:
-        sysz = trimmed(P / 'system.img', RUN / 'system.erofs'); venz = trimmed(P / 'vendor.img', RUN / 'vendor.erofs')
+        sysz = trimmed(image('system'), RUN / 'system.erofs')
+        venz = trimmed(image('vendor'), RUN / 'vendor.erofs')
         pd = RUN / 'persist-root'; pd.mkdir(); (pd / 'wlan_mac.bin').write_text('Intf0MacAddress=7CB37B000001\n')
         subprocess.check_call(['mke2fs', '-q', '-t', 'ext4', '-d', str(pd), str(RUN / 'persist.img'), '32M'])
         layout = gpt_disk(RUN / 'disk.img', [('system', sysz + 16 * MiB, RUN / 'system.erofs'), ('vendor', venz + 16 * MiB, RUN / 'vendor.erofs'),
@@ -203,7 +214,8 @@ def main():
         print('bootlog read-out failed', e)
     if ok:
         os.remove(RUN / 'disk.img')
+    return 0 if ok else 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

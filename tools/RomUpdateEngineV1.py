@@ -23,8 +23,8 @@ modes
                (metadata and userdata-head minus their zeroed first MiB).
 Development CLI updates default to hash-only verification: no old partition snapshots are saved.
 The engine API keeps its snapshot default for existing callers. Explicit snapshot/backup-only modes
-retain partition copies; rollback requires such a snapshot. Restore a hash-only development update
-by reflashing its retained previous image kit. Every mode writes backup-manifest.json and the report
+retain partition copies; snapshot rollback requires such a capture. Reverse a hash-only development
+update by staging the retained old images against the installed build. Each mode writes its records
 into its own capture directory; nothing is ever overwritten.
 """
 import hashlib
@@ -52,9 +52,26 @@ def load_payloads(images):
     """images: {'boot','dtbo','system','vendor'} -> (path, nbytes, sha256). Hash check before any device access."""
     if set(images) != set(U.UPDATE_WRITABLE):
         raise StopRun('update needs exactly boot, dtbo, vendor, system payloads')
+    pinned_chunks = {}
     for name, (path, nbytes, digest) in images.items():
-        if Path(path).stat().st_size != nbytes or E.payload_sha(path, nbytes) != digest:
+        if Path(path).stat().st_size != nbytes:
             raise StopRun('payload hash/size differs before any device access: ' + name)
+        whole = hashlib.sha256()
+        chunks = []
+        for block in E.file_stream(path, nbytes):
+            whole.update(block)
+            chunks.append(hashlib.sha256(block).digest())
+        if whole.hexdigest() != digest:
+            raise StopRun('payload hash/size differs before any device access: ' + name)
+        pinned_chunks[name] = chunks
+    return pinned_chunks
+
+
+def _checked_stream(path, nbytes, chunks, label):
+    for block, digest in zip(E.file_stream(path, nbytes), chunks, strict=True):
+        if hashlib.sha256(block).digest() != digest:
+            raise StopRun('payload changed after validation: ' + label)
+        yield block
 
 
 def identify(backup_files, prev_images, new_images):
@@ -96,7 +113,8 @@ def hash_invariants(s, suffix, wipe=False):
 
 
 def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_expected, report, save, mode='update',
-               userdata_full=False, reflash=False, power_after=None, backup_policy='snapshot', wipe_data=False):
+               userdata_full=False, reflash=False, power_after=None, backup_policy='snapshot', wipe_data=False,
+               resume_update=None):
     """images/prev_images: {'boot','dtbo','system','vendor'} -> (path, nbytes, sha256) of the new kit / of the build that
     must be on the phone (prev_images paths are only used for their (nbytes, sha256); the files need not exist)."""
     if mode not in ('update', 'backup-only'):
@@ -109,13 +127,15 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
         raise StopRun('wipe_data must be a bool')
     if wipe_data and mode == 'update' and backup_policy != 'hash-only':
         raise StopRun('wipe-data updates are hash-only (rollback = the previous kit with --wipe-data)')
+    if resume_update is not None and (mode != 'update' or backup_policy != 'hash-only'):
+        raise StopRun('resuming an update requires update mode and hash-only backup policy')
     s = E.Session(dev, capture, report, save)
     report['mode'] = mode
     report['backup_policy'] = backup_policy
     if wipe_data:
         report['wipe_data'] = True
     # ---- offline checks (no device access) ----
-    load_payloads(images)
+    pinned_chunks = load_payloads(images)
     if wipe_data:
         problems, waived = U.wipe_compat(prev_compat, new_compat)
     else:
@@ -130,12 +150,38 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     sizes = {k: v[1] for k, v in images.items()}
     writes = U.wipe_writes(sizes) if wipe_data else U.update_writes(sizes)
     _checked(writes, wipe=wipe_data)
+    identity = {kind: {name: list(kit[name][1:]) for name in U.UPDATE_WRITABLE}
+                for kind, kit in (('prev', prev_images), ('new', images))}
+    report['update_images'] = identity
+    interrupted = set()
+    if resume_update is not None:
+        prior = json.loads((Path(resume_update) / 'report.json').read_text())
+        if (prior.get('mode') != 'update' or prior.get('backup_policy') != 'hash-only'
+                or bool(prior.get('wipe_data')) != wipe_data or prior.get('update_images') != identity
+                or not prior.get('predecessor_verified') or not prior.get('gpt_verified')
+                or not prior.get('invariants_before') or prior.get('power')):
+            raise StopRun('resume requires an interrupted hash-only update of the same image kit and wipe mode')
+        for label, start, sectors in writes:
+            if label in U.WIPE_ZERO:
+                continue
+            entry = prior.get('writes', {}).get(label, {})
+            old_state = prior.get('predecessor', {}).get(label)
+            wrote = (entry.get('attempted')
+                     and (entry.get('start_sector'), entry.get('sectors'), entry.get('expected_sha256'))
+                     == (start, sectors, images[label][2]))
+            if (not entry.get('readback_verified')
+                    and (old_state == 'interrupted-write' or (wrote and old_state in ('prev', 'new')))):
+                interrupted.add(label)
+        report['resume_update'] = str(resume_update)
+        reflash = True
     report['plan'] = [list(w) for w in writes] if mode == 'update' else []
     report['plan_if_update'] = [list(w) for w in writes]
     save()
     # ---- device: identity + state (reads only) ----
     _pre_checks(s, kit_expected)
     inv_before = hash_invariants(s, '-before', wipe=wipe_data)
+    if resume_update is not None and inv_before != prior['invariants_before']:
+        raise StopRun('protected regions changed since the interrupted update')
     report['invariants_before'] = inv_before
     save()
     wipe_heads_before = {}
@@ -170,6 +216,8 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
                 if cache[nbytes] == expected:
                     got.add(tag)
             state[name] = 'prev' if 'prev' in got else ('new' if 'new' in got else 'other')
+            if state[name] == 'other' and name in interrupted:
+                state[name] = 'interrupted-write'
             head_hashes[name] = cache
             print('installed image checked (no snapshot) ' + name, flush=True)
     report['predecessor'] = state
@@ -181,7 +229,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     if not reflash and set(state.values()) != {'prev'}:
         raise StopRun('installed build is not the expected previous kit build: %s (stock phones and unknown builds '
                       'need the wipe install)' % state)
-    if reflash and not set(state.values()) <= {'prev', 'new'}:
+    if reflash and not set(state.values()) <= {'prev', 'new', 'interrupted-write'}:
         raise StopRun('--reflash only over the previous or the new kit build: %s' % state)
     if userdata_full:
         path, digest = s.read_region('userdata-full', *U.userdata_full())
@@ -228,7 +276,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     for label, start, sectors in writes:
         U.check_update_plan([(label, start, sectors)])
         path, nbytes, digest = images[label]
-        s.program(label, start, sectors, E.file_stream(path, nbytes), digest)
+        s.program(label, start, sectors, _checked_stream(path, nbytes, pinned_chunks[label], label), digest)
         print('written ' + label, flush=True)
     for label, start, sectors in writes:
         s.verify_written(label, start, sectors, images[label][2])
@@ -255,17 +303,18 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     save()
 
 
-def run_rollback(dev, capture, update_capture, kit_expected, report, save, power_after=None):
+def run_rollback(dev, capture, update_capture, kit_expected, report, save, power_after=None, resume_rollback=None):
     """Write back the four partitions saved by an `update` run (keeps data). Allowed only when every partition holds
     either the update's new image (readback-verified) or the saved bytes, or it was attempted but not verified by that
     update (failed transfer)."""
     s = E.Session(dev, capture, report, save)
     report['mode'] = 'rollback'
     src = Path(update_capture)
-    manifest = json.loads((src / 'backup-manifest.json').read_text())
+    manifest_path, update_report_path = src / 'backup-manifest.json', src / 'report.json'
+    manifest = json.loads(manifest_path.read_text())
     if manifest.get('kind') != 'rom-update':
-        raise StopRun('capture has no partition snapshots; reflash the retained previous ROM kit')
-    urep = json.loads((src / 'report.json').read_text())
+        raise StopRun('capture has no partition snapshots; stage the retained old images against the installed build')
+    urep = json.loads(update_report_path.read_text())
     if manifest.get('kind') != 'rom-update' or urep.get('mode') != 'update':
         raise StopRun('not an update capture')
     if manifest.get('wipe_data') or urep.get('wipe_data'):
@@ -280,10 +329,34 @@ def run_rollback(dev, capture, update_capture, kit_expected, report, save, power
     save()
     writes = U.rollback_writes()
     _checked(writes)
+    source = {p.name: L.sha256_file(p) for p in (manifest_path, update_report_path)}
+    report['rollback_source'] = source
+    attempted = set()
+    if resume_rollback is not None:
+        prior = json.loads((Path(resume_rollback) / 'report.json').read_text())
+        if (prior.get('mode') != 'rollback' or prior.get('rollback_source') != source
+                or not prior.get('gpt_verified') or prior.get('invariants_before') is None
+                or prior.get('readback_verified')):
+            raise StopRun('resume requires an incomplete rollback of the same snapshot')
+        for label, start, sectors in writes:
+            entry = prior.get('writes', {}).get(label, {})
+            previous_state = prior.get('state', {}).get(label)
+            wrote = (entry.get('attempted')
+                     and (entry.get('start_sector'), entry.get('sectors'), entry.get('expected_sha256'))
+                     == (start, sectors, manifest['backups'][label]))
+            if (not entry.get('readback_verified')
+                    and (previous_state == 'failed-rollback'
+                         or (wrote and previous_state in ('saved', 'update', 'failed-write')))):
+                attempted.add(label)
+        if not attempted:
+            raise StopRun('resume report has no attempted, unverified rollback writes')
+        report['resume_rollback'] = str(resume_rollback)
     report['plan'] = [list(w) for w in writes]
     save()
     _pre_checks(s, kit_expected)
     inv_before = hash_invariants(s, '-before')
+    if resume_rollback is not None and inv_before != prior['invariants_before']:
+        raise StopRun('protected regions changed since the interrupted rollback')
     report['invariants_before'] = inv_before
     if inv_before != manifest.get('invariants_before'):
         report['invariants_differ_from_update'] = [k for k in inv_before if inv_before[k] != manifest.get('invariants_before', {}).get(k)]
@@ -300,6 +373,8 @@ def run_rollback(dev, capture, update_capture, kit_expected, report, save, power
             state[name] = 'update'
         elif w.get('attempted') and not w.get('readback_verified'):
             state[name] = 'failed-write'
+        elif name in attempted:
+            state[name] = 'failed-rollback'
         else:
             state[name] = 'other'
     report['state'] = state

@@ -241,6 +241,36 @@ def t_rollback_after_failed_update():
     assert snap(disk) == before
 
 
+def t_resume_rollback():
+    disk, source, before = t_update_keeps_data()
+    interrupted = cap('rb-interrupted')
+    report = {}
+
+    class InterruptedDevice(E.FileDevice):
+        def program(self, start, sectors, stream):
+            first = next(iter(stream))[:L.SECTOR]
+            super().program(start, 1, iter([first]))
+            raise E.StopRun('injected partial rollback write')
+
+    try:
+        UE.run_rollback(InterruptedDevice(disk), interrupted, source, KIT, report, lambda: None)
+        raise AssertionError('interrupted rollback reported success')
+    except E.StopRun as error:
+        assert 'injected' in str(error), error
+    (interrupted / 'report.json').write_text(json.dumps(report))
+    dev = E.FileDevice(disk)
+    try:
+        UE.run_rollback(dev, cap('rb-without-receipt'), source, KIT, {}, lambda: None)
+        raise AssertionError('partial partition accepted without a resume record')
+    except E.StopRun as error:
+        assert 'neither the saved nor the update' in str(error) and not progs(dev)
+    report = {}
+    UE.run_rollback(dev, cap('rb-resumed'), source, KIT, report, lambda: None,
+                    resume_rollback=interrupted)
+    assert report['state']['boot'] == 'failed-rollback'
+    assert report['readback_verified'] and snap(disk) == before
+
+
 def refused(name, expect, disk=None, **k):
     disk = disk or installed_disk('ref-' + name)
     before = snap(disk)
@@ -390,7 +420,7 @@ def t_worker_guard_old_base():
 
 
 FAKE_ADB = r'''#!/usr/bin/env python3
-import os, subprocess, sys
+import os, subprocess, sys, time
 root = os.environ['FAKE_ROOT']
 a = sys.argv[1:]
 assert a[0] == '-s' and a[1] == os.environ.get('FAKE_SERIAL', 'HLTE730T-PROBE'), a
@@ -406,6 +436,8 @@ if kind == 'push':          # r6c: adb push <local> <remote>; FAKE_PUSH_CORRUPT=
     open(root + a[4], 'wb').write(data)
     sys.exit(0)
 assert kind in ('shell', 'exec-out'), 'transport must not use ' + kind
+if kind == 'exec-out' and os.environ.get('FAKE_HANG_READ') == '1':
+    time.sleep(60)
 cmd = cmd.replace('/system/bin/toybox ', '').replace('/tmp/', root + '/tmp/')
 for p in ('/sys/class/block', '/dev/block', '/proc/device-tree', '/proc/modules'):
     cmd = cmd.replace(p, root + p)
@@ -593,6 +625,96 @@ def t_hash_only_unknown_refused():
         assert 'expected previous' in str(error) and not progs(dev)
 
 
+def t_adb_hash_requires_exact_stream():
+    root, adb = fake_recovery(installed_disk('adb-short-read'))
+    os.environ['FAKE_ROOT'] = str(root)
+    dev = A.AdbRecoveryDevice('HLTE730T-PROBE', adb=str(adb))
+    dev.preflight()
+    node, start, sectors = dev.parts['persist']
+    backing = (root / node.lstrip('/')).resolve()
+    assert dev.hash_region(start, sectors) == L.sha256_file(backing)
+    with backing.open('r+b') as f:
+        f.truncate(backing.stat().st_size - L.SECTOR)
+    for missing in (False, True):
+        if missing:
+            backing.unlink()
+        try:
+            dev.hash_region(start, sectors)
+            raise AssertionError('accepted failed or short device read')
+        except A.AdbStop as error:
+            assert 'read range' in str(error)
+
+
+def t_adb_read_deadline():
+    root, adb = fake_recovery(installed_disk('adb-stalled-read'))
+    dev = A.AdbRecoveryDevice('HLTE730T-PROBE', adb=str(adb), timeout=1)
+    dev.preflight()
+    _, start, sectors = dev.parts['persist']
+    os.environ['FAKE_HANG_READ'] = '1'
+    try:
+        dev.read(start, sectors, root / 'stalled.bin')
+        raise AssertionError('stalled device stream reported success')
+    except A.AdbStop as error:
+        assert 'timed out' in str(error), error
+    finally:
+        os.environ.pop('FAKE_HANG_READ', None)
+
+
+def t_resume_hash_only_update():
+    disk = installed_disk('resume-hash-only')
+    before = snap(disk)
+    interrupted = cap('resume-hash-interrupted')
+    report = {}
+
+    class InterruptedDevice(E.FileDevice):
+        def program(self, start, sectors, stream):
+            if start == L.PARTITIONS['vendor'][0]:
+                first = next(iter(stream))[:L.SECTOR]
+                super().program(start, 1, iter([first]))
+                raise E.StopRun('injected partial update write')
+            return super().program(start, sectors, stream)
+
+    try:
+        UE.run_update(InterruptedDevice(disk), interrupted, NEW, PREV, PREV_C, NEW_C, KIT, report,
+                      lambda: None, backup_policy='hash-only')
+        raise AssertionError('interrupted update reported success')
+    except E.StopRun as error:
+        assert 'injected' in str(error), error
+    (interrupted / 'report.json').write_text(json.dumps(report))
+    dev = E.FileDevice(disk)
+    try:
+        upd(dev, cap('resume-hash-unqualified'), backup_policy='hash-only', reflash=True)
+        raise AssertionError('partial partition accepted without a resume record')
+    except E.StopRun as error:
+        assert 'only over the previous or the new kit build' in str(error) and not progs(dev)
+    report = upd(dev, cap('resume-hash-verified'), backup_policy='hash-only', resume_update=interrupted)
+    assert report['predecessor']['vendor'] == 'interrupted-write'
+    assert report['readback_verified'] and report['invariants_unchanged']
+    assert all(head_sha(disk, n, NEW[n][1]) == NEW[n][2] for n in U.UPDATE_WRITABLE)
+    assert all(snap(disk)[n] == before[n] for n in PROTECTED)
+
+
+def t_image_replacement_after_validation():
+    disk = installed_disk('payload-race')
+    before = snap(disk)
+    source, size, digest = NEW['boot']
+    payload = work / 'mutable-boot.img'
+    shutil.copyfile(source, payload)
+    images = dict(NEW, boot=(payload, size, digest))
+
+    class ReplacePayload(E.FileDevice):
+        def read(self, start, sectors, out_path):
+            payload.write_bytes(b'X' * size)
+            return super().read(start, sectors, out_path)
+
+    try:
+        upd(ReplacePayload(disk), cap('payload-race-run'), images=images, backup_policy='hash-only')
+        raise AssertionError('mutated payload was accepted')
+    except E.StopRun as error:
+        assert 'payload changed after validation' in str(error), error
+    assert snap(disk) == before
+
+
 check('hash_only_update_keeps_data_without_snapshots', t_hash_only_update)
 check('hash_only_unknown_image_refused', t_hash_only_unknown_refused)
 check('update_keeps_data_and_protected_regions', lambda: t_update_keeps_data() and None)
@@ -600,6 +722,7 @@ check('update_writes_only_changed', t_update_writes_only_changed)
 check('backup_only_rehearsal_no_write', t_backup_only)
 check('rollback_keeps_data', t_rollback)
 check('rollback_after_failed_update', t_rollback_after_failed_update)
+check('rollback_resumes_with_recorded_partial_write', t_resume_rollback)
 check('refusals_without_any_write', t_refusals)
 check('plan_allowlist', t_plan_allowlist)
 check('worker_update_guard', t_worker_guard)
@@ -608,6 +731,10 @@ check('adb_transport_update', t_adb_transport)
 check('adb_transport_hash_only_update', lambda: t_adb_transport('hash-only'))
 check('adb_chunked_program', t_adb_chunked_program)
 check('adb_geometry_refused', t_adb_geometry_refused)
+check('adb_hash_requires_exact_stream', t_adb_hash_requires_exact_stream)
+check('adb_read_deadline', t_adb_read_deadline)
+check('hash_only_update_resumes_partial_write', t_resume_hash_only_update)
+check('image_replacement_after_validation_refused', t_image_replacement_after_validation)
 check('worker_dry_run', t_worker_dry_run)
 shutil.rmtree(work, ignore_errors=True)
 print('ROM_UPDATE_TESTS', 'PASS' if all(v == 'pass' for v in results.values()) else 'FAIL', json.dumps(results))

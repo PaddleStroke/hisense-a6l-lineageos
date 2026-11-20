@@ -5,7 +5,7 @@ From stock Android (Magisk-rooted stock, V74 diagnostic recovery): checks, host 
 power off), host resume. Does NOT boot the phone: Pierre presses Power afterwards.
 """
 from datetime import datetime, timezone
-import json, os, pwd, re, socket, subprocess, time
+import fcntl, json, os, pwd, re, socket, subprocess, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -28,8 +28,9 @@ def usb(vid, pid):
 
 
 def main():
-    assert os.geteuid() != 0 and pwd.getpwuid(os.getuid()).pw_name == 'pierrelouis'
-    assert socket.gethostname().split('.')[0] == 'system76-pc'
+    if (os.geteuid() == 0 or pwd.getpwuid(os.getuid()).pw_name != 'pierrelouis'
+            or socket.gethostname().split('.')[0] != 'system76-pc'):
+        raise SystemExit('This coordinator requires the configured user on the established laptop')
     CAPTURE.mkdir(mode=0o700, exist_ok=False)
     report = {'scope': 'rom-v1 install: backup, write boot/dtbo/vendor/system + userdata head zero, readback, poweroff',
               'started_utc': datetime.now(timezone.utc).isoformat(), 'commands': [], 'services_restored': False}
@@ -51,7 +52,11 @@ def main():
             raise RuntimeError('command failed: ' + ' '.join(argv))
         return e
 
+    coordination_lock = None
     try:
+        coordination_lock = os.open(Path.home() / '.a6l-rom-coordinator.lock',
+                                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(coordination_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not all(w in run(['/usr/bin/gnome-session-inhibit', '--list'])['stdout'] for w in ['A6L-rom-v1', 'suspend', 'idle']):
             raise RuntimeError('requires the desktop idle/suspend inhibitor (use Launch-RomV1Install.py)')
         run(['/usr/bin/python3', str(ROOT / 'Verify-RomV1Stage.py')], timeout=900)
@@ -111,6 +116,8 @@ def main():
                 report.setdefault('cleanup_errors', []).append(str(e))
         report['services_restored'] = restored
         report['finished_utc'] = datetime.now(timezone.utc).isoformat(); save()
+        if coordination_lock is not None:
+            os.close(coordination_lock)
     print(json.dumps({k: report.get(k) for k in ('error', 'worker_exit', 'services_restored')}, indent=2))
     return 0 if code == 0 and report['services_restored'] else 1
 

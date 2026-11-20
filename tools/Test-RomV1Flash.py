@@ -40,7 +40,11 @@ def build_disk(path):
             src.seek(st * 512); dst.seek(st * 512)
             left = cnt * 512
             while left:
-                b = src.read(min(1 << 24, left)); dst.write(b); left -= len(b)
+                b = src.read(min(1 << 24, left))
+                if not b:
+                    raise EOFError(f'stock backup ended inside {n}, with {left} bytes left')
+                dst.write(b)
+                left -= len(b)
         dst.seek(L.GPT_TAIL[0] * 512); dst.write(TAIL.read_bytes())
         rnd = random.Random(7)
         ud, udn = L.PARTITIONS['userdata']
@@ -53,7 +57,11 @@ def part_sha(disk, start, sectors):
     with open(disk, 'rb') as f:
         f.seek(start * 512); left = sectors * 512
         while left:
-            b = f.read(min(1 << 24, left)); h.update(b); left -= len(b)
+            b = f.read(min(1 << 24, left))
+            if not b:
+                raise EOFError(f'virtual disk ended inside {start}+{sectors}')
+            h.update(b)
+            left -= len(b)
     return h.hexdigest()
 
 
@@ -228,4 +236,6 @@ check('transfer_failure_no_retry_no_power', t_transfer_failure)
 check('tampered_backup_refused', t_tampered_backup)
 check('xml_guard', t_guard)
 (work / 'Test-RomV1Flash.json').write_text(json.dumps(results, indent=2) + '\n')
-print('ROM_V1_FLASH_TESTS', 'PASS' if all(v == 'pass' for v in results.values()) else 'FAIL', json.dumps(results))
+passed = all(v == 'pass' for v in results.values())
+print('ROM_V1_FLASH_TESTS', 'PASS' if passed else 'FAIL', json.dumps(results))
+raise SystemExit(0 if passed else 1)

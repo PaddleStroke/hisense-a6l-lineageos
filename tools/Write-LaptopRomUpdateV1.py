@@ -293,6 +293,8 @@ def main():
     ap.add_argument('--transport', choices=('edl', 'adb-recovery'), default='edl')
     ap.add_argument('--output', type=Path)
     ap.add_argument('--update-capture', type=Path, help='rollback: capture-rom-update-update-*/edl')
+    ap.add_argument('--resume-rollback', type=Path, help='resume an interrupted rollback using its capture directory')
+    ap.add_argument('--resume-update', type=Path, help='resume an interrupted hash-only update using its capture directory')
     ap.add_argument('--userdata-full', action='store_true')
     ap.add_argument('--reflash', action='store_true')
     ap.add_argument('--backup-policy', choices=('hash-only', 'snapshot'),
@@ -301,6 +303,13 @@ def main():
     ap.add_argument('--wipe-data', action='store_true',
                     help='test-keys <-> release-keys switch: zero the first MiB of metadata+userdata (see the docstring)')
     args = ap.parse_args()
+    if args.resume_rollback and (args.mode != 'rollback' or args.resume_rollback.name != 'edl'
+                                or not args.resume_rollback.resolve().parent.name.startswith('capture-rom-update-rollback-')):
+        ap.error('--resume-rollback requires --mode rollback and capture-rom-update-rollback-*/edl')
+    if args.resume_update and (args.mode != 'update' or args.transport != 'adb-recovery'
+                               or args.resume_update.name != 'edl'
+                               or not args.resume_update.resolve().parent.name.startswith('capture-rom-update-update-')):
+        ap.error('--resume-update requires --mode update, adb-recovery and capture-rom-update-update-*/edl')
     policy = args.backup_policy or ('hash-only' if args.mode == 'update' and not args.userdata_full else 'snapshot')
     if args.dry_run:
         if policy == 'hash-only' and args.userdata_full:
@@ -311,7 +320,7 @@ def main():
             wipe_args_check(args.mode, args.transport, policy, args.userdata_full)
         except E.StopRun as e:
             ap.error(str(e))
-    import pwd, socket
+    import fcntl, pwd, socket
     try:
         uid = pwd.getpwnam('pierrelouis').pw_uid
     except KeyError:
@@ -340,7 +349,10 @@ def main():
     signal.signal(signal.SIGALRM, deadline)
     signal.alarm(bound)
     app = None
+    device_lock = None
     try:
+        device_lock = os.open(Path.home() / '.a6l-rom-flash.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(device_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         images, prev_images, prev_compat, new_compat = load_kit(wipe_data=args.wipe_data)
         save()
         writes = (U.wipe_writes if args.wipe_data else U.update_writes)({k: v[1] for k, v in images.items()})
@@ -363,11 +375,12 @@ def main():
         if args.mode == 'rollback':
             if args.update_capture is None or not args.update_capture.resolve().parent.name.startswith('capture-rom-update-update-'):
                 raise ValueError('--update-capture must be capture-rom-update-update-*/edl')
-            UE.run_rollback(dev, args.output, args.update_capture, kit_expected, report, save)
+            UE.run_rollback(dev, args.output, args.update_capture, kit_expected, report, save,
+                            resume_rollback=args.resume_rollback)
         else:
             UE.run_update(dev, args.output, images, prev_images, prev_compat, new_compat, kit_expected, report, save,
                           mode=args.mode, userdata_full=args.userdata_full, reflash=args.reflash, backup_policy=policy,
-                          wipe_data=args.wipe_data)
+                          wipe_data=args.wipe_data, resume_update=args.resume_update)
     except (Exception, SystemExit) as error:
         report['error'] = repr(error)
         print('rom-update stopped: ' + repr(error), flush=True)
@@ -375,6 +388,8 @@ def main():
         signal.alarm(0)
         if app is not None and getattr(app, 'cdc', None) is not None and app.cdc.connected:
             app.cdc.close()
+        if device_lock is not None:
+            os.close(device_lock)
         report['finished_utc'] = datetime.now(timezone.utc).isoformat()
         save()
     keys = ('scope', 'error', 'predecessor', 'compat', 'readback_verified', 'wipe_zero_verified', 'invariants_unchanged',

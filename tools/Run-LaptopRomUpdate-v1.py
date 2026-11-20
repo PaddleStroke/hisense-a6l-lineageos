@@ -54,6 +54,10 @@ def worker_argv(a, output=None, dry=False):
         argv += ['--backup-policy', a.backup_policy]
     if a.wipe_data:
         argv.append('--wipe-data')
+    if a.resume_rollback:
+        argv += ['--resume-rollback', str(a.resume_rollback)]
+    if a.resume_update:
+        argv += ['--resume-update', str(a.resume_update)]
     if dry:
         return argv + ['--dry-run']
     argv += ['--output', str(output)]
@@ -75,8 +79,8 @@ def wipe_args_error(a):
     if a.mode == 'update':
         if a.confirm_wipe != LINEAGE_SERIAL:
             return '--wipe-data --mode update erases /data: pass --confirm-wipe %s (the expected phone serial)' % LINEAGE_SERIAL
-        if a.from_recovery and (a.enter_recovery or not a.reflash):
-            return '--from-recovery is the resume of a stopped wipe: with --reflash, without --enter-recovery'
+        if a.from_recovery and (a.enter_recovery or not (a.reflash or a.resume_update)):
+            return '--from-recovery resumes a stopped wipe: use --reflash or --resume-update, without --enter-recovery'
         if not a.enter_recovery and not a.from_recovery:
             return '--wipe-data --mode update must start from LineageOS: pass --enter-recovery'
         if a.backup_policy not in (None, 'hash-only') or a.userdata_full:
@@ -91,6 +95,8 @@ def main():
     ap.add_argument('--already-in-edl', action='store_true')
     ap.add_argument('--enter-recovery', action='store_true', help='adb-recovery: `adb reboot recovery` from LineageOS first')
     ap.add_argument('--update-capture', type=Path)
+    ap.add_argument('--resume-rollback', type=Path, help='capture-rom-update-rollback-*/edl from an interrupted rollback')
+    ap.add_argument('--resume-update', type=Path, help='capture-rom-update-update-*/edl from an interrupted hash-only update')
     ap.add_argument('--userdata-full', action='store_true')
     ap.add_argument('--reflash', action='store_true')
     ap.add_argument('--backup-policy', choices=('hash-only', 'snapshot'),
@@ -100,6 +106,9 @@ def main():
     ap.add_argument('--confirm-wipe', metavar='SERIAL', help='with --wipe-data --mode update: the expected phone serial')
     ap.add_argument('--from-recovery', action='store_true', help='with --wipe-data --reflash: resume a stopped wipe run')
     a = ap.parse_args()
+    if a.resume_update and (a.mode != 'update' or a.transport != 'adb-recovery' or a.enter_recovery
+                            or a.backup_policy == 'snapshot' or a.userdata_full):
+        ap.error('--resume-update requires an interrupted hash-only update with the phone already in adb-recovery')
     err = wipe_args_error(a)
     if err:
         ap.error(err)
@@ -113,9 +122,10 @@ def main():
                           + (['WIPE: zero the first MiB of metadata and userdata of %s after the images are read back' % LINEAGE_SERIAL]
                              if wipe else [])}, indent=2))
         return r.returncode
-    import pwd, socket
-    assert os.geteuid() != 0 and pwd.getpwuid(os.getuid()).pw_name == 'pierrelouis'
-    assert socket.gethostname().split('.')[0] == 'system76-pc'
+    import fcntl, pwd, socket
+    if (os.geteuid() == 0 or pwd.getpwuid(os.getuid()).pw_name != 'pierrelouis'
+            or socket.gethostname().split('.')[0] != 'system76-pc'):
+        ap.error('This coordinator requires the configured user on the established laptop')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     capture = ROOT / f'capture-rom-update-{a.mode}-{stamp}'
     capture.mkdir(mode=0o700, exist_ok=False)
@@ -144,7 +154,11 @@ def main():
         # adb lists the V74/V75 diagnostic recovery as state 'recovery', LineageOS as 'device' (fix 30 Sep: 'recovery' was ignored)
         return [l.split()[0] for l in out.splitlines()[1:] if len(l.split()) >= 2 and l.split()[1] in ('device', 'recovery')]
 
+    coordination_lock = None
     try:
+        coordination_lock = os.open(Path.home() / '.a6l-rom-coordinator.lock',
+                                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(coordination_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not all(w in run(['/usr/bin/gnome-session-inhibit', '--list'])['stdout'] for w in ['A6L-rom-update', 'suspend', 'idle']):
             raise RuntimeError('requires the desktop idle/suspend inhibitor (use Launch-RomUpdateV1.py)')
         dry = run(worker_argv(a, dry=True), required=False, timeout=900)
@@ -160,13 +174,14 @@ def main():
         serials = adb_serials()
         report['adb_serials'] = serials
         in_lineage = LINEAGE_SERIAL in serials
-        if wipe:
-            report['wipe_data'] = True
+        if wipe or a.resume_update:
+            if wipe:
+                report['wipe_data'] = True
             listed = [l.split() for l in run([ADB, 'devices'], required=False)['stdout'].splitlines()[1:] if l.strip()]
             report['adb_devices_all'] = listed
-            want = [[RECOVERY_SERIAL, 'recovery']] if a.from_recovery else [[LINEAGE_SERIAL, 'device']]
+            want = [[RECOVERY_SERIAL, 'recovery']] if a.from_recovery or a.resume_update else [[LINEAGE_SERIAL, 'device']]
             if listed != want:
-                raise RuntimeError('wipe-data: exactly one adb device must be connected: %s (got %s)' % (want, listed))
+                raise RuntimeError('exactly one adb device must be connected: %s (got %s)' % (want, listed))
         if in_lineage:
             fp = run([ADB, '-s', LINEAGE_SERIAL, 'shell', 'getprop', 'ro.system.build.fingerprint'], timeout=5)['stdout'].strip()
             report['running_fingerprint'] = fp
@@ -214,21 +229,21 @@ def main():
             img = run([ADB, '-s', RECOVERY_SERIAL, 'shell', "/system/bin/toybox cat /proc/device-tree/chosen/hisense,a6l-image"],
                       required=False)['stdout'].strip('\x00\r\n ')
             report['recovery_image'] = img
-            if wipe:
+            if wipe or a.resume_update:
                 if adb_serials() != [RECOVERY_SERIAL]:
                     raise RuntimeError('wipe-data: expected only %s on adb after the reboot' % RECOVERY_SERIAL)
                 cmdline = run([ADB, '-s', RECOVERY_SERIAL, 'shell', '/system/bin/toybox cat /proc/cmdline'])['stdout']
                 m = re.search(r'(?:^|\s)androidboot\.serialno=(\S+)', cmdline)
                 report['recovery_serialno'] = m.group(1) if m else None
-                if a.from_recovery and not m:
-                    raise RuntimeError('wipe-data --from-recovery: no androidboot.serialno on the recovery cmdline')
+                if (a.from_recovery or a.resume_update) and not m:
+                    raise RuntimeError('no androidboot.serialno on the recovery cmdline')
                 if m and m.group(1) != LINEAGE_SERIAL:
                     raise RuntimeError('wipe-data: recovery androidboot.serialno %s != %s' % (m.group(1), LINEAGE_SERIAL))
                 cap = run([ADB, '-s', RECOVERY_SERIAL, 'shell', '/system/bin/toybox cat /sys/class/power_supply/battery/capacity'],
                           required=False)['stdout'].strip()
                 report['recovery_battery'] = int(cap) if cap.isdigit() else None
-                if a.from_recovery and not cap.isdigit():
-                    raise RuntimeError('wipe-data --from-recovery: battery capacity not readable in the recovery')
+                if (a.from_recovery or a.resume_update) and not cap.isdigit():
+                    raise RuntimeError('battery capacity not readable in the recovery')
                 if cap.isdigit() and int(cap) < 50:
                     raise RuntimeError('wipe-data: battery %s %% in recovery (needs >= 50 %%)' % cap)
                 save()
@@ -260,6 +275,8 @@ def main():
                 report.setdefault('cleanup_errors', []).append(str(e))
         report['services_restored'] = restored
         report['finished_utc'] = datetime.now(timezone.utc).isoformat(); save()
+        if coordination_lock is not None:
+            os.close(coordination_lock)
     print(json.dumps({k: report.get(k) for k in ('error', 'worker_exit', 'services_restored')}, indent=2))
     return 0 if code == 0 and report['services_restored'] else 1
 

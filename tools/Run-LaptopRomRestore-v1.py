@@ -7,7 +7,7 @@ The phone must already be in EDL (9008) on port 3-2 — LineageOS/our kernel has
 If adb from the ROM or the V74 recovery is available, this tool first tries 'adb reboot edl' (harmless if unsupported).
 """
 from datetime import datetime, timezone
-import json, os, pwd, socket, subprocess, sys, time
+import fcntl, json, os, pwd, socket, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -28,8 +28,9 @@ def usb(vid, pid):
 
 
 def main():
-    assert os.geteuid() != 0 and pwd.getpwuid(os.getuid()).pw_name == 'pierrelouis'
-    assert socket.gethostname().split('.')[0] == 'system76-pc'
+    if (os.geteuid() == 0 or pwd.getpwuid(os.getuid()).pw_name != 'pierrelouis'
+            or socket.gethostname().split('.')[0] != 'system76-pc'):
+        raise SystemExit('This coordinator requires the configured user on the established laptop')
     userdata = 'original' if '--userdata=original' in sys.argv else 'zero'
     if not (BACKUP / 'backup-manifest.json').exists():
         raise SystemExit('no install backup at ' + str(BACKUP))
@@ -53,7 +54,11 @@ def main():
             raise RuntimeError('command failed: ' + ' '.join(argv))
         return e
 
+    coordination_lock = None
     try:
+        coordination_lock = os.open(Path.home() / '.a6l-rom-coordinator.lock',
+                                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(coordination_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not all(w in run(['/usr/bin/gnome-session-inhibit', '--list'])['stdout'] for w in ['A6L-rom-v1', 'suspend', 'idle']):
             raise RuntimeError('requires the desktop idle/suspend inhibitor (use Launch-RomV1Restore.py)')
         run(['/usr/bin/python3', str(ROOT / 'Verify-RomV1Stage.py'), '--restore'], timeout=900)
@@ -63,8 +68,7 @@ def main():
         paused = True
         run(['/usr/bin/sudo', '-n', '/usr/local/sbin/a6l-host-control', 'pause'])
         if not usb('05c6', '9008'):
-            run(['/usr/bin/adb', 'reboot', 'edl'], required=False, timeout=10)
-            print('Waiting up to 180 s for the phone in EDL (9008) on port 3-2 (see doc: entering EDL)...', flush=True)
+            print('Enter EDL on the verified A6L. Waiting up to 180 s for 9008 on port 3-2...', flush=True)
             deadline = time.monotonic() + 180
             while not usb('05c6', '9008') and time.monotonic() < deadline:
                 time.sleep(.5)
@@ -91,6 +95,8 @@ def main():
                 report.setdefault('cleanup_errors', []).append(str(e))
         report['services_restored'] = restored
         report['finished_utc'] = datetime.now(timezone.utc).isoformat(); save()
+        if coordination_lock is not None:
+            os.close(coordination_lock)
     print(json.dumps({k: report.get(k) for k in ('error', 'worker_exit', 'services_restored')}, indent=2))
     return 0 if code == 0 and report['services_restored'] else 1
 

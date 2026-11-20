@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage the rom-v2 vendor prebuilts into the Lineage tree (agent merge, 25 Sep 2026; derived from stage-rom-v1-prebuilts.sh).
-# WSL only. No build, no phone. rom-v1 sources (payloads proven from RAM, /home/a6l/rom-v1/src) + the 24-25 Sep module sets:
+# WSL only. Rebuilds the source-maintained runtime modules. rom-v1 sources (payloads proven from RAM, /home/a6l/rom-v1/src):
 #   audio4 (kvoice q6voice stack + audfix per-direction q6routing), audio3 speaker (patched LPI pinctrl, snd-soc-tfa98xx,
 #   tfa98xx.cnt), camera3 (camfix+camfix2 qcom-camss, CCI, sensors, v4l2 deps), rest2 haptics (misc fix), flash LED,
 #   dualux frontlight (leds-qcom-lpg, leds-pwm), ipa2b (ipa2_lite, rmnet), v67 fuel gauge + charger, eink3 blobs,
@@ -109,6 +109,12 @@ case "$A6L_KERNEL" in
       echo "kernel r5: $(ls $P/lib/modules | wc -l) modules replaced by the r5 rebuilds";;
   *) echo "A6L_KERNEL must be v67 or r5"; exit 2;;
 esac
+# These drivers have source fixes beyond the dated module sets. Build against
+# the selected kernel's existing objects and let modpost check its exports.
+runtime=$STAGE_TMP/runtime
+bash "$R/tools/build-rom-runtime-modules.sh" "$A6L_KERNEL" "$runtime"
+(cd "$runtime" && sha256sum -c --quiet SHA256SUMS)
+for name in qcom_smbx edt-ft5x06 stk3338_a6l; do setko "$runtime/$name.ko"; done
 # Optional reviewed MSM diagnostic module, rebuilt against the r5 kernel's
 # unchanged export CRCs. Retained kernel payloads are never overwritten.
 if [ -n "${A6L_MSM_PAYLOAD:-}" ]; then
@@ -154,8 +160,26 @@ if [ "$A6L_KERNEL" = r5 ]; then for m in pinctrl-lpass-lpi pinctrl-sdm660-lpass-
 # round 15: snd-soc-sm8250 + a6l-sm8250-be-wakeup-source.patch (wakeup source "a6l_audio_be" while any DSP back end is started:
 # no system suspend with a running AFE port). Built against the kernel-r5 set (audio4 base, parity-checked), so only for audio4.
 if [ "$A6L_KERNEL" = r5 ] && [ "$A6L_AUDIO_SET" = audio4 ]; then cp $AS/modules/snd-soc-sm8250.ko $P/lib/modules/snd-soc-sm8250.ko; fi
+# The CPRh/OSM drivers are from the retained r5 payload. Check their imports
+# against this boot kernel and the CPRh exports required by the OSM module.
+if [ "$A6L_KERNEL" = r5 ]; then
+  CPUFREQ=$X/cpufreq-20261007/modules
+  (cd "$CPUFREQ" && sha256sum -c --quiet SHA256SUMS)
+  for name in a6l_cpr3 a6l_cpufreq_osm; do
+    modprobe --show-modversions "$CPUFREQ/$name.ko" |
+      awk -v primary="$K5/Module.symvers" -v extra="$CPUFREQ/a6l_cpr3.symvers" '
+        BEGIN {
+          while ((getline < primary) > 0) crc[$2] = tolower($1)
+          while ((getline < extra) > 0) if (!($2 in crc)) crc[$2] = tolower($1)
+        }
+        { n++; if (crc[$2] != tolower($1)) { print "CPU frequency CRC mismatch: " $2; bad = 1 } }
+        END { exit (!n || bad) }
+      '
+    setko "$CPUFREQ/$name.ko"
+  done
+fi
 # --- module lists: every listed module must exist; dependency order across the boot sequence ---
-for l in $T/modules/*.txt; do [ "$A6L_KERNEL" != r5 ] && case "$(basename $l)" in video.txt|video-dec.txt) true;; *) false;; esac && continue; cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
+for l in $T/modules/*.txt; do [ "$A6L_KERNEL" != r5 ] && case "$(basename $l)" in video.txt|video-dec.txt|cpufreq.txt) true;; *) false;; esac && continue; cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
 [ -e $P/lib/modules/q6routing-upstream.ko ]
 python3 - $P/lib/modules $T/modules <<'PY'
 import sys, os
@@ -173,6 +197,8 @@ def info(ko):
 loaded = set(); bad = 0
 # boot sequence: ramdisk sdhci-msm, base + display, adsp, audio, misc, charger(opt), radio: qrtr + ipa(opt) + radio, bt
 seq = ['base', 'display', 'adsp', 'audio', 'misc', 'camera', 'charger', 'ipa', 'radio', 'bt']
+if os.path.isfile(os.path.join(M, 'a6l_cpr3.ko')):
+    seq.append('cpufreq')
 loaded.add('sdhci_msm'); loaded.add('a6l_simplefb')
 for g in seq:
     if g == 'ipa': loaded |= {'qrtr', 'qrtr_smd'}

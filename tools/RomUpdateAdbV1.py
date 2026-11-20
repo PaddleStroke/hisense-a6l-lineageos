@@ -27,8 +27,11 @@ and all its checks are identical. Extra guards here:
 import hashlib
 import os
 import re
+import select
 import subprocess
 import tempfile
+import time
+import uuid
 from pathlib import Path
 
 import RomFlashLayoutV1 as L
@@ -38,7 +41,6 @@ T = '/system/bin/toybox'
 NODES = '/dev/block/a6lupd'
 MIB = 1 << 20
 CHUNK = 256 * MIB                 # r6c: push chunk size (the V75 recovery /tmp is RAM: one chunk at a time)
-REMOTE_CHUNK = '/tmp/a6l-upd-chunk'
 _SHA = re.compile(r'\b([0-9a-f]{64})\b')
 
 
@@ -52,6 +54,7 @@ class AdbRecoveryDevice:
         self.wipe_data = wipe_data is True
         self.expected_image = expected_image
         self.timeout = timeout
+        self.remote_chunk = '/tmp/a6l-upd-chunk-' + uuid.uuid4().hex
         self.log = []
         self.parts = None      # name -> (node, start, sectors)
         self.disk = None
@@ -133,8 +136,21 @@ class AdbRecoveryDevice:
         node, off = self._map_read(start, sectors)
         n = sectors * L.SECTOR
         self.log.append(('hash', start, sectors))
-        return self._remote_sha(f'{T} dd if={node} bs={MIB} iflag=skip_bytes,count_bytes '
-                                f'skip={off} count={n} 2>/dev/null | {T} sha256sum', 'read range')
+        return self._hash_exact(node, off, n, 'read range')
+
+    def _hash_exact(self, node, off, n, what):
+        # Check the producer's status and count the exact stream being hashed.
+        # The FIFO keeps large reads off both the host and the recovery ramdisk.
+        cmd = (
+            f'set -o pipefail || exit; dir=$({T} mktemp -d /tmp/a6l-hash.XXXXXXXX) || exit; '
+            f'trap \'{T} rm -rf "$dir"\' EXIT; '
+            f'{T} mkfifo "$dir/count" || exit; '
+            f'{T} wc -c < "$dir/count" > "$dir/bytes" & counter=$!; '
+            f'{T} dd if={node} bs={MIB} iflag=skip_bytes,count_bytes skip={off} count={n} 2>/dev/null '
+            f'| {T} tee "$dir/count" | {T} sha256sum || {{ kill "$counter" 2>/dev/null; wait "$counter"; exit 1; }}; '
+            f'wait "$counter" && read -r bytes < "$dir/bytes" && [ "$bytes" = {n} ]'
+        )
+        return self._remote_sha(cmd, what)
 
     def read(self, start, sectors, out_path):
         if self.parts is None:
@@ -149,27 +165,40 @@ class AdbRecoveryDevice:
         p = subprocess.Popen(self.adb + ['exec-out', f'{T} printf {mark.decode()}; {T} dd if={node} bs={MIB} '
                                          f'iflag=skip_bytes,count_bytes skip={off} count={n} 2>/dev/null'],
                              stdout=subprocess.PIPE)
+        deadline = time.monotonic() + self.timeout
+
+        def read_chunk(size):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+                raise AdbStop('read timed out: %d+%d' % (start, sectors))
+            return os.read(p.stdout.fileno(), size)
+
         got = 0
         try:
             with open(out_path, 'wb') as f:
                 head = b''
                 while mark not in head:
-                    b = p.stdout.read(4096)
+                    b = read_chunk(4096)
                     if not b or len(head) > 65536:
                         raise AdbStop('read: stream marker not found: %d+%d %r' % (start, sectors, head[:200]))
                     head += b
                 data = head[head.index(mark) + len(mark):]
                 while True:
                     if data:
+                        if got + len(data) > n:
+                            raise AdbStop('read exceeded requested length: %d+%d' % (start, sectors))
                         f.write(data)
                         got += len(data)
-                    data = p.stdout.read(MIB)
+                    data = read_chunk(MIB)
                     if not data:
                         break
-            rc = p.wait(timeout=self.timeout)
+            rc = p.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
             p.kill()
+            p.wait()
             raise
+        finally:
+            p.stdout.close()
         if rc != 0 or got != n or Path(out_path).stat().st_size != n:
             raise AdbStop('read failed or short: %d+%d (got %d)' % (start, sectors, got))
 
@@ -228,7 +257,7 @@ class AdbRecoveryDevice:
                 sent += len(chunk)
         if sent != n:
             raise AdbStop('payload shorter than the programmed range (%d of %d bytes)' % (sent, n))
-        self.must(f'{T} rm -f {REMOTE_CHUNK}; {T} sync; {T} blockdev --flushbufs {node}; echo 3 > /proc/sys/vm/drop_caches')
+        self.must(f'{T} sync && {T} blockdev --flushbufs {node} && echo 3 > /proc/sys/vm/drop_caches')
 
     def assert_unmounted(self, names):
         devs = getattr(self, 'devnums', None)
@@ -262,24 +291,43 @@ class AdbRecoveryDevice:
         with open(local, 'wb') as f:
             f.write(chunk)
         self.log.append(('chunk', node, off, len(chunk)))
-        r = subprocess.run(self.adb + ['push', local, REMOTE_CHUNK], capture_output=True, text=True, timeout=self.timeout)
-        if r.returncode != 0:
-            raise AdbStop('adb push of the chunk at %d failed (%s): %s' % (off, r.returncode, (r.stderr or r.stdout)[-300:]))
-        got = self._remote_sha(f'{T} sha256sum {REMOTE_CHUNK}', 'pushed chunk')
-        size = self.must(f'{T} stat -c %s {REMOTE_CHUNK}').strip().splitlines()[-1:]
-        if got != want or size != [str(len(chunk))]:
-            raise AdbStop('pushed chunk at %d differs on the phone (sha %s != %s, size %s != %d); nothing written for it'
-                          % (off, got[:16], want[:16], size, len(chunk)))
-        self.must(f'{T} dd if={REMOTE_CHUNK} of={node} bs={MIB} seek={off // MIB} conv=notrunc 2>/dev/null', timeout=600)
-        back = self._remote_sha(f'{T} dd if={node} bs={MIB} iflag=skip_bytes,count_bytes skip={off} count={len(chunk)} '
-                                f'2>/dev/null | {T} sha256sum', 'written range')
-        if back != want:
-            raise AdbStop('written range at %d reads back %s, expected %s' % (off, back[:16], want[:16]))
-        self.must(f'{T} rm -f {REMOTE_CHUNK}')
+        remote = self.remote_chunk
+        try:
+            r = subprocess.run(self.adb + ['push', local, remote], capture_output=True, text=True, timeout=self.timeout)
+            if r.returncode != 0:
+                raise AdbStop('adb push of the chunk at %d failed (%s): %s' % (off, r.returncode, (r.stderr or r.stdout)[-300:]))
+            got = self._remote_sha(f'{T} sha256sum {remote}', 'pushed chunk')
+            size = self.must(f'{T} stat -c %s {remote}').strip().splitlines()[-1:]
+            if got != want or size != [str(len(chunk))]:
+                raise AdbStop('pushed chunk at %d differs on the phone (sha %s != %s, size %s != %d); nothing written for it'
+                              % (off, got[:16], want[:16], size, len(chunk)))
+            self.must(f'{T} dd if={remote} of={node} bs={MIB} seek={off // MIB} conv=notrunc 2>/dev/null', timeout=600)
+            back = self._hash_exact(node, off, len(chunk), 'written range')
+            if back != want:
+                raise AdbStop('written range at %d reads back %s, expected %s' % (off, back[:16], want[:16]))
+        except BaseException:
+            try:
+                self.shell(f'{T} rm -f {remote}', timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
+        self.must(f'{T} rm -f {remote}')
 
     def power(self, value):
-        self.log.append(('power', value))
-        cmd = {'off': f'{T} sync; {T} poweroff', 'reset': f'{T} sync; {T} reboot'}.get(value)
-        if cmd is None:
+        action = {'off': 'poweroff', 'reset': 'reboot'}.get(value)
+        if action is None:
             raise AdbStop('power value not permitted: %r' % value)
-        subprocess.run(self.adb + ['shell', cmd], capture_output=True, timeout=30)
+        self.log.append(('power', value))
+        rc, out, err = self.shell(
+            f'{T} sync && {{ echo A6L_POWER_REQUEST; {T} {action}; '
+            'rc=$?; echo A6L_POWER_EXIT:$rc; exit "$rc"; }', timeout=30)
+        if rc == 0 and 'A6L_POWER_REQUEST' in out.splitlines():
+            return
+        if 'A6L_POWER_REQUEST' in out.splitlines() and 'A6L_POWER_EXIT:' not in out:
+            # A successful reboot can disconnect the shell before it returns an exit status.
+            devices = subprocess.run([self.adb[0], 'devices'], capture_output=True, text=True, timeout=10)
+            rows = devices.stdout.splitlines()
+            if (devices.returncode == 0 and rows and rows[0] == 'List of devices attached'
+                    and not any(row.split()[:1] == [self.adb[2]] for row in rows[1:])):
+                return
+        raise AdbStop(f'recovery {action} failed ({rc}): {out[-200:]} {err[-200:]}')
