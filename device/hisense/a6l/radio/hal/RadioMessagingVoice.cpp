@@ -286,6 +286,7 @@ ScopedAStatus A6lRadioVoice::getCurrentCalls(int32_t serial) {
     }
     std::vector<aidlVoice::Call> out;
     for (auto& c : core.calls(true)) {
+        if (qv::isMtSetup(c)) continue;  // review-20261120 F3: reported once it rings (INCOMING), never as DIALING
         int32_t st = callState(c.state);
         if (st < 0) continue;
         aidlVoice::Call call{};

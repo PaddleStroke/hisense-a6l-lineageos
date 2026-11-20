@@ -184,8 +184,10 @@ bool Gadget::bound() const {
 bool Gadget::unbind() {
     if (!bound()) return true;
     int err = 0;
-    if (!writeFile(mPaths.gadget + "/UDC", "none", &err) && bound()) {
-        mLog(2, "unbind: UDC none failed: " + std::string(strerror(err)));
+    // review-20261120 F6: an EMPTY name unbinds (drivers/usb/gadget/configfs.c gadget_dev_desc_UDC_store strips the
+    // newline; any non-empty name while bound, "none" included, is EBUSY). "none" never unbound this kernel.
+    if (!writeFile(mPaths.gadget + "/UDC", "\n", &err) && bound()) {
+        mLog(2, "unbind: UDC \"\" failed: " + std::string(strerror(err)));
         return false;
     }
     return true;

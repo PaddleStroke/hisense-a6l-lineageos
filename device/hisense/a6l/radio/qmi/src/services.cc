@@ -77,6 +77,13 @@ Result getOperatingMode(Client& c, uint8_t* mode) {
 Result setOperatingMode(Client& c, uint8_t mode) {
     return c.request(kSvcDms, req(kSetOperatingMode).u8(0x01, mode), 15000);
 }
+Result reportOperatingMode(Client& c, bool enable) {
+    return c.request(kSvcDms, req(kSetEventReport).u8(0x14, enable ? 1 : 0));
+}
+std::optional<uint8_t> parseOperatingModeEvent(const Message& m) {
+    if (auto* v = m.get(0x14); v && !v->empty()) return (*v)[0];
+    return std::nullopt;
+}
 Result uimGetIccid(Client& c, std::string* out) {
     auto r = c.request(kSvcDms, req(kUimGetIccid));
     if (r.ok()) *out = strTlv(r.msg, 0x01);
@@ -468,6 +475,34 @@ std::optional<ServingSystem> parseServingSystem(const Message& m, bool ind) {
     return s;
 }
 
+bool mergeServingIndication(const ServingSystem& prev, ServingSystem* ind) {
+    if (prev.regState != kRegistered || ind->regState != kRegistered) return false;
+    bool carried = false;
+    if (!ind->roaming && prev.roaming) {
+        ind->roaming = prev.roaming;
+        carried = true;
+    }
+    if (ind->dataCaps.empty() && !prev.dataCaps.empty() && ind->radioIfs == prev.radioIfs) {
+        ind->dataCaps = prev.dataCaps;
+        carried = true;
+    }
+    if (!ind->hasPlmn && prev.hasPlmn) {
+        ind->hasPlmn = true;
+        ind->mcc = prev.mcc;
+        ind->mnc = prev.mnc;
+        ind->mnc3Digits = prev.mnc3Digits;
+        ind->description = prev.description;
+        carried = true;
+    }
+    // location: only what still describes the same network and radio interface
+    if (ind->hasPlmn && prev.hasPlmn && ind->mcc == prev.mcc && ind->mnc == prev.mnc && ind->radioIfs == prev.radioIfs) {
+        if (!ind->lac && prev.lac) ind->lac = prev.lac, carried = true;
+        if (!ind->cid && prev.cid) ind->cid = prev.cid, carried = true;
+        if (!ind->tac && prev.tac) ind->tac = prev.tac, carried = true;
+    }
+    return carried;
+}
+
 Result getServingSystem(Client& c, ServingSystem* out) {
     auto r = c.request(kSvcNas, req(kGetServingSystem));
     if (r.ok()) {
@@ -820,7 +855,9 @@ Result sendAck(Client& c, uint32_t txn, bool success, uint8_t rpCause, uint8_t t
                  o.protocol, static_cast<uint8_t>(success ? 1 : 0)});
     if (!success) m.raw(0x11, {rpCause, tpCause});
     if (o.smsOnIms) m.u8(0x12, *o.smsOnIms ? 1 : 0);
-    auto r = c.request(kSvcWms, m);
+    // review-20261120 F11a: the modem answers once the RP-ACK left (or failed) on the air: 29.8 s seen live on
+    // 12 Oct while the default 5 s made Android log NO_SMS_TO_ACK for a message it had stored.
+    auto r = c.request(kSvcWms, m, kSendAckTimeoutMs);
     if (failureCause) {
         *failureCause = -1;
         if (auto* t = r.msg.get(0x10); t && !t->empty() && !r.ok()) *failureCause = (*t)[0];
@@ -890,7 +927,8 @@ bool normalizeBroadcastRanges(std::vector<BroadcastRange> in, std::vector<Broadc
 }
 
 Message buildSetBroadcastConfig(const std::vector<BroadcastRange>& ranges) {
-    std::vector<uint8_t> v{static_cast<uint8_t>(ranges.size())};
+    // review-20261120 F2: 16-bit element count (see services.h)
+    std::vector<uint8_t> v{static_cast<uint8_t>(ranges.size() & 0xff), static_cast<uint8_t>(ranges.size() >> 8)};
     for (auto& r : ranges) {
         v.push_back(static_cast<uint8_t>(r.from & 0xff));
         v.push_back(static_cast<uint8_t>(r.from >> 8));

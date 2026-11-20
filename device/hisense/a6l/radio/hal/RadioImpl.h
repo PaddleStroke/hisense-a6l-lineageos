@@ -45,7 +45,7 @@ class Executor {
 };
 
 // ------------------------------------------------------------------ config
-class A6lRadioConfig : public minimal::RadioConfig {
+class A6lRadioConfig : public minimal::RadioConfig, public ModemCore::Listener {
   protected:
     // ril3 (DSDS): one entry per physical slot, phone count / capability from ModemCore::slotCount()
     ::ndk::ScopedAStatus getSimSlotsStatus(int32_t serial) override;
@@ -53,6 +53,13 @@ class A6lRadioConfig : public minimal::RadioConfig {
     ::ndk::ScopedAStatus getPhoneCapability(int32_t serial) override;
     ::ndk::ScopedAStatus setNumOfLiveModems(int32_t serial, int8_t numOfLiveModems) override;
     ::ndk::ScopedAStatus setPreferredDataModem(int32_t serial, int8_t modemId) override;
+
+    void onModemReady() override;  // review-20261120 F7 (listener of slot 1's core, service.cpp)
+
+  private:
+    // review-20261120 F7: default data subscription Android chose while the modem was not up yet (-1 = none):
+    // accepted at once and programmed in onModemReady.
+    std::atomic<int> mPendingDds{-1};
 };
 
 // ------------------------------------------------------------------ modem
@@ -175,6 +182,9 @@ class A6lRadioData : public minimal::RadioData, public ModemCore::Listener {
     ::ndk::ScopedAStatus setInitialAttachApn(
             int32_t serial,
             const std::optional<aidlr::data::DataProfileInfo>& dpInfo) override;
+
+    // review-20261120 F7: legacy per-phone data switch; never the inherited REQUEST_NOT_SUPPORTED
+    ::ndk::ScopedAStatus setDataAllowed(int32_t serial, bool allow) override;
 
     void onModemLost() override;
     void onDataCallLost(int cid, uint64_t generation) override;

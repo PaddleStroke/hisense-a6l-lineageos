@@ -43,4 +43,4 @@ run queue none
 run gyrocal none
 run slowyaw slowyaw --secs 6
 echo "A6L_SENSHAL_TESTS cases=$tot failed=$bad"
-[ $bad = 0 ] && echo A6L_SENSHAL_TESTS_PASS || echo A6L_SENSHAL_TESTS_FAIL
+[ $bad = 0 ] && echo A6L_SENSHAL_TESTS_PASS || { echo A6L_SENSHAL_TESTS_FAIL; exit 1; }	# review-20261120: CI exit status

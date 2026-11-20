@@ -142,8 +142,10 @@ static void testRoaming() {
 static void testBroadcast() {
     auto m = wms::buildSetBroadcastConfig({{4352, 4354, true}, {4370, 4370, false}});
     m.txn = 1;
-    // request, txn 1, msg 0x003D, TLV 0x01 {01}, TLV 0x10 {02, 0x1100..0x1102 sel, 0x1112..0x1112 unsel}
-    EXPECT_HEX(hex(m.encode()), "0001003D00120001010001100B000200110211011211121100");
+    // request, txn 1, msg 0x003D, TLV 0x01 {01}, TLV 0x10 {u16 count 2, 0x1100..0x1102 sel, 0x1112..0x1112 unsel}
+    // review-20261120 F2: the element count is 16 bits (public QMI WMS definition: array with a guint16 size prefix).
+    // The former vector asserted a u8 count (TLV length 0x0B), which the A6L modem refused every time.
+    EXPECT_HEX(hex(m.encode()), "0001003D00130001010001100C00020000110211011211121100");
 
     std::vector<wms::BroadcastRange> out;
     EXPECT(wms::normalizeBroadcastRanges({{4371, 4372, true}, {4352, 4354, true}, {4355, 4360, true}, {50, 50, false},

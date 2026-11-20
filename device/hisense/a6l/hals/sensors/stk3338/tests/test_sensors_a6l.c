@@ -270,7 +270,7 @@ int main(int argc, char **argv)
 		}
 		CHECK(!mc.have_bias && mc.accuracy == SENSOR_STATUS_UNRELIABLE,
 		      "planar-only data does not produce a bias (bins=%d, acc=%d)", mc.bins, mc.accuracy);
-		struct a6l_tsmap t;
+		struct a6l_tsmap t = { 0 };
 		a6l_tsmap_reset(&t, 32768);
 		int64_t now0 = 1000000000000LL, lastts = 0;
 		int mono = 1;
@@ -281,7 +281,7 @@ int main(int argc, char **argv)
 			uint32_t tick = (uint32_t)((uint64_t)((1ULL << 32) - 32768) + (uint64_t)llround(tt * 32764.5));
 			int64_t now = now0 + (int64_t)(tt * 1e9) + 2000000 + (k * 7919 % 7) * 1000000;
 			uint64_t e = a6l_tsmap_unwrap(&t, tick);
-			a6l_tsmap_anchor(&t, e, now);
+			a6l_tsmap_anchor(&t, e, now, 1);
 			int64_t ts = a6l_tsmap_ns(&t, e);
 			if (ts <= lastts)
 				mono = 0;
@@ -291,12 +291,70 @@ int main(int argc, char **argv)
 				maxerr = err;
 		}
 		CHECK(mono && maxerr < 2e6, "tick map across u32 wrap: monotonic, max error vs true time %.2f ms", maxerr / 1e6);
-		a6l_tsmap_reset(&t, 32768);	/* ticks actually 1 kHz: must be measured and adopted after 3 s */
-		for (int k = 0; k <= 500; k++) {
-			uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)(k * 10));
-			a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 10000000 + 1000000);
+		CHECK(t.measured && t.hz == 32768 && t.confirmed_hz == 32768, "true rate within 10 %%: confirmed, kept");
+		/* review-20261120 F9: ticks actually 40960 Hz (1.25x, inside the sane band): adopted only once two fresh
+		 * 3 s windows agree (the first drain after reset never counts) */
+		memset(&t, 0, sizeof(t));
+		a6l_tsmap_reset(&t, 32768);
+		int k1 = -1;
+		for (int k = 0; k <= 700; k++) {
+			uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)(k * 410));	/* 10 ms of 40960 Hz ticks (+0.1 %) */
+			a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 10000000 + 1000000, 1);
+			if (k1 < 0 && t.hz != 32768)
+				k1 = k;
 		}
-		CHECK(fabs(t.hz - 1000) < 5, "wrong tick rate detected and replaced (%.1f Hz)", t.hz);
+		CHECK(fabs(t.hz - 41000) < 50 && k1 > 600, "wrong tick rate replaced after 2 windows (%.1f Hz at k=%d)", t.hz, k1);
+		/* a confirmed rate survives a reset (sensor re-enabled) */
+		a6l_tsmap_reset(&t, 32768);
+		CHECK(fabs(t.hz - 41000) < 50, "confirmed rate kept across reset (%.1f Hz)", t.hz);
+		/* the live 9 Oct case: after a suspend the first drain holds stale scans (ticks 1 s old); then 32768 Hz */
+		memset(&t, 0, sizeof(t));
+		a6l_tsmap_reset(&t, 32768);
+		{
+			int64_t now = now0;
+			uint64_t e = a6l_tsmap_unwrap(&t, 1000000u);	/* stale backlog: newest scan 1 s older than "now" */
+			a6l_tsmap_anchor(&t, e, now, 1);
+			for (int k = 1; k <= 800; k++) {
+				e = a6l_tsmap_unwrap(&t, 1000000u + 32768u + (uint32_t)(k * 328));
+				a6l_tsmap_anchor(&t, e, now + (int64_t)k * 10000000, 1);
+			}
+		}
+		CHECK(t.hz == 32768 && t.measured, "stale first drain never measured (%.1f Hz)", t.hz);
+		/* backlog batches (kfifo not emptied) and drains far apart are no window endpoints: nothing measured */
+		memset(&t, 0, sizeof(t));
+		a6l_tsmap_reset(&t, 32768);
+		for (int k = 0; k <= 800; k++) {
+			uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)(k * 164));	/* 16384 Hz: would be adopted */
+			a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 10000000, 0);
+		}
+		CHECK(t.hz == 32768 && !t.measured && !t.m_pending, "backlog-only drains: no measurement (%.1f Hz)", t.hz);
+		for (int k = 0; k <= 30; k++) {
+			uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)(k * 600 * 164));
+			a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 600000000, 1);	/* drains 600 ms apart */
+		}
+		CHECK(t.hz == 32768 && !t.measured && !t.m_pending, "drains > 500 ms apart: no measurement (%.1f Hz)", t.hz);
+		/* outside 1/2..2x the configured rate (the logged 14768 Hz): rejected, not adopted */
+		memset(&t, 0, sizeof(t));
+		a6l_tsmap_reset(&t, 32768);
+		for (int k = 0; k <= 800; k++) {
+			uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)(k * 148));	/* 14800 Hz, perfectly regular */
+			a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 10000000, 1);
+		}
+		CHECK(t.hz == 32768 && !t.measured && t.confirmed_hz == 0, "14800 Hz outside the band: rejected (%.1f Hz)", t.hz);
+		/* two windows that disagree (> 2 %): nothing adopted; an unconfirmed rate is not kept across reset */
+		memset(&t, 0, sizeof(t));
+		a6l_tsmap_reset(&t, 32768);
+		{
+			uint64_t tick = 0;
+			for (int k = 0; k <= 610; k++) {
+				tick += k <= 301 ? 410 : 460;	/* 41000 Hz, then 46000 Hz */
+				uint64_t e = a6l_tsmap_unwrap(&t, (uint32_t)tick);
+				a6l_tsmap_anchor(&t, e, now0 + (int64_t)k * 10000000, 1);
+			}
+		}
+		CHECK(t.hz == 32768 && !t.measured && t.m_pending > 0, "disagreeing windows: not adopted (%.1f Hz)", t.hz);
+		a6l_tsmap_reset(&t, 32768);
+		CHECK(t.hz == 32768 && t.m_pending == 0 && t.confirmed_hz == 0, "unconfirmed measurement dropped at reset");
 		return fails ? 1 : 0;
 	}
 

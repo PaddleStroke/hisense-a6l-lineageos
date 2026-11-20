@@ -55,12 +55,16 @@ class A6lGnssPsds : public BnGnssPsds {
     explicit A6lGnssPsds(Injector inj) : mInject(std::move(inj)) {}
     ndk::ScopedAStatus injectPsdsData(PsdsType psdsType, const std::vector<uint8_t>& psdsData) override;
     ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssPsdsCallback>& callback) override;
-    void requestDownload(const char* why);   // IGnssPsdsCallback::downloadRequestCb(LONG_TERM)
+    // IGnssPsdsCallback::downloadRequestCb(LONG_TERM). review-20261120 F8: `force` = false (modem orbit requests)
+    // is held back while the XTRA back-off after a failed injection runs; setCallback (new framework client) forces.
+    void requestDownload(const char* why, bool force = false);
+    void onInjectResult(bool ok);   // review-20261120 F8: XTRA injection outcome (rejected data counts as a failure)
 
   private:
     Injector mInject;
     std::mutex mMutex;
     std::shared_ptr<IGnssPsdsCallback> mCallback;
+    ::a6l::XtraBackoff mBackoff;   // review-20261120 F8 (mMutex)
 };
 
 class Gnss : public BnGnss, public ::a6l::EngineListener {

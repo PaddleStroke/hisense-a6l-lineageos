@@ -46,6 +46,13 @@ Result getRevision(Client& c, std::string* out);
 Result getMsisdn(Client& c, std::string* out);
 Result getOperatingMode(Client& c, uint8_t* mode);
 Result setOperatingMode(Client& c, uint8_t mode);
+// review-20261120 F1: DMS Set Event Report (0x0001) TLV 0x14 "operating mode reporting" = 1. The modem then sends the
+// Event Report indication (same id) with TLV 0x14 = operating mode whenever the mode changes, also when it changes
+// without a request of ours (public QMI DMS definition; a modem that refuses it only loses the notification).
+enum : uint16_t { kEventReportInd = 0x0001 };
+Result reportOperatingMode(Client& c, bool enable);
+// TLV 0x14 of a DMS Event Report indication; nullopt when the indication does not carry the operating mode.
+std::optional<uint8_t> parseOperatingModeEvent(const Message& m);
 Result uimGetIccid(Client& c, std::string* out);
 Result uimGetImsi(Client& c, std::string* out);
 }  // namespace dms
@@ -248,6 +255,13 @@ struct ServingSystem {
 };
 // Response and indication share semantics but some TLV ids differ after 0x18.
 std::optional<ServingSystem> parseServingSystem(const Message& m, bool isIndication);
+// review-20261120 F5: a serving system INDICATION only carries the optional TLVs the modem chose to send (live
+// 11 Oct: no current PLMN TLV during a call -> one second of empty operator / cell identity). Fills what `ind` lacks
+// from the previous full view `prev`: roaming, data capabilities and the PLMN while both are registered; LAC / cell id
+// / TAC only on the same PLMN and radio interface. Nothing is carried once the modem is no longer registered.
+// Returns true when something was carried over. A registration reported without its PLMN and nothing to take it
+// from is completed by the caller with a full Get Serving System (ModemCore).
+bool mergeServingIndication(const ServingSystem& prev, ServingSystem* ind);
 Result getServingSystem(Client& c, ServingSystem* out);
 const char* radioIfName(int8_t rif);  // "lte", "umts", "gsm", ...
 std::string radioIfList(const ServingSystem& s);  // "lte" or "umts+gsm"
@@ -366,6 +380,7 @@ struct AckOptions {
     uint8_t protocol = 1;  // messageProtocolFor(format)
     std::optional<bool> smsOnIms;
 };
+constexpr int kSendAckTimeoutMs = 45000;  // review-20261120 F11a (see sendAck in services.cc)
 Result sendAck(Client& c, uint32_t txn, bool success, uint8_t rpCause, uint8_t tpCause,
                const AckOptions& o = {}, int* failureCause = nullptr);
 uint8_t messageProtocolFor(uint8_t format);  // CDMA format -> 0, GW formats -> 1 (like ModemManager)
@@ -378,9 +393,11 @@ Result rawRead(Client& c, uint8_t storage, uint32_t index, uint8_t* format,
 Result deleteMessage(Client& c, uint8_t storage, uint32_t index);
 Result setBroadcastActivation(Client& c, bool activate);
 // r5 review fix F12 (28 Sep 2026): 3GPP cell broadcast channel configuration. WMS Set Broadcast Config (0x003D):
-// TLV 0x01 message mode u8 (1 = GW), TLV 0x10 3GPP config {u8 count, count x {u16 from, u16 to, u8 selected}}
+// TLV 0x01 message mode u8 (1 = GW), TLV 0x10 3GPP config {u16 count, count x {u16 from, u16 to, u8 selected}}
 // (QMI WMS IDL wms_3gpp_broadcast_config_info, max 50 entries). Activation stays a separate request (0x003C).
-// Layout from the public IDL, not yet checked against a stock qcril capture: a modem refusal is returned as is.
+// review-20261120 F2: the count is 16 bits wide (public QMI WMS definition, like Set Routes). With the former u8
+// count the modem refused every request (live 9-14 Oct: INVALID_ARGUMENT / ARG_TOO_LONG, 56 of 56), so no cell
+// broadcast channel was ever configured. Not yet checked against a stock qcril capture: a refusal is returned as is.
 struct BroadcastRange {
     uint16_t from = 0, to = 0;
     bool selected = true;
@@ -464,6 +481,10 @@ struct CallInfo {
     uint8_t presentation = 0;
     bool hasNumber = false;
 };
+// review-20261120 F3: a mobile-terminated call in SETUP is the 3GPP set-up phase BEFORE it rings (the modem reports
+// INCOMING about one second later, live 9 Oct). It is not a call Android may see yet (reported as DIALING it became a
+// "phantom" unknown call, phone state OFFHOOK before RINGING) and it needs no voice path. MO calls are unaffected.
+inline bool isMtSetup(const CallInfo& c) { return c.state == kStateSetup && c.direction == kDirMt; }
 std::vector<CallInfo> parseCalls(const Message& m, bool isIndication);
 Result indicationRegister(Client& c);
 Result dial(Client& c, const std::string& number, bool emergency, uint8_t* callId);

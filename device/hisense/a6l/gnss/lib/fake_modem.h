@@ -27,6 +27,7 @@ class FakeModem {
     std::deque<std::pair<QrtrAddr, std::vector<uint8_t>>> inbox;
     std::vector<qmi::Message> requests;       // every request received, in order
     std::map<uint16_t, uint16_t> errors;      // msgId -> QMI error code to answer with
+    std::map<uint16_t, bool> silent;          // review-20261120: msgId -> recorded, never answered (timeout)
     bool failOpen = false;
     bool serviceAtOpen = true;
     bool closed = false;
@@ -116,7 +117,8 @@ class FakeModemTransport : public Transport {
             m_->requests.push_back(req);
             uint16_t e = m_->errors.count(req.msgId) ? m_->errors[req.msgId] : 0;
             resp.add(qmi::kResultTlv, qmi::Writer().u16(e ? 1 : 0).u16(e));
-            m_->pushLocked(QrtrAddr{FakeModem::kNode, FakeModem::kPort}, qmi::encode(resp));
+            if (!m_->silent.count(req.msgId) || !m_->silent[req.msgId])
+                m_->pushLocked(QrtrAddr{FakeModem::kNode, FakeModem::kPort}, qmi::encode(resp));
         }
         if (m_->onRequest) m_->onRequest(*m_, req);
         return true;

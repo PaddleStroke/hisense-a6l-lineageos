@@ -68,6 +68,7 @@
 #define PSINT_RETRY_MIN_MS 200	/* F51: PS interrupt enable/disable not applied: first retry */
 #define PSINT_RETRY_MAX_MS 5000
 #define PROX_LIVE_MS 2000	/* F4: liveness probe of the proximity event fd (IIO poll gives no error on unregister) */
+#define MOTION_LIVE_MS 2000	/* review-20261120 F12a: same for the motion kfifos (ADSP restart): drained -> ENODEV */
 #define SYS_FAST_TRIES 60	/* S1: discovery every EVFD_RETRY_MS for ~1 min, then every SYS_SLOW_MS */
 #define SYS_SLOW_MS 10000
 
@@ -507,7 +508,8 @@ static int a6l_poll(struct sensors_poll_device_t *d, sensors_event_t *out, int c
 			p[np].revents = 0;
 			np++;
 		}
-		np += a6l_motion_fds(&c->m, p + np, A6L_NDEV);
+		const int nmotion = a6l_motion_fds(&c->m, p + np, A6L_NDEV);
+		np += nmotion;
 		int timeout = -1;
 		if (c->light_on) {
 			int64_t w = (c->light_next - tnow) / 1000000;
@@ -517,6 +519,11 @@ static int a6l_poll(struct sensors_poll_device_t *d, sensors_event_t *out, int c
 			timeout = retry_ms;
 		if (c->prox_on && c->prox_initial && (timeout < 0 || PROX_RETRY_MS < timeout))
 			timeout = PROX_RETRY_MS;
+		/* review-20261120 F12a: an unregistered IIO buffer never wakes poll(); with only accel/gyro/mag active the
+		 * wait was unbounded and the HAL blocked for good after an ADSP restart. The next loop drains (ENODEV ->
+		 * device off + retry). */
+		if (nmotion && (timeout < 0 || MOTION_LIVE_MS < timeout))
+			timeout = MOTION_LIVE_MS;
 		int64_t dl[4];
 		int ndl = 0;
 		if (c->prox_on && c->evfd < 0 && c->sys[0])

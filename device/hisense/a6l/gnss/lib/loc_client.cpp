@@ -313,13 +313,13 @@ void GnssEngine::scheduleRetry(const char* what) {
 void GnssEngine::reconcile() {
     if (desired_ && !session_ && !singleDone_)
         startSession();
-    else if (!desired_ && session_)
+    else if (!desired_ && (session_ || stopOwed_))   // review-20261120 F12b
         stopSession();
 }
 
 void GnssEngine::serviceControl() {
     if (!ctrlPending_.exchange(false)) return;
-    if (!desired_ && session_) {
+    if (!desired_ && (session_ || stopOwed_)) {   // review-20261120 F12b
         if (log_) log_(kLogInfo, "stop requested during assistance transfer: stopping the session now");
         stopSession();
     }
@@ -364,6 +364,7 @@ void GnssEngine::startSession() {
                   single ? "START(single)" : "START");
     if (rc == 0) {
         session_ = true;
+        stopOwed_ = false;
         sessionSingle_ = single;
         singleDone_ = false;
         retryN_ = 0;
@@ -372,6 +373,8 @@ void GnssEngine::startSession() {
         // a parameter update (new START on the running session) was refused: the old session keeps running
         scheduleRetry("START (update)");
     } else {
+        // review-20261120 F12b: a START without an answer (timeout / transport) may still have been applied
+        if (rc == -1) stopOwed_ = true;
         scheduleRetry("START");
     }
 }
@@ -384,11 +387,13 @@ void GnssEngine::startSession() {
 void GnssEngine::stopSession() {
     if (!client_ || !client_->serviceUp()) {
         session_ = false;
+        stopOwed_ = false;
         return;
     }
     int rc = call(loc::makeStop(1), "STOP");
     if (rc == 0 || rc == 0x1A /* QMI_ERR_NO_EFFECT: no session to stop */) {
         session_ = false;
+        stopOwed_ = false;
         sessionSingle_ = false;
         if (!desired_) {
             retryN_ = 0;
@@ -422,6 +427,7 @@ void GnssEngine::completeSingle() {
     if (!session_ || !sessionSingle_) return;
     if (client_ && client_->serviceUp()) call(loc::makeStop(1), "STOP(single fix complete)");
     session_ = false;
+    stopOwed_ = false;
     sessionSingle_ = false;
     singleDone_ = true;
     retryAt_ = 0;
@@ -433,6 +439,9 @@ void GnssEngine::completeSingle() {
 void GnssEngine::onSessionFinished() {
     if (!session_) return;
     session_ = false;
+    // review-20261120 F12b: the indication may be stale (an earlier session of the same id) while the modem runs the
+    // current one: a later stop still sends STOP (NO_EFFECT when there is really nothing to stop).
+    stopOwed_ = true;
     if (sessionSingle_) {
         sessionSingle_ = false;
         singleDone_ = true;
@@ -753,6 +762,7 @@ void GnssEngine::workerLoop() {
     while (running_) {
         if (!client_ || client_->transportFailed()) {
             session_ = false;
+            stopOwed_ = false;
             configured_ = false;
             if (nowMs() >= nextConnect && !connect()) nextConnect = nowMs() + cfg_.reconnectMs;
         }
@@ -776,11 +786,13 @@ void GnssEngine::workerLoop() {
         // harmless: serviceControl() only acts on !desired_ && session_ and clears it.
         if (pendingServiceDown_.exchange(false)) {
             session_ = false;
+            stopOwed_ = false;
             configured_ = false;
             retryAt_ = 0;
         }
         if (pendingServiceUp_.exchange(false)) {
             session_ = false;
+            stopOwed_ = false;
             configured_ = false;
             retryN_ = 0;
             retryAt_ = 0;
@@ -798,10 +810,11 @@ void GnssEngine::workerLoop() {
             retryAt_ = 0;
             if (desired_ && !session_ && !singleDone_ && client_ && client_->serviceUp()) startSession();
             else if (desired_ && session_ && client_ && client_->serviceUp()) startSession();   // refused update
-            else if (!desired_ && session_ && client_ && client_->serviceUp()) stopSession();   // F52: rejected STOP
+            else if (!desired_ && (session_ || stopOwed_) && client_ && client_->serviceUp())
+                stopSession();   // F52: rejected STOP (review-20261120 F12b: or one owed)
         }
     }
-    if (session_) stopSession();
+    if (session_ || stopOwed_) stopSession();
     if (client_) client_->close();
     {
         std::lock_guard<std::mutex> lk(clientMu_);

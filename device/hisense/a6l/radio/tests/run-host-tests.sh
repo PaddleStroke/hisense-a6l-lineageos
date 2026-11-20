@@ -96,3 +96,10 @@ $CXX -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefin
     -I"$D/qmi/include" -I"$D/tests/hoststub" -DA6L_HAL_DIR="\"$D/hal\"" "$D"/qmi/src/*.cc "$D/hal/ModemCore.cpp" \
     "$D"/tests/fake_modem.cc "$D"/tests/telephony_flows_tests.cc -o "$OUT-telephony-flows"
 "$OUT-telephony-flows" "$@" 2>/dev/null
+# review 20 Nov 2026: F1 radio power retry + DMS operating-mode resync, F2 broadcast config count width, F3 MT call in
+# SETUP, F4 wake hold, F5 serving indication merge, F7 data-switch contracts, F10 transfer-route SMS prefix, F11a ack
+# timeout (real ModemCore + wire formats + HAL source contracts)
+$CXX -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
+    -I"$D/qmi/include" -I"$D/tests/hoststub" -DA6L_HAL_DIR="\"$D/hal\"" "$D"/qmi/src/*.cc "$D/hal/ModemCore.cpp" \
+    "$D"/tests/fake_modem.cc "$D"/tests/review20261120_tests.cc -o "$OUT-review20261120"
+"$OUT-review20261120" "$@" 2>/dev/null

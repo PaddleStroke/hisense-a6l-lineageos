@@ -498,6 +498,16 @@ ScopedAStatus A6lRadioData::deactivateDataCall(int32_t serial, int32_t cid, aidl
     return ok();
 }
 
+// review-20261120 F7: ALLOW_DATA is the pre-DDS way to tell a phone whether it may carry data. This HAL has one data
+// subscription selected by IRadioConfig.setPreferredDataModem and brings data up only on setupDataCall, so there is
+// nothing to program: the request is acknowledged. The inherited REQUEST_NOT_SUPPORTED kept PhoneSwitcher retrying
+// it several times per second whenever it had fallen back to ALLOW_DATA.
+ScopedAStatus A6lRadioData::setDataAllowed(int32_t serial, bool allow) {
+    LOG(DEBUG) << "[" << serial << "] Data.setDataAllowed " << allow << " (nothing to program)";
+    respond()->setDataAllowedResponse(noError(serial));
+    return ok();
+}
+
 // r5 review F12 (28 Sep 2026): honest answer. Programming the LTE attach APN means rewriting a persistent modem profile
 // (WDS Modify/Create Profile + attach PDN list, as stock qcril/qdp does); the profile TLV layout and the attach profile
 // selection of this MPSS are not verified against a stock capture yet, and a wrong write survives reboots and can break

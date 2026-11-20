@@ -100,18 +100,33 @@ ScopedAStatus A6lGnssPsds::setCallback(const std::shared_ptr<IGnssPsdsCallback>&
         mCallback = callback;
     }
     // The modem has no XTRA data after boot: ask the framework for a download right away (it waits for a network).
-    requestDownload("setCallback");
+    requestDownload("setCallback", true);
     return ScopedAStatus::ok();
 }
 
-void A6lGnssPsds::requestDownload(const char* why) {
+void A6lGnssPsds::requestDownload(const char* why, bool force) {
     std::shared_ptr<IGnssPsdsCallback> c;
     {
         std::lock_guard<std::mutex> lk(mMutex);
+        const int64_t now = clockMs(CLOCK_BOOTTIME);
+        if (!force && !mBackoff.allow(now)) {   // review-20261120 F8
+            ALOGI("PSDS (XTRA) download request (%s) held back: %d failed injection(s), next in %" PRId64 " s", why,
+                  mBackoff.failures(), (mBackoff.nextMs() - now) / 1000);
+            return;
+        }
         c = mCallback;
     }
     ALOGI("PSDS (XTRA) download request (%s)%s", why, c ? "" : ": no callback yet");
     if (c && !c->downloadRequestCb(PsdsType::LONG_TERM).isOk()) ALOGE("downloadRequestCb failed");
+}
+
+void A6lGnssPsds::onInjectResult(bool ok) {
+    std::lock_guard<std::mutex> lk(mMutex);
+    const int64_t now = clockMs(CLOCK_BOOTTIME);
+    mBackoff.onResult(ok, now);
+    if (!ok)
+        ALOGW("PSDS (XTRA) failure %d: modem orbit requests held back for %" PRId64 " min", mBackoff.failures(),
+              (mBackoff.nextMs() - now) / 60000);
 }
 
 // ------------------------------------------------------------------------------------------------------ Gnss
@@ -122,6 +137,7 @@ Gnss::Gnss()
         std::string why;
         if (!::a6l::loc::looksLikeXtra(data, &why)) {
             ALOGE("PSDS data rejected: %s", why.c_str());
+            mPsds->onInjectResult(false);   // review-20261120 F8: a rejected download backs off too
             return false;
         }
         ensureEngine();
@@ -396,6 +412,7 @@ void Gnss::onOrbitsRequest() {
 }
 
 void Gnss::onXtraResult(bool ok, const std::string& detail) {
+    if (mPsds) mPsds->onInjectResult(ok);   // review-20261120 F8
     if (ok)
         ALOGI("XTRA injected: %s", detail.c_str());
     else

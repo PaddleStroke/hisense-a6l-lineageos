@@ -57,10 +57,17 @@ struct a6l_tsmap {
 	int64_t last_anchor_ns;
 	uint64_t m_ext0;	/* rate measurement start */
 	int64_t m_now0;
+	/* review-20261120 F9: rate measurement only over provably fresh windows, two agreeing windows, sane band */
+	double cfg_hz;		/* configured rate (property) */
+	double confirmed_hz;	/* rate confirmed by two windows (0 = none): the only one kept across reset */
+	double m_pending;	/* first window's rate, waiting for a second that agrees */
+	int64_t tail_now;	/* time of the last drain that emptied the kfifo (0 = none since reset) */
 };
+/* hz = configured rate; a confirmed measured rate is kept, an unconfirmed one is not */
 void a6l_tsmap_reset(struct a6l_tsmap *t, double hz);
 uint64_t a6l_tsmap_unwrap(struct a6l_tsmap *t, uint32_t tick);
-void a6l_tsmap_anchor(struct a6l_tsmap *t, uint64_t ext_last, int64_t now_ns);
+/* tail = this batch ends a drain that emptied the kfifo (its newest scan is fresh if the previous drain was recent) */
+void a6l_tsmap_anchor(struct a6l_tsmap *t, uint64_t ext_last, int64_t now_ns, int tail);
 int64_t a6l_tsmap_ns(const struct a6l_tsmap *t, uint64_t ext);
 
 /* ---------------- magnetometer hard-iron calibration ---------------- */

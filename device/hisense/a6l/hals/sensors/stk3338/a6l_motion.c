@@ -7,7 +7,7 @@
  *  - units: accel m/s^2, gyro rad/s (scale 1/65536), magnetometer gauss x100 -> uT (auto-detected, property);
  *  - axes: SMGR frame (NED) -> Android with the QTI map "+y+x-z" (Android X = raw y, Y = raw x, Z = -raw z),
  *    persist.vendor.a6l.sensors.map[.accel|.gyro|.mag] overrides;
- *  - timestamps: SMGR DSP ticks (u32, 32768 Hz by default, measured and corrected after 3 s) mapped to CLOCK_BOOTTIME
+ *  - timestamps: SMGR DSP ticks (u32, 32768 Hz by default, corrected by 2 agreeing 3 s windows) mapped to CLOCK_BOOTTIME
  *    with a minimum-latency filter; strictly increasing per sensor and never in the future;
  *  - magnetometer hard-iron calibration: a6l_magcal.c; gyroscope bias: stationary detector (uncalibrated variant
  *    reports it).
@@ -175,11 +175,17 @@ int a6l_evq_pop(struct a6l_evq *q, sensors_event_t *out, int max)
 
 /* ---------------------------------------------------------------- tick -> boottime */
 #define TS_CREEP 1e-4	/* offset may grow 100 ppm of elapsed time (clock drift) */
+#define TS_FRESH_NS 500000000LL	/* review-20261120 F9: max gap between two kfifo-emptying drains of a window endpoint */
+#define TS_AGREE 0.02		/* review-20261120 F9: two windows must agree within 2 % */
 
 void a6l_tsmap_reset(struct a6l_tsmap *t, double hz)
 {
+	/* review-20261120 F9: only a confirmed measurement survives (a bogus rate measured once was kept for good) */
+	double keep = t->confirmed_hz;
 	memset(t, 0, sizeof(*t));
-	t->hz = hz > 0 ? hz : 32768;
+	t->cfg_hz = hz > 0 ? hz : 32768;
+	t->confirmed_hz = keep;
+	t->hz = keep > 0 ? keep : t->cfg_hz;
 }
 
 uint64_t a6l_tsmap_unwrap(struct a6l_tsmap *t, uint32_t tick)
@@ -204,7 +210,7 @@ int64_t a6l_tsmap_ns(const struct a6l_tsmap *t, uint64_t ext)
 	return (int64_t)llround(tick_ns + (isnan(t->offset_ns) ? 0 : t->offset_ns));
 }
 
-void a6l_tsmap_anchor(struct a6l_tsmap *t, uint64_t ext_last, int64_t now)
+void a6l_tsmap_anchor(struct a6l_tsmap *t, uint64_t ext_last, int64_t now, int tail)
 {
 	double tick_ns = ((double)(int64_t)(ext_last - t->ext_base)) * 1e9 / t->hz;
 	double obs = (double)now - tick_ns;
@@ -215,22 +221,50 @@ void a6l_tsmap_anchor(struct a6l_tsmap *t, uint64_t ext_last, int64_t now)
 		t->offset_ns = grown < obs ? grown : obs;
 	}
 	t->last_anchor_ns = now;
-	/* tick-rate check: one measurement over >= 3 s of wall time */
+	/* tick-rate check over >= 3 s windows of wall time. review-20261120 F9: the first drain after enable (or a
+	 * resume) can hold stale scans (live: 14768 Hz "measured" after a suspend, adopted and kept). A window endpoint
+	 * is only a drain that emptied the kfifo within TS_FRESH_NS of the previous such drain (its newest scan was
+	 * acquired since then); two consecutive windows must agree within TS_AGREE and lie within 1/2..2x the configured
+	 * rate (outside: rejected, never clamped into use). */
+	const int fresh = tail && t->tail_now && now - t->tail_now <= TS_FRESH_NS;
+	if (tail)
+		t->tail_now = now;
+	if (t->measured)
+		return;
+	if (!fresh) {
+		t->m_now0 = 0;	/* window restarts at the next fresh drain */
+		return;
+	}
 	if (!t->m_now0) {
 		t->m_now0 = now;
 		t->m_ext0 = ext_last;
-	} else if (!t->measured && now - t->m_now0 >= 3000000000LL) {
-		double meas = (double)(int64_t)(ext_last - t->m_ext0) * 1e9 / (double)(now - t->m_now0);
-		t->measured = 1;
-		if (meas > 0 && fabs(meas / t->hz - 1.0) > 0.10) {
-			ALOGW("SMGR tick rate %.0f Hz measured, %.0f Hz assumed: using the measured rate", meas, t->hz);
-			/* re-base so already-issued timestamps stay continuous */
-			double cur = (double)now;
-			t->hz = meas;
-			t->ext_base = ext_last;
-			t->offset_ns = cur;
-		}
+		return;
 	}
+	if (now - t->m_now0 < 3000000000LL)
+		return;
+	double meas = (double)(int64_t)(ext_last - t->m_ext0) * 1e9 / (double)(now - t->m_now0);
+	t->m_now0 = now;	/* the next window starts here */
+	t->m_ext0 = ext_last;
+	if (!(meas >= t->cfg_hz / 2 && meas <= t->cfg_hz * 2)) {
+		ALOGW("SMGR tick rate %.0f Hz measured, outside %.0f..%.0f Hz: ignored", meas, t->cfg_hz / 2, t->cfg_hz * 2);
+		t->m_pending = 0;
+		return;
+	}
+	if (!(t->m_pending > 0 && fabs(meas / t->m_pending - 1.0) <= TS_AGREE)) {
+		t->m_pending = meas;	/* unconfirmed: wait for the next window */
+		return;
+	}
+	meas = (meas + t->m_pending) / 2;
+	t->measured = 1;
+	if (fabs(meas / t->hz - 1.0) > 0.10) {
+		ALOGW("SMGR tick rate %.0f Hz measured (2 windows), %.0f Hz assumed: using the measured rate", meas, t->hz);
+		/* re-base so already-issued timestamps stay continuous */
+		double cur = (double)now;
+		t->hz = meas;
+		t->ext_base = ext_last;
+		t->offset_ns = cur;
+	}
+	t->confirmed_hz = t->hz;
 }
 
 /* ---------------------------------------------------------------- sysfs helpers */
@@ -577,7 +611,7 @@ static int dev_on(struct a6l_iio *d, int watermark)
 	d->epoch++;
 	d->watermark = watermark;
 	d->samples = 0;
-	a6l_tsmap_reset(&d->tm, d->tm.hz);	/* keeps a measured tick rate; long gaps must not be unwrapped */
+	a6l_tsmap_reset(&d->tm, d->tm.cfg_hz);	/* keeps a confirmed tick rate (F9); long gaps must not be unwrapped */
 	snprintf(p, sizeof(p), "in_%s_sampling_frequency", d->type);
 	if (rdf(d, p, b, sizeof(b)))
 		strcpy(b, "?");
@@ -899,7 +933,7 @@ static void emit(struct a6l_motion *m, struct a6l_mh *h, const double v[3], int6
 	a6l_evq_push(&m->q, &e);
 }
 
-static void process(struct a6l_motion *m, int dv, const uint8_t *buf, int nrec, int64_t now)
+static void process(struct a6l_motion *m, int dv, const uint8_t *buf, int nrec, int64_t now, int tail)
 {
 	struct a6l_iio *d = &m->d[dv];
 	uint64_t ext[A6L_RBATCH];
@@ -914,7 +948,7 @@ static void process(struct a6l_motion *m, int dv, const uint8_t *buf, int nrec, 
 				tc = &d->ch[i];
 		for (int k = 0; k < nrec; k++)
 			ext[k] = a6l_tsmap_unwrap(&d->tm, (uint32_t)getval(buf + k * d->rec, tc));
-		a6l_tsmap_anchor(&d->tm, ext[nrec - 1], now);
+		a6l_tsmap_anchor(&d->tm, ext[nrec - 1], now, tail);
 		for (int k = 0; k < nrec; k++)
 			ts[k] = a6l_tsmap_ns(&d->tm, ext[k]);
 	} else {
@@ -983,14 +1017,15 @@ static void process(struct a6l_motion *m, int dv, const uint8_t *buf, int nrec, 
 	}
 }
 
-/* processes the whole records of buf[0..*tot), keeps the partial tail at the start of buf */
-static void batch_done(struct a6l_motion *m, int dv, uint8_t *buf, size_t *tot)
+/* processes the whole records of buf[0..*tot), keeps the partial tail at the start of buf; last = the kfifo was
+ * emptied by this drain (review-20261120 F9: tick-rate windows) */
+static void batch_done(struct a6l_motion *m, int dv, uint8_t *buf, size_t *tot, int last)
 {
 	struct a6l_iio *d = &m->d[dv];
 	int n = (int)(*tot / d->rec);
 	size_t rest = *tot - (size_t)n * d->rec;
 	if (n > 0)
-		process(m, dv, buf, n, a6l_now_ns());
+		process(m, dv, buf, n, a6l_now_ns(), last);
 	memmove(buf, buf + (size_t)n * d->rec, rest);
 	*tot = rest;
 }
@@ -1020,9 +1055,9 @@ static void drain(struct a6l_motion *m, int dv)
 		tot += (size_t)r;
 		if ((size_t)r < req)
 			break;	/* backlog drained */
-		batch_done(m, dv, buf, &tot);	/* more than A6L_RBATCH scans (> kfifo size): one anchor per batch */
+		batch_done(m, dv, buf, &tot, 0);	/* more than A6L_RBATCH scans (> kfifo size): one anchor per batch */
 	}
-	batch_done(m, dv, buf, &tot);
+	batch_done(m, dv, buf, &tot, !err);
 	if (err) {
 		ALOGE("%s: read: %s", d->iio_name, strerror(err));
 		dev_off(d);

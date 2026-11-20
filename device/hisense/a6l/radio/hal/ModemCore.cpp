@@ -32,7 +32,9 @@ const std::vector<uint32_t> kAll = {kSvcDms, kSvcUim, kSvcNas, kSvcWms, kSvcVoic
 // the CVD/MVM voice session in the ADSP, while vendor.a6l.voice.active=1; a6l-audio-route switches the codec to the
 // voice paths on the same property. A call needs the voice path from dialing (early media / ringback) until it ends;
 // a ringing incoming call (ringtone = media path) and a waiting call do not.
-bool callNeedsVoicePath(uint8_t st) {
+bool callNeedsVoicePath(const voice::CallInfo& c) {
+    if (voice::isMtSetup(c)) return false;  // review-20261120 F3: not ringing yet, like INCOMING
+    const uint8_t st = c.state;
     return st == voice::kStateOrigination || st == voice::kStateConversation || st == voice::kStateCcInProgress ||
            st == voice::kStateAlerting || st == voice::kStateHold || st == voice::kStateSetup;
 }
@@ -46,7 +48,7 @@ void publishVoiceActive(int sub, const std::vector<voice::CallInfo>& calls) {
     bool mine = false;
     bool ims = false;
     for (auto& c : calls)
-        if (callNeedsVoicePath(c.state)) {
+        if (callNeedsVoicePath(c)) {
             mine = true;
             if (voice::isImsCall(c)) ims = true;
         }
@@ -98,6 +100,38 @@ ModemCore::TransportFactory& transportFactory() {
 }  // namespace
 
 void ModemCore::setTransportFactory(TransportFactory f) { transportFactory() = std::move(f); }
+
+namespace {
+// review-20261120 F4 (never destroyed, like the cores)
+std::mutex& wakeHookLock() {
+    static std::mutex* m = new std::mutex();
+    return *m;
+}
+std::function<void(int)>& wakeHook() {
+    static auto* f = new std::function<void(int)>();
+    return *f;
+}
+// review-20261120 F1: one modem operating mode for every slot: requests and resynchronisations are serialized
+std::mutex& powerLock() {
+    static std::mutex* m = new std::mutex();
+    return *m;
+}
+constexpr int kPowerRetryStepMs = 150, kPowerRetryTotalMs = 3000;  // DEVICE_NOT_READY on Set Operating Mode
+}  // namespace
+
+void ModemCore::setWakeHook(std::function<void(int ms)> fn) {
+    std::lock_guard<std::mutex> l(wakeHookLock());
+    wakeHook() = std::move(fn);
+}
+
+void ModemCore::holdWake(int ms) {
+    std::function<void(int)> fn;
+    {
+        std::lock_guard<std::mutex> l(wakeHookLock());
+        fn = wakeHook();
+    }
+    if (fn) fn(ms);
+}
 
 multisim::PowerVote& ModemCore::powerVote() {
     static multisim::PowerVote* sVote = new multisim::PowerVote();
@@ -346,6 +380,10 @@ bool ModemCore::initModem() {
     const bool subIo = mSub == 0 || mBound;  // never register slot 2 indications on SIM 1
     r = uim::registerEvents(*mCtl);
     LOG(INFO) << "UIM register events: " << r.describe();
+    if (mSub == 0) {  // review-20261120 F1: one DMS operating mode for every slot, reported to the primary client
+        r = dms::reportOperatingMode(*mCtl, true);
+        LOG(INFO) << "DMS operating mode reporting: " << r.describe();
+    }
     if (!subIo) {
         uint8_t mode = dms::kUnknownMode;
         dms::getOperatingMode(*mCtl, &mode);
@@ -882,6 +920,12 @@ void ModemCore::wireIndications() {
         LOG(INFO) << "A6L_RIL_IMS slot" << mSub + 1 << " services " << ss.summary();
         post([this] { each([](Listener* l) { l->onImsChanged(); }); });
     });
+    mCtl->onIndication(kSvcDms, dms::kEventReportInd, [this](const Message& m) {  // review-20261120 F1
+        auto mode = dms::parseOperatingModeEvent(m);
+        if (!mode) return;
+        LOG(INFO) << "DMS operating mode event: mode " << int(*mode);
+        post([this] { resyncModemMode(); });  // dispatcher thread: the fresh read is made on the worker
+    });
     mCtl->onIndication(kSvcUim, uim::kCardStatusInd, [this](const Message& m) {
         auto* t = m.get(0x10);
         if (auto cs = t ? uim::parseCardStatus(*t) : std::nullopt) {
@@ -896,10 +940,19 @@ void ModemCore::wireIndications() {
         });
     });
     mCtl->onIndication(kSvcNas, nas::kGetServingSystem, [this](const Message& m) {
+        // review-20261120 F5: the indication is merged into the cached view: optional TLVs the modem left out (the
+        // PLMN during a call, live 11 Oct) keep their value while it stays registered. Before, the cache was
+        // replaced: empty operator / cell identity until the next full refresh (1.1 s that day, unbounded). A new
+        // registration reported without its PLMN (nothing to take it from) is completed by a full query before
+        // Android is told.
+        bool query = false;
         if (auto s = nas::parseServingSystem(m, true)) {
             std::vector<voice::CallInfo> calls;
             {
                 std::lock_guard<std::mutex> l(mCacheLock);
+                const bool wasRegistered = mServing && mServing->regState == nas::kRegistered;
+                if (mServing) nas::mergeServingIndication(*mServing, &*s);
+                query = !wasRegistered && s->regState == nas::kRegistered && !s->hasPlmn;
                 mServing = s;
                 mServingGen++;
                 mOpName.reset();
@@ -908,7 +961,10 @@ void ModemCore::wireIndications() {
             }
             logCallRat(calls);
         }
-        post([this] { each([](Listener* l) { l->onNetworkChanged(); }); });
+        post([this, query] {
+            if (query) serving(true);
+            each([](Listener* l) { l->onNetworkChanged(); });
+        });
     });
     mCtl->onIndication(kSvcNas, nas::kSystemInfoInd, [this](const Message&) {
         post([this] {
@@ -966,6 +1022,7 @@ void ModemCore::wireIndications() {
                       << (e->error ? " error=" + std::to_string(*e->error) : "")
                       << (e->failureCause ? " cause=" + std::to_string(*e->failureCause) : "");
             auto ev = *e;
+            holdWake(kWakeIndicationMs);  // review-20261120 F4
             post([this, ev] { each([&](Listener* l) { l->onUssd(ev); }); });
         });
     }
@@ -983,10 +1040,14 @@ void ModemCore::wireIndications() {
         }
         publishVoiceActive(mSub, calls);
         logCallRat(calls);
+        holdWake(kWakeIndicationMs);  // review-20261120 F4: a call that woke the phone reaches Android
         post([this, ringing] { each([ringing](Listener* l) { l->onCallsChanged(ringing); }); });
     });
     mCtl->onIndication(kSvcWms, wms::kSetEventReport, [this](const Message& m) {
         auto e = wms::parseEventReport(m);
+        // review-20261120 F4: an MT SMS / broadcast that woke the phone reaches Android before the next suspend
+        if (e.hasTransfer || e.stored || e.etwsType)
+            holdWake(e.isBroadcast() || e.etwsType ? kWakeIndicationMs : kWakeSmsMs);
         uint64_t gen;
         {
             std::lock_guard<std::mutex> l(mSmsLock);
@@ -1023,9 +1084,15 @@ void ModemCore::wireIndications() {
                 }
                 return;
             }
-            // the modem sends the bare TPDU (no SMSC prefix, real capture 24 Sep); Android wants SMSC+TPDU
+            // the modem sends the bare TPDU (no SMSC prefix, real capture 24 Sep); Android wants SMSC+TPDU.
+            // review-20261120 F10: always prefixed here. The transfer route never carries the SMSC (QMI WMS: it has
+            // its own TLV 0x15; ModemManager parses this TLV as a bare TPDU for the same reason), while the form
+            // heuristic of toSmscPrefixed() left a TPDU it could not classify (message-waiting DCS groups with
+            // 8+ characters) unprefixed, i.e. unreadable for Android. Stored messages (Raw Read) keep the heuristic.
             SmsDelivery d;
-            d.pdu = ::a6l::sms::toSmscPrefixed(e.data);
+            d.pdu.reserve(e.data.size() + 1);
+            d.pdu.push_back(0x00);
+            d.pdu.insert(d.pdu.end(), e.data.begin(), e.data.end());
             d.statusReport = isStatusReport(d.pdu);
             d.txn = e.txn;
             d.needed = e.needsAck();
@@ -1104,6 +1171,7 @@ void ModemCore::pumpSms() {
         mSmsQueue.front().delivered = true;
         d = mSmsQueue.front();
     }
+    holdWake(kWakeSmsMs);  // review-20261120 F4: awake until Android acknowledged (ACK expected indication)
     each([&](Listener* l) { l->onNewSms(d.pdu, d.statusReport); });
 }
 
@@ -1348,25 +1416,79 @@ void ModemCore::publishModemMode(bool online) {
     }
 }
 
+// review-20261120 F1 (worker thread). See ModemCore.h.
+void ModemCore::resyncModemMode() {
+    std::unique_lock<std::mutex> pl(powerLock(), std::try_to_lock);
+    if (!pl.owns_lock()) {  // a request is in progress (it sets the state itself): look again after it
+        postDelayed(500, [this] { resyncModemMode(); });
+        return;
+    }
+    if (!ready()) return;
+    uint8_t mode = dms::kUnknownMode;
+    if (!dms::getOperatingMode(*mCtl, &mode).ok() || mode == dms::kUnknownMode) return;
+    const bool online = mode == dms::kOnline;
+    for (int s = 0; s < slotCount(); s++) {
+        auto& c = get(s + 1);
+        bool known, before;
+        {
+            std::lock_guard<std::mutex> l(c.mCacheLock);
+            known = c.mRadioOn.has_value();
+            before = known && *c.mRadioOn && powerVote().wants(s);
+        }
+        if (c.mPowerRefused && *c.mPowerRefused == online) {
+            LOG(WARNING) << "radio power slot" << s + 1 << " " << (online ? "ON" : "OFF")
+                         << " was refused but the modem is in that mode now (mode " << int(mode) << "): applied";
+            powerVote().vote(s, online);
+            c.mPowerRefused.reset();
+        }
+        {
+            std::lock_guard<std::mutex> l(c.mCacheLock);
+            c.mRadioOn = online;
+        }
+        const bool after = online && powerVote().wants(s);
+        if (known && before == after) continue;
+        LOG(INFO) << "radio state slot" << s + 1 << " resynchronized with the modem (mode " << int(mode) << "): "
+                  << (after ? "ON" : "OFF");
+        c.post([&c, after] { c.each([after](Listener* l) { l->onRadioPowerChanged(after); }); });
+    }
+}
+
 // r5 review F18 (28 Sep 2026): the slot's vote is committed only once the modem applied the mode. Before, the vote
 // changed first and a rejected power-off still made radioOn() report OFF with the modem ONLINE. Mode transitions are
 // serialized across slots (one DMS operating mode). A failure/timeout is reconciled by reading the mode back: if the
 // modem is in the target mode the request counts as applied, otherwise every slot's cache follows the readback.
 bool ModemCore::setRadioPower(bool on) {
-    static std::mutex sPowerLock;
-    std::lock_guard<std::mutex> pl(sPowerLock);
+    std::lock_guard<std::mutex> pl(powerLock());
+    mPowerRefused.reset();
     // The modem has one operating mode for both subscriptions: ONLINE while any slot wants the
     // radio, LOW_POWER when every slot voted off (airplane mode). Single SIM: identical to v1.
     const bool modemOn = powerVote().preview(mSub, on);
     auto r = dms::setOperatingMode(*mCtl, modemOn ? dms::kOnline : dms::kLowPower);
+    // review-20261120 F1: the modem refuses a mode change for some tens of ms after the previous one (live 13 Oct:
+    // ONLINE 9 ms after LOW_POWER completed -> DEVICE_NOT_READY). Android sends RADIO_POWER off then on at every
+    // boot and does not retry a failed request, so the phone stayed "radio off". Transient: retried here.
+    int retries = 0;
+    auto notReady = [&] { return r.status == Result::QmiFailure && r.qmiError == kErrDeviceNotReady; };
+    for (int waited = 0; notReady() && waited < kPowerRetryTotalMs; waited += kPowerRetryStepMs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPowerRetryStepMs));
+        r = dms::setOperatingMode(*mCtl, modemOn ? dms::kOnline : dms::kLowPower);
+        retries++;
+    }
     LOG(INFO) << "radio power slot" << mSub + 1 << " " << (on ? "ON" : "OFF") << " -> modem "
-              << (modemOn ? "online" : "low power") << ": " << r.describe();
+              << (modemOn ? "online" : "low power") << ": " << r.describe()
+              << (retries ? " (after " + std::to_string(retries) + " retries, modem was not ready)" : "");
     if (!r.ok() && !(r.status == Result::QmiFailure && r.qmiError == kErrNoEffect)) {
         uint8_t mode = dms::kUnknownMode;
         auto rb = dms::getOperatingMode(*mCtl, &mode);
         const bool target = modemOn ? mode == dms::kOnline : mode == dms::kLowPower;
         LOG(WARNING) << "radio power slot" << mSub + 1 << " not applied; readback " << rb.describe() << " mode "
                      << int(mode) << (rb.ok() && target ? " = target (counted as applied)" : " (vote kept)");
+        // review-20261120 F1: the refusal may still be applied a moment later (13 Oct: modem online 1 s after
+        // DEVICE_NOT_READY + readback LOW_POWER): the cache is checked against the modem again shortly
+        if (!rb.ok() || !target) {
+            mPowerRefused = on;
+            for (int ms : {1000, 3000}) postDelayed(ms, [this] { resyncModemMode(); });
+        }
         if (!rb.ok()) return false;  // unknown: keep the vote and the cache, Android sees the failure
         if (!target) {
             publishModemMode(mode == dms::kOnline);

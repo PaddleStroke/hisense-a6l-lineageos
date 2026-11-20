@@ -200,9 +200,16 @@ ScopedAStatus A6lRadioConfig::setPreferredDataModem(int32_t serial, int8_t modem
     }
     auto& core = ModemCore::get(1);
     if (!core.ready()) {
-        respond()->setPreferredDataModemResponse(errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE));
+        // review-20261120 F7: accepted and programmed once the modem is up (onModemReady). RADIO_NOT_AVAILABLE here
+        // made PhoneSwitcher fall back to ALLOW_DATA for as long as the radio was not ON, in a retry loop (live
+        // 13 Oct: 1658 requests in 294 s).
+        mPendingDds = modemId;
+        LOG(INFO) << "[" << serial << "] Config.setPreferredDataModem " << int(modemId)
+                  << ": modem not ready, applied when it is";
+        respond()->setPreferredDataModemResponse(noError(serial));
         return ok();
     }
+    mPendingDds = -1;
     auto r = qmi::multisim::setDefaultDataSub(core.ctl(), static_cast<uint8_t>(modemId));
     qmi::multisim::DualStandbyPref p;
     auto rg = qmi::multisim::getDualStandbyPref(core.ctl(), &p);
@@ -212,6 +219,14 @@ ScopedAStatus A6lRadioConfig::setPreferredDataModem(int32_t serial, int8_t modem
     bool okR = r.ok() || (r.status == qmi::Result::QmiFailure && r.qmiError == qmi::kErrNoEffect);
     respond()->setPreferredDataModemResponse(okR ? noError(serial) : errorResponse(serial, qmiToRadioError(r)));
     return ok();
+}
+
+// review-20261120 F7: worker thread of slot 1's core (QMI requests allowed)
+void A6lRadioConfig::onModemReady() {
+    const int id = mPendingDds.exchange(-1);
+    if (id < 0 || id >= ModemCore::slotCount()) return;
+    auto r = qmi::multisim::setDefaultDataSub(ModemCore::get(1).ctl(), static_cast<uint8_t>(id));
+    LOG(INFO) << "Config.setPreferredDataModem " << id << " (requested before the modem was ready): " << r.describe();
 }
 
 // ======================================================================== modem

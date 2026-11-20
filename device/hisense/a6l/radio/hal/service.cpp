@@ -8,6 +8,12 @@
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
+
 namespace android::hardware::radio::a6l {
 
 using namespace std::string_literals;
@@ -30,6 +36,18 @@ static std::shared_ptr<T> publish(const std::string& slot, std::shared_ptr<minim
     return hal;
 }
 
+// review-20261120 F4: timed kernel wake lock ("<name> <timeout ns>" to /sys/power/wake_lock: it expires by itself,
+// nothing to release, nothing left held if this process dies). The node is radio:wakelock 0660 (init.rc), the
+// service runs as radio with group wakelock + CAP_BLOCK_SUSPEND (rc) and hal_telephony_server has wakelock_use.
+static void holdWakeLock(int ms) {
+    static const int fd = open("/sys/power/wake_lock", O_WRONLY | O_CLOEXEC);
+    static std::atomic<bool> warned{false};
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "a6l-radio-ind %lld", static_cast<long long>(ms) * 1000000LL);
+    if ((fd < 0 || write(fd, buf, n) != n) && !warned.exchange(true))
+        PLOG(WARNING) << "wake lock not taken (/sys/power/wake_lock): indications are not protected from suspend";
+}
+
 static void main() {
     base::InitLogging(nullptr, base::LogdLogger(base::RADIO));
     base::SetDefaultTag("a6l-radio");
@@ -42,6 +60,7 @@ static void main() {
         const auto instance = A6lRadioConfig::descriptor + "/default"s;
         auto cfg = ndk::SharedRefBase::make<A6lRadioConfig>();
         gPublished.push_back(cfg);
+        ModemCore::get(1).addListener(cfg.get());  // review-20261120 F7: onModemReady (pending preferred data modem)
         CHECK_EQ(AServiceManager_addService(cfg->asBinder().get(), instance.c_str()), STATUS_OK);
     }
     // ril3 (DSDS): slot2 is published when the product runs dual SIM (ro.vendor.a6l.ril.slots=2 or
@@ -49,6 +68,7 @@ static void main() {
     // exactly as v1.
     const int slots = ModemCore::slotCount();
     LOG(INFO) << "slots: " << slots;
+    ModemCore::setWakeHook(holdWakeLock);  // review-20261120 F4
     for (int i = 1; i <= slots; i++) {
         const std::string name = "slot" + std::to_string(i);
         auto ctx = std::make_shared<minimal::SlotContext>(i);

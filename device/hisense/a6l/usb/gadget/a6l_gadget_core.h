@@ -70,7 +70,7 @@ class Gadget {
     const Paths& paths() const { return mPaths; }
     std::string udc() const;                     // sys.usb.controller (if present in /sys/class/udc), else the first entry
     bool bound() const;                          // g1/UDC names a controller
-    bool unbind();                               // UDC "none" (ignored when already unbound)
+    bool unbind();                               // UDC "" (ignored when already unbound; review-20261120 F6)
     bool unlinkAll();                            // remove configs/b.1/f* links
     bool apply(const Composition& c);            // ids, class, configuration string, links
     bool functionAvailable(const std::string& fn) const;  // functions/<fn> exists

@@ -1,21 +1,100 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host tests of the A6L USB gadget core (android-usb, 29 Sep 2026) against a fake configfs/functionfs/sysfs tree.
-// Kernel behaviour modelled: UDC attribute (name when bound, "none"/empty when not), FunctionFS endpoint files that
+// Kernel behaviour modelled: UDC attribute (name when bound, empty when not), FunctionFS endpoint files that
 // appear once the daemon wrote its descriptors and vanish (with an implicit UDC unbind) when it closes ep0.
+// review-20261120 F6: writes to the UDC attribute follow drivers/usb/gadget/configfs.c gadget_dev_desc_UDC_store: the
+// trailing newline is stripped, an EMPTY name unbinds (ENODEV when not bound), any other name while bound - "none"
+// included - is EBUSY and changes nothing. Modelled by interposing open/write/close for attribute opens (no O_CREAT,
+// like the core's writeFile); the test's own std::ofstream writes (O_CREAT) stand for the kernel and pass through.
+#undef _FORTIFY_SOURCE  // the interposed open() must not collide with the fortified inline wrapper
 #include "a6l_gadget_core.h"
 
+#include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <future>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+
+namespace fakeudc {
+std::mutex mu;
+std::map<int, std::string> fds;  // UDC attribute fds opened by the core -> path
+std::atomic<int> busy{0};        // EBUSY answers
+bool isUdc(const char* p) {
+    size_t n = p ? strlen(p) : 0;
+    return n >= 4 && strcmp(p + n - 4, "/UDC") == 0;
+}
+}  // namespace fakeudc
+
+extern "C" int open(const char* path, int flags, ...) {
+    static auto real = reinterpret_cast<int (*)(const char*, int, ...)>(dlsym(RTLD_NEXT, "open"));
+    int mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    const bool attr = (flags & O_ACCMODE) != O_RDONLY && !(flags & O_CREAT) && fakeudc::isUdc(path);
+    int fd = real(path, attr ? (flags & ~O_TRUNC) : flags, mode);  // configfs: O_TRUNC does not clear the binding
+    if (attr && fd >= 0) {
+        std::lock_guard<std::mutex> l(fakeudc::mu);
+        fakeudc::fds[fd] = path;
+    }
+    return fd;
+}
+
+extern "C" int close(int fd) {
+    static auto real = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "close"));
+    {
+        std::lock_guard<std::mutex> l(fakeudc::mu);
+        fakeudc::fds.erase(fd);
+    }
+    return real(fd);
+}
+
+extern "C" ssize_t write(int fd, const void* buf, size_t n) {
+    static auto real = reinterpret_cast<ssize_t (*)(int, const void*, size_t)>(dlsym(RTLD_NEXT, "write"));
+    std::string path;
+    {
+        std::lock_guard<std::mutex> l(fakeudc::mu);
+        auto it = fakeudc::fds.find(fd);
+        if (it == fakeudc::fds.end()) return real(fd, buf, n);
+        path = it->second;
+    }
+    std::string v(static_cast<const char*>(buf), n), cur;
+    if (!v.empty() && v.back() == '\n') v.pop_back();
+    {
+        std::ifstream f(path);
+        std::getline(f, cur);
+    }
+    const bool bound = !cur.empty();
+    if (!v.empty() && bound) {
+        fakeudc::busy++;
+        errno = EBUSY;
+        return -1;
+    }
+    if (v.empty() && !bound) {
+        errno = ENODEV;
+        return -1;
+    }
+    if (ftruncate(fd, 0) != 0) return -1;
+    ssize_t w = pwrite(fd, v.data(), v.size(), 0);
+    return w < 0 ? w : static_cast<ssize_t>(n);
+}
 
 using namespace a6l::usb;
 
@@ -168,6 +247,12 @@ static void testFlows() {
     CHECK(rd(G() + "/UDC") == "a800000.usb", "UDC = controller");
     CHECK(rd(R + "/udc/a800000.usb/soft_connect") == "connect", "soft_connect connect after bind (a6l_manual_usb)");
     CHECK(c.applied() && c.bindCount() == 1, "applied, 1 bind");
+    {   // review-20261120 F6: the fake attribute behaves like configfs ("none" while bound = EBUSY, binding kept)
+        int fd = open((G() + "/UDC").c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+        CHECK(fd >= 0 && write(fd, "none", 4) < 0 && errno == EBUSY, "fake UDC: \"none\" while bound -> EBUSY");
+        if (fd >= 0) close(fd);
+        CHECK(rd(G() + "/UDC") == "a800000.usb" && g.bound(), "fake UDC: EBUSY keeps the binding");
+    }
 
     // 2. mtp,adb with system_server's MTP descriptors present: immediate success
     eps("mtp", 3, true);
@@ -211,7 +296,7 @@ static void testFlows() {
     // 6. charging only
     r = c.setFunctions(kNone, 2500);
     CHECK(r == Controller::Result::kSuccess, "NONE SUCCESS");
-    CHECK(!g.bound() && rd(G() + "/UDC") == "none", "NONE -> UDC none");
+    CHECK(!g.bound() && rd(G() + "/UDC") == "", "NONE -> UDC empty (review-20261120 F6: \"none\" was EBUSY)");
     CHECK(!isLink(G() + "/configs/b.1/f1") && !isLink(G() + "/configs/b.1/f2"), "NONE -> no links");
     CHECK(c.applied() && c.currentFunctions() == kNone, "NONE applied");
     CHECK(!c.reset(), "reset without a bound composition fails");

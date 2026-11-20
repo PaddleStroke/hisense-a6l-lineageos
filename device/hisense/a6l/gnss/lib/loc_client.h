@@ -118,6 +118,34 @@ class EngineListener {
     virtual void onPacket(char /*dir*/, const QrtrAddr&, const std::vector<uint8_t>&) {}
 };
 
+// review-20261120 F8: XTRA download back-off (pure, not thread-safe: the HAL guards it). After a failed injection the
+// modem asked again for orbits ~600 s later and every request became a new framework download, forever (live: one
+// download + failed injection every 10 min). A download request is let through again only after the back-off:
+// 10 min after the first failure, doubling up to 24 h; a successful injection resets it. Times = CLOCK_BOOTTIME ms.
+class XtraBackoff {
+  public:
+    static constexpr int64_t kFirstMs = 10LL * 60 * 1000, kMaxMs = 24LL * 3600 * 1000;
+    bool allow(int64_t nowMs) const { return failures_ == 0 || nowMs >= nextMs_; }
+    void onResult(bool ok, int64_t nowMs) {
+        if (ok) {
+            failures_ = 0;
+            nextMs_ = 0;
+            return;
+        }
+        int64_t d = kFirstMs;
+        for (int i = 0; i < failures_ && d < kMaxMs; i++) d *= 2;
+        if (d > kMaxMs) d = kMaxMs;
+        failures_++;
+        nextMs_ = nowMs + d;
+    }
+    int failures() const { return failures_; }
+    int64_t nextMs() const { return nextMs_; }
+
+  private:
+    int failures_ = 0;
+    int64_t nextMs_ = 0;
+};
+
 class GnssEngine {
   public:
     using TransportFactory = std::function<std::unique_ptr<Transport>()>;
@@ -217,6 +245,10 @@ class GnssEngine {
     std::atomic<bool> deletePending_{false}; // F54
     bool sessionSingle_ = false;             // worker only: recurrence of the running session
     bool singleDone_ = false;                // worker only: the single fix was delivered; no restart until setActive(true)
+    // review-20261120 F12b (worker only): the modem may run our session although session_ is false (START without an
+    // answer, possibly stale FINISHED indication): the next stop still sends STOP. Cleared by an answered STOP / START
+    // and when the service or transport goes away.
+    bool stopOwed_ = false;
     std::vector<uint8_t> pendingXtra_;      // G2: worker only
     size_t pendingXtraPart_ = 0;
     bool coldDone_ = false;

@@ -67,6 +67,15 @@ class ModemCore {
     // Host tests (tests/modemcore_tests.cc) inject the fake modem; default = AF_QIPCRTR socket.
     using TransportFactory = std::function<std::unique_ptr<::a6l::qmi::Transport>()>;
     static void setTransportFactory(TransportFactory f);
+    // review-20261120 F4: timed wake hold. The modem delivers an incoming call / SMS as a QMI indication; nothing kept
+    // the system awake between its receipt here and the framework taking its own wake lock, so an indication that woke
+    // the phone could be frozen again before Android saw it. The hook (service.cpp: a timed kernel wake lock through
+    // /sys/power/wake_lock, which the rc's `wakelock` group and BLOCK_SUSPEND are for) is called with the time to
+    // stay awake when a call / SMS / USSD indication arrives and when an SMS is handed to Android (ACK expected).
+    // Default: none (host tests install a recorder).
+    static constexpr int kWakeIndicationMs = 1000;  // call state / USSD / broadcast: until the framework reacts
+    static constexpr int kWakeSmsMs = 3000;         // MT SMS: receipt -> newSms -> Android's acknowledgement
+    static void setWakeHook(std::function<void(int ms)> fn);
     int sub() const { return mSub; }     // 0 primary, 1 secondary
     // false when slot N>1 could not bind its services (modem in single standby / firmware without
     // DSDS): the slot then reports NOT_REG and refuses calls/SMS instead of using SIM 1.
@@ -225,6 +234,13 @@ class ModemCore {
     void maybeScheduleReconcile();  // connect loop, core ready
     // r5 review F18: set this slot's radio state; publish mRadioOn for every slot from a DMS mode (worker/binder).
     void publishModemMode(bool online);
+    // review-20261120 F1: the cached radio state follows the modem. Worker thread: re-reads the DMS operating mode
+    // (under the power lock, so it never races a request in progress) and, when it differs from the cache, updates
+    // every slot and tells its listeners. A power request the modem refused although it ended up in the requested
+    // mode (live 13 Oct: ONLINE answered DEVICE_NOT_READY, modem online one second later) is committed then.
+    // Triggered by the DMS operating-mode event and a short time after every failed request.
+    void resyncModemMode();
+    static void holdWake(int ms);  // review-20261120 F4
 
     const int mSub;
     bool mBound = true;
@@ -262,6 +278,9 @@ class ModemCore {
     std::optional<qmi::dms::Ids> mIds;
     std::string mRevision;
     std::optional<bool> mRadioOn;
+    // review-20261120 F1: the power request this slot's client made and the modem refused (power lock): committed by
+    // resyncModemMode() if the modem turns out to be in that mode; void as soon as another request is made.
+    std::optional<bool> mPowerRefused;
     LastCallFail mLastCallFail;          // r5 round7 F58 (mCacheLock)
     std::set<uint8_t> mEndRecorded;      // call ids whose termination is recorded (mCacheLock)
     void recordCallEnds(const std::vector<qmi::voice::CallInfo>& calls,
