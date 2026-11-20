@@ -25,12 +25,17 @@ PACK = LT / 'system/tools/mkbootimg'
 KERNEL = ROOT / 'firmware/extracted/phone-kernel-v67-candidate-20260919'
 V74 = ROOT / 'firmware/extracted/recovery-v74-candidate-20260923'
 ROMSRC = ROOT / 'device/hisense/a6l/rom'
-GEN_CPIO = Path('/home/a6l/kernel/out-a6l-android-init/usr/gen_init_cpio')
+# review 20 Nov 2026: out-a6l-android-init no longer exists in WSL; every retained kernel out/ has the same gen_init_cpio
+# binary (sha256 0782854437cc02a4..., host tool, output independent of the kernel config). Override: A6L_GEN_INIT_CPIO.
+GEN_CPIO = Path(os.environ.get('A6L_GEN_INIT_CPIO') or next(
+    (p for p in (Path('/home/a6l/kernel/out-a6l-android-init/usr/gen_init_cpio'),
+                 Path('/home/a6l/kernel/out-a6l-phone-v67/usr/gen_init_cpio')) if p.exists()),
+    Path('/home/a6l/kernel/out-a6l-android-init/usr/gen_init_cpio')))
 V67_IMAGE = '0d7d2eb6692b0439a43306ce6f8e26b07334fe21897b8774f99317921fd5acf7'
 # kernel r5 (30 Sep 2026, docs/kernel-android-config-20260930.md): A6L_KERNEL=r5 = the Android-config rebuild (MODVERSIONS=y,
 # FBE/fs-verity/netd options): r5 Image + r5 first-stage sdhci-msm.ko (a V67 module is refused by the r5 kernel). Unset = V67, unchanged.
 A6L_KERNEL = os.environ.get('A6L_KERNEL', 'v67')
-assert A6L_KERNEL in ('v67', 'r5'), A6L_KERNEL
+assert A6L_KERNEL in ('v67', 'r5', 'installed'), A6L_KERNEL
 # thermal (29 Sep 2026, docs/kernel-android-config-20260930.md): r5 Image rebuilt with configs/a6l-thermal.config
 # (THERMAL_EMERGENCY_POWEROFF_DELAY_MS 0 -> 100); modules/Module.symvers unchanged. Previous r5 Image 5f92e057 in pre-thermal-20260929/.
 R5_IMAGE = 'de4970b302c1dbb2efde2718f6abb79ff0811ca726d1b41e92a3669e2c465fd6'
@@ -56,6 +61,19 @@ elif A6L_KERNEL_IMAGE == 'r5p-fencefix':
     KERNEL_SHA = 'c5b71f963cec190a5c249d10050937903cd09831d99a0f340015a3342fa0998a'
 SDHCI = (KERNEL / 'ramdisk-modules/sdhci-msm.ko' if A6L_KERNEL == 'r5'
          else ROOT / 'firmware/extracted/rom-v1-20260924/stage/ramdisk-modules/sdhci-msm.ko')
+SDHCI_SHA = None
+# review 20 Nov 2026: A6L_KERNEL=installed = the kernel ON THE PHONE (boot ed338859): Image 884deae2 (the CONFIG_ANON_VMA_NAME
+# rebuild of the late/noirq PM kernel, objects A6L_INSTALLED_KERNEL_ROOT/out) + its own first-stage sdhci-msm.ko f50042c3
+# (firmware/extracted/idn-syscall-trace-20261014/package-vma-images.py, vma-final-module-audit.json). The r5 sdhci-msm is
+# refused by this kernel (8326 export CRCs differ). Its config is out/.config (FBE check below).
+if A6L_KERNEL == 'installed':
+    _vma = Path(os.environ.get('A6L_INSTALLED_KERNEL_ROOT', '/home/a6l/idn-vma-20261014'))
+    KERNEL = _vma / 'out'
+    KIMAGE = KERNEL / 'arch/arm64/boot/Image'
+    KERNEL_SHA = '884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc'
+    SDHCI = _vma / 'modules/sdhci-msm.ko'
+    SDHCI_SHA = 'f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8'
+KCONFIG = KERNEL / ('.config' if A6L_KERNEL == 'installed' else 'config')
 V74_IMG = '24ede49b0f34b10f216617cb007c757e495fa2df1b6cd1ddd0afd63f9819da62'
 V75_DTB = Path(os.environ['A6L_V75_DTB'])
 BOOT_BYTES = 64 << 20
@@ -78,10 +96,10 @@ FSTAB_NAME = 'fstab.qcom.fbe' if os.environ.get('A6L_FSTAB') == 'fbe' else 'fsta
 # (the V67 Image: "# CONFIG_FS_ENCRYPTION is not set") gives an image that cannot set up /data encryption on its first boot
 # (vold/init fail -> no Android). Refuse that combination before anything is built; A6L_FSTAB=fbe needs A6L_KERNEL=r5.
 if FSTAB_NAME == 'fstab.qcom.fbe':
-    _cfg = (KERNEL / 'config').read_text().splitlines() if (KERNEL / 'config').exists() else []
+    _cfg = KCONFIG.read_text().splitlines() if KCONFIG.exists() else []
     if 'CONFIG_FS_ENCRYPTION=y' not in _cfg:
-        raise SystemExit('ROM_V2_BOOT_REFUSED: A6L_FSTAB=fbe needs a kernel with CONFIG_FS_ENCRYPTION=y; %s/config does not '
-                         'have it (A6L_KERNEL=%s). Use A6L_KERNEL=r5 or the default fstab.' % (KERNEL, A6L_KERNEL))
+        raise SystemExit('ROM_V2_BOOT_REFUSED: A6L_FSTAB=fbe needs a kernel with CONFIG_FS_ENCRYPTION=y; %s does not '
+                         'have it (A6L_KERNEL=%s). Use A6L_KERNEL=r5 or the default fstab.' % (KCONFIG, A6L_KERNEL))
 QEMU_CMDLINE_EXTRA = ' androidboot.boot_devices=any'
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
@@ -121,6 +139,7 @@ def main():
         mods = [Path(p) for p in sys.argv[sys.argv.index('--qemu') + 1:]]   # virtio_mmio.ko virtio_blk.ko
     else:
         mods = [SDHCI]
+        assert SDHCI_SHA is None or sha(SDHCI.read_bytes()) == SDHCI_SHA, ('first-stage sdhci-msm.ko differs', SDHCI)
     names = []
     for m in mods:
         shutil.copyfile(m, rd / 'lib/modules' / m.name); names.append(m.name)
@@ -145,6 +164,14 @@ def main():
         recipe.append(f'file /lib/modules/{f} {rd/"lib/modules"/f} 0644 0 0')
     (out / 'ramdisk.list').write_text('\n'.join(recipe) + '\n')
     cpio = run(GEN_CPIO, '-t', '1790208000', out / 'ramdisk.list')
+    # review 20 Nov 2026: the installed boot ed338859 was made by swapping sdhci-msm.ko inside the 9f96cd55 ramdisk
+    # (idn-syscall-trace-20261014/package-vma-images.py), which wrote that entry's cpio size field in LOWER-case hex
+    # ('000107e0'; gen_init_cpio writes '000107E0'). Same archive for the kernel; only that byte differs. A6L_REPRO_ED338859=1
+    # re-creates it so this script can prove byte equality with the phone (see docs/port-status.md, 20 Nov 2026).
+    if os.environ.get('A6L_REPRO_ED338859') == '1':
+        assert A6L_KERNEL == 'installed' and not qemu
+        c = bytearray(cpio); h = c.find(b'lib/modules/sdhci-msm.ko\0') - 110; assert c[h:h + 6] == b'070701'
+        c[h + 54:h + 62] = c[h + 54:h + 62].lower(); cpio = bytes(c)
     (out / 'ramdisk.cpio.gz').write_bytes(gzip.compress(cpio, mtime=0))
     # --- boot.img -------------------------------------------------------------------------------------------------
     payload = gzip.compress(kernel, mtime=0) + base.read_bytes(); (out / 'Image.gz-dtb').write_bytes(payload)

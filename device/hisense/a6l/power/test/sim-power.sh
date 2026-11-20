@@ -207,7 +207,9 @@ echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo 2000000 > $G/c/current_max; :
 # fake driver: after hvdcp_enable=0 it needs 0.3 s (QC3 decrements + FORCE_5V) before it leaves 'active'; records the ICL then
 ( while :; do if [ "$(cat $H2/hvdcp_enable)" = 0 ]; then case "$(cat $H2/hvdcp_status)" in state=active*|state=verify*)
     sleep 0.3; cat $G/c/current_max > $W/icl_at_5v; echo "state=off qc=0 pulses=0" > $H2/hvdcp_status;; esac; fi; sleep 0.05; done ) 2>/dev/null & DP=$!
-QG() { HVP=$H2 UDCC=$U2 UDC=a800000.usb QC=${QC:-1} PULLUP=${PULLUP:-1} BAT=$G/b CHG=$G/c PERIOD=0.1 HV_WAIT_N=20 HV_WAIT_STEP=0.1 exec dash $P/rom/a6l-chg-guard.sh; }   # exec: $! = the guard (SIGTERM test)
+# PU_MAX (Q9 safety net, 10fac64): 1000 unless a case sets it. Each 1.2 s step below is ~12 evaluations at PERIOD=0.1
+# (~3 min of device time at PERIOD=15), so the default 4 would restore the pull-up inside every Q4/Q6/Q7 [DCP] step.
+QG() { HVP=$H2 UDCC=$U2 UDC=a800000.usb QC=${QC:-1} PULLUP=${PULLUP:-1} PU_MAX=${PU_MAX:-1000} BAT=$G/b CHG=$G/c PERIOD=0.1 HV_WAIT_N=20 HV_WAIT_STEP=0.1 exec dash $P/rom/a6l-chg-guard.sh; }   # exec: $! = the guard (SIGTERM test)
 QG > $W/q.log 2>&1 & GP=$!
 qs() { echo "$1" > $G/b/temp; echo "$2" > $G/b/voltage_now; sleep 1.2; echo "$(cat $H2/hvdcp_enable)/$(cat $G/c/current_max)/$(cat $G/c/status)"; }
 exp "Q normal 25C at 9 V: QC kept, 2.0 A (clamped by the driver to hvdcp_icl_ua)" "$(qs 250 3900000)" 1/2000000/1
@@ -279,6 +281,9 @@ exp "Q6 unbound in between: the new binding's pull-up is its owner's (no guard c
 kill $GP 2>/dev/null; wait $GP 2>/dev/null
 exp "Q6 no ERROR, no soft_connect log without a gadget" "$(grep -c ERROR $W/q6.log)/$(grep -c 'soft_connect' $W/q6.log)" 0/1
 # Q7 (r6d): the gadget is NEVER disconnected on a host or on an unconfirmed source; only [DCP] + online=1 + no host state
+# APSD result without OCP/FLOAT (0x08 = DCP): the hvdcp_status left by the Q4 cases has apsd=.../0x02 (OCP), which since
+# Q8 (7b7ebf7) deliberately overrides a host bus state on [DCP] after an unplug; Q8 has its own cases below.
+echo "state=dcp-5v qc=0 apsd=0x08/0x08" > $H2/hvdcp_status
 : > $W/q7.log; echo g1 > $U2/a800000.usb/function; echo connect > $U2/a800000.usb/soft_connect; echo configured > $U2/a800000.usb/state
 echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type
 QG > $W/q7.log 2>&1 & GP=$!; sleep 1.2
@@ -302,6 +307,27 @@ q7 1 'Unknown SDP [DCP] CDP' 'not attached' > /dev/null
 exp "Q7 wall, then a host bus state while unplugged-reported -> reconnected" "$(q7 0 '[Unknown] SDP DCP CDP' default)" connect
 kill $GP 2>/dev/null; wait $GP 2>/dev/null
 exp "Q7 no ERROR" "$(grep -c ERROR $W/q7.log)" 0
+# Q8/Q9 (7b7ebf7, 10fac64, 9 Oct 2026): APSD OCP/FLOAT on [DCP] overrides a stale "configured" UDC state, but only after
+# the guard saw an unplug (never the boot-time state); the safety net restores a removed pull-up after PU_MAX checks
+# without QC reaching wait/verify/active, then leaves it alone until the next unplug.
+echo 250 > $G/b/temp; echo 3900000 > $G/b/voltage_now; echo 1 > $H2/hvdcp_enable; : > $H2/hvdcp_rerun
+echo "state=dcp-5v qc=0 apsd=0x41/0x02" > $H2/hvdcp_status; echo connect > $U2/a800000.usb/soft_connect
+echo 1 > $G/c/online; echo "Unknown SDP [DCP] CDP" > $G/c/usb_type; echo configured > $U2/a800000.usb/state
+QG > $W/q8.log 2>&1 & GP=$!; sleep 1.2
+exp "Q9 boot on the laptop: [DCP] + APSD OCP + configured, no unplug seen -> pull-up kept" "$(cat $U2/a800000.usb/soft_connect)" connect
+q7 0 '[Unknown] SDP DCP CDP' configured > /dev/null
+exp "Q8 after an unplug: [DCP] + APSD OCP overrides the stale configured state -> off" "$(q7 1 'Unknown SDP [DCP] CDP' configured)" disconnect
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
+exp "Q8 no ERROR" "$(grep -c ERROR $W/q8.log)" 0
+echo connect > $U2/a800000.usb/soft_connect; echo "not attached" > $U2/a800000.usb/state
+PU_MAX=4 QG > $W/q9.log 2>&1 & GP=$!; sleep 1.2
+exp "Q9 wall [DCP], QC stuck at dcp-5v: pull-up restored after PU_MAX checks" "$(cat $U2/a800000.usb/soft_connect)/$(grep -c 'pull-up restored' $W/q9.log)" connect/1
+sleep 1.2
+exp "Q9 then hands off until an unplug (one disconnect, one restore)" "$(cat $U2/a800000.usb/soft_connect)/$(grep -c 'soft_connect disconnect' $W/q9.log)/$(grep -c 'pull-up restored' $W/q9.log)" connect/1/1
+q7 0 '[Unknown] SDP DCP CDP' 'not attached' > /dev/null; echo "state=active qc=3 apsd=0x41/0x02" > $H2/hvdcp_status
+exp "Q9 replug, QC active -> pull-up off and kept" "$(q7 1 'Unknown SDP [DCP] CDP' 'not attached')/$(grep -c 'pull-up restored' $W/q9.log)" disconnect/1
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
+exp "Q9 no ERROR" "$(grep -c ERROR $W/q9.log)" 0
 echo "not attached" > $U2/a800000.usb/state
 echo "Unknown SDP CDP [DCP]" > $G/c/usb_type
 # without the HVDCP parameters (older qcom_smbx, charger not loaded yet) the guard behaves as before

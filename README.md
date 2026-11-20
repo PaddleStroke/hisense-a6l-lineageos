@@ -9,7 +9,7 @@ tools and the dated engineering notes. An experimental **user build** is availab
 
 ## 1. Status
 
-The maintained checklist is [docs/port-status.md](docs/port-status.md). Hardware baseline: 16 Oct 2026; [GitHub issue review and pending fixes](docs/github-issues-20261027.md): 27 Oct 2026.
+The maintained checklist is [docs/port-status.md](docs/port-status.md). Hardware baseline: 16 Oct 2026; [GitHub issue review and pending fixes](docs/github-issues-20261027.md): 27 Oct 2026; source review: 20 Nov 2026 (fixes in source only, **no new build and nothing tested on the phone yet**; list in port-status).
 
 **Works** (checked on the phone):
 - boot and restart; SELinux **enforcing**;
@@ -20,7 +20,7 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). Hardware
 - all 3 cameras (photo, video, autofocus, flash/torch). Image quality is a little below stock;
 - speaker, earpiece, wired headset, microphone;
 - Wi-Fi, Bluetooth, GNSS, sensors;
-- charging and battery status, thermal mitigation;
+- charging and battery status, thermal mitigation (see the cold/heat note below);
 - Google Play access (owner confirmed restored on 16 October; cause unknown).
 
 **Partial:**
@@ -37,7 +37,18 @@ The maintained checklist is [docs/port-status.md](docs/port-status.md). Hardware
 - **Apps that require an unmodified, certified device** may refuse to run: banking, identity, some DRM apps. The
   bootloader is unlocked (`verifiedbootstate=orange`), there is an option to hide the unlocked bootloader to some apps. You can toggle it in App info.
 - adb drops at every suspend (USB is not kept alive while asleep).
+- **Updates from Settings > System > Updates do not work yet.** The published build cannot see any update feed. An
+  OTA-capable build path is prepared but has never been built or tested; see [4.6](#46-over-the-air-updates-not-working-yet).
 - No fingerprint reader support, no Widevine DRM, no Vulkan. The Wi-Fi MAC address is random at every boot.
+
+**Charging in the cold or heat (source change of 20 Nov 2026, not in a published build, not tested on the phone).**
+The charger driver now programs the PMIC's own JEITA soft-limit current reduction, as stock does: in the fuel gauge's
+cool zone (about 0–10 °C) and warm zone (about 45–55 °C) the charge current is limited to 0.85 A (stock value), and
+the PMIC keeps that limit while the phone sleeps on the charger. Between those zones charging is unchanged. The float
+voltage compensation in those zones is not programmed (no reference for its encoding). Before this change any
+reduction depended on the userspace charger guard (`a6l-chg-guard`), which acts only while the CPU is awake. The
+module parameter `jeita_soft=0` restores the old behaviour. The module was compile-checked against the installed
+kernel only.
 
 La Poste’s original Identité Numérique app passed activation and account use with the [per-app compatibility option](docs/per-app-bootloader-compat-20261015.md). This does not provide Google certification or guarantee other apps will accept the device.
 
@@ -108,7 +119,8 @@ La Poste’s original Identité Numérique app passed activation and account use
 - The ROM writes `boot`, `dtbo`, `system` (EROFS) and `vendor` (EROFS).
 - A wipe zeroes the first MiB of `metadata` and of `userdata`. The first boot then formats both as ext4.
   This resets the filesystem. Old data can remain recoverable from raw storage.
-- `recovery` holds the diagnostic recovery, which is the maintenance path. The ROM never writes it.
+- `recovery` holds the diagnostic recovery, which is the maintenance path. The ROM never writes it. (The prepared OTA
+  path in [4.6](#46-over-the-air-updates-not-working-yet) would replace it with the Lineage recovery.)
 - `vbmeta` stays stock (verification disabled; the unlocked bootloader accepts this).
 - Never written: `persist`, modem EFS (`modemst1/2`, `fsg`, `fsc`), `misc`, `devinfo`, the GPT and the bootloader
   chain.
@@ -266,6 +278,44 @@ compatible installation; the first-install wipe in the report destroys apps and 
 For the public build's radio and haptic reports, see the
 [issue review and non-root diagnostics](docs/github-issues-20261027.md).
 
+### 4.6 Over-the-air updates (not working yet)
+
+Goal: fix a bug, build, and the phone installs the new build over Wi-Fi from **Settings > System > Updates**.
+State on 20 Nov 2026: **prepared in source only. No OTA-capable build exists, nothing of it ran on a phone.**
+
+Why the published build cannot update: it was built without `A6L_RELEASE=1`. Its update URL is a placeholder, its
+vendor properties say the phone is A/B (it is not), and the `recovery` partition holds the diagnostic recovery, which
+cannot install update packages.
+
+How the prepared path works (`A6L_RELEASE=1`, `device/hisense/a6l/rom/release/`):
+1. The build is a non-A/B user build with release keys and a full **Lineage recovery** (`recovery.img`). The phone is
+   A-only, with no dynamic partitions.
+2. The Updater reads `updater/a6l.json` on `main` of this repository, through `raw.githubusercontent.com`. It shows an
+   entry only if its `type` matches `ro.lineage.releasetype` (UNOFFICIAL), its timestamp is newer than the installed
+   build, and its SDK level is not lower. The feed holds `[]` today.
+3. The Updater downloads the zip to /data. It then writes the install request and block map to **/cache** (mounted
+   since 20 Nov 2026) and reboots to the recovery.
+4. The Lineage recovery checks the signature against the release certificate. It writes system, vendor and boot,
+   then reboots. The dtbo partition is not part of the package.
+
+Scripts (WSL):
+- `tools/release/build-release.sh`: phases `check prep build sign ota images`, run with `A6L_TAG=<tag>`. `check` writes
+  nothing. Sign, OTA and images are checked against the release certificate and the installed boot/dtbo hashes.
+- `tools/release/publish-ota.sh <ota-dir> <release-tag> --check | --push`: uploads the zip as a GitHub release asset,
+  checks the download, then adds it to the feed. Only `--push` makes the update visible to phones.
+
+What is still unproven, in short (full list: [docs/port-status.md](docs/port-status.md), 20 Nov 2026):
+- No `A6L_RELEASE=1` build has ever run.
+- The Lineage recovery has never booted on the A6L. Its kernel is the installed one (boot `ed338859`) with three
+  modules: eMMC, splash framebuffer and touch. The display depends on the bootloader's splash framebuffer. Volume and
+  power keys are built into the kernel. adb in this recovery is untested. Without a screen, the recovery still installs
+  a requested update unattended, using AOSP's stub UI.
+- **Installing the Lineage recovery replaces the diagnostic recovery.** The keep-data kits (4.3), rollbacks (6) and the
+  root shell outside Android depend on the diagnostic recovery. Back up the `recovery` partition first, so the
+  diagnostic recovery can be written back.
+- The first OTA-capable build has to be installed by hand (fastboot), since the published build cannot see the feed.
+  It keeps data when it is signed with the same release keys.
+
 ## 5. Building from source
 
 Outline. **The public repository is not enough to reproduce a build.**
@@ -301,6 +351,16 @@ Outline. **The public repository is not enough to reproduce a build.**
    the developer's private stock backup (`firmware/`, gitignored). Proprietary firmware is not redistributed. You need
    to extract it from **your own** phone's backup. That extraction is **not documented** as a standalone procedure.
 6. Later rounds were built incrementally and audited image by image, with per-round scripts that are not published.
+7. **Release (OTA-capable) build, not run yet:** `A6L_TAG=<tag> bash tools/release/build-release.sh check`, then
+   `... all` (= `check prep build sign ota images`). It uses the environment of the 13 Oct user build plus
+   `A6L_RELEASE=1 A6L_KERNEL=installed` (the kernel and the 134 vendor modules on the phone, recorded in
+   `device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256`). The release keys must be in
+   `/home/a6l/.android-certs`. `check` refuses when the WSL disk image could fill C: (override `A6L_ACCEPT_VHDX_RISK=1`).
+   The 13 Oct user build took about 4 h, and a build from scratch is estimated at 6–8 h. An incremental build in the
+   existing `out-user` may be shorter, but no timing has been recorded. With `A6L_KERNEL=installed`, `tools/Prepare-RomV2Boot.py` reproduces the installed boot
+   image `ed338859` byte for byte (see port-status, 20 Nov 2026).
+   Host self-test: `bash tools/tests/test-build-release.sh`. CI (`.github/workflows/ci.yml`) runs the self-contained
+   host test suites on every push and pull request.
 
 Start with [docs/build-checkpoint.md](docs/build-checkpoint.md), [docs/merge-20260925.md](docs/merge-20260925.md),
 [docs/rom-r6-build-20260929.md](docs/rom-r6-build-20260929.md) and

@@ -3,7 +3,8 @@
 #
 # usage (WSL, in the repository clone that has `gh` logged in):
 #   bash tools/release/publish-ota.sh <sign-out-dir> <release-tag> [--check|--push]
-#     <sign-out-dir> : the <out-dir> of tools/release/sign-a6l-release.sh (lineage-*-signed.zip + .sha256sum)
+#     <sign-out-dir> : the <out-dir> of tools/release/make-ota-from-signed.sh (lineage-*-signed.zip + .sha256sum), i.e.
+#                      /home/a6l/release-build/<tag>/ota after `build-release.sh ota` (sign-a6l-release.sh is superseded)
 #     <release-tag>  : GitHub release tag to create or add to, e.g. v0.2-user-20261125
 #     --check        : only run the offline package and feed checks (step 1); nothing is uploaded or committed.
 #     --push         : also push updater/a6l.json to origin/main. Without it the feed change stays a local commit

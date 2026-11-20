@@ -1,0 +1,193 @@
+# Host test suites that need nothing outside this repository: no firmware/ (gitignored), no Lineage tree, no phone,
+# no network beyond apt. Each step runs one suite, keeps its output in the log and fails unless the suite printed its
+# own PASS line (some suites exit 0 even when cases fail).
+# Not run here: suites that need the Lineage tree or kernel sources (idn-certificate-compat, selinux-prep, gpio-vibrator,
+# android-gaps, camera provider, wifi hal, hvdcp sim).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libdrm-dev python3-numpy libxml2-utils dash e2fsprogs
+
+      - name: e-ink host tests (eink/tests)
+        run: |
+          bash device/hisense/a6l/eink/tests/run-host-tests.sh "$(mktemp -d)" 2>&1 | tee "$RUNNER_TEMP/eink.log"
+          grep -Eq 'EINK3_HOST_TESTS pass=[0-9]+ fail=0' "$RUNNER_TEMP/eink.log"
+
+      - name: Dual-screen switcher native tests
+        run: |
+          bash device/hisense/a6l/eink/switcher/native/tests/run-tests.sh "$(mktemp -d)" 2>&1 | tee "$RUNNER_TEMP/switcher-native.log"
+          grep -q 'DUALUX_TESTS_PASS' "$RUNNER_TEMP/switcher-native.log"
+
+      - name: Dual-screen switcher app checks
+        run: |
+          python3 device/hisense/a6l/eink/switcher/app/tests/check-app.py device/hisense/a6l 2>&1 | tee "$RUNNER_TEMP/switcher-app.log"
+          grep -q 'CHECK_APP PASS' "$RUNNER_TEMP/switcher-app.log"
+
+      - name: Android overlay checks
+        run: |
+          bash device/hisense/a6l/rom/android/tests/check-android-overlays.sh 2>&1 | tee "$RUNNER_TEMP/overlays.log"
+          grep -q 'ANDROID_OVERLAYS_PASS' "$RUNNER_TEMP/overlays.log"
+
+      - name: ROM r6 static checks
+        run: |
+          bash device/hisense/a6l/rom/r6/tests/test-r6-static.sh 2>&1 | tee "$RUNNER_TEMP/r6-static.log"
+          grep -q 'A6L_R6_STATIC_TEST PASS' "$RUNNER_TEMP/r6-static.log"
+
+      - name: Thermal HAL host tests
+        run: |
+          bash device/hisense/a6l/rom/r6/thermal/tests/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/thermal.log"
+          grep -q 'A6L_THERMAL_TEST PASS' "$RUNNER_TEMP/thermal.log"
+
+      - name: Radio start script (fake root)
+        run: |
+          bash device/hisense/a6l/rom/tests/test-a6l-radio-start.sh 2>&1 | tee "$RUNNER_TEMP/radio-start.log"
+          grep -q 'A6L_RADIO_START_TEST PASS' "$RUNNER_TEMP/radio-start.log"
+
+      - name: Boot log data retention
+        run: |
+          python3 tools/tests/test-a6l-bootlog-data-retention.py 2>&1 | tee "$RUNNER_TEMP/bootlog-retention.log"
+          grep -q '"passed": true' "$RUNNER_TEMP/bootlog-retention.log"
+
+      - name: Boot log ring supervisor
+        run: |
+          python3 tools/tests/test-a6l-bootlog-ring.py 2>&1 | tee "$RUNNER_TEMP/bootlog-ring.log"
+          grep -q '"passed": true' "$RUNNER_TEMP/bootlog-ring.log"
+
+      - name: Log ring
+        run: |
+          python3 tools/tests/test-a6l-log-ring.py 2>&1 | tee "$RUNNER_TEMP/log-ring.log"
+          grep -q '"passed": true' "$RUNNER_TEMP/log-ring.log"
+
+      - name: ROM flash guards
+        run: |
+          python3 tools/tests/test-rom-flash-guards.py 2>&1 | tee "$RUNNER_TEMP/flash-guards.log"
+          grep -q 'ROM_FLASH_GUARDS PASS' "$RUNNER_TEMP/flash-guards.log"
+
+      - name: ROM update keeping user data
+        run: |
+          python3 tools/tests/test-rom-update-keepdata.py 2>&1 | tee "$RUNNER_TEMP/keepdata.log"
+          grep -q 'ROM_UPDATE_TESTS PASS' "$RUNNER_TEMP/keepdata.log"
+
+      - name: OTA publishing check
+        run: |
+          bash tools/tests/test-publish-ota.sh 2>&1 | tee "$RUNNER_TEMP/publish-ota.log"
+          grep -q 'PUBLISH_OTA_TESTS PASS' "$RUNNER_TEMP/publish-ota.log"
+
+      - name: Release recipe and module ABI checker self-test
+        run: |
+          bash tools/tests/test-build-release.sh 2>&1 | tee "$RUNNER_TEMP/build-release.log"
+          grep -q 'BUILD_RELEASE_TESTS PASS' "$RUNNER_TEMP/build-release.log"
+
+      - name: Metadata boot log reader
+        run: |
+          bash tools/tests/test-read-metadata-bootlog.sh 2>&1 | tee "$RUNNER_TEMP/read-metadata.log"
+          grep -q 'A6L_READ_METADATA_TEST PASS' "$RUNNER_TEMP/read-metadata.log"
+
+      - name: Boot image FBE guard
+        run: |
+          bash tools/tests/test-rom-boot-fbe-guard.sh 2>&1 | tee "$RUNNER_TEMP/fbe-guard.log"
+          grep -q 'ROM_BOOT_FBE_GUARD_TEST PASS' "$RUNNER_TEMP/fbe-guard.log"
+
+      - name: Laptop kit staging
+        run: |
+          bash tools/tests/test-stage-kit-laptop.sh 2>&1 | tee "$RUNNER_TEMP/stage-kit.log"
+          grep -q 'STAGE_KIT_LAPTOP_TEST PASS' "$RUNNER_TEMP/stage-kit.log"
+
+      - name: USB kick EDL guard
+        run: |
+          bash tools/tests/test-usb-kick.sh 2>&1 | tee "$RUNNER_TEMP/usb-kick.log"
+          grep -q 'USB_KICK_TEST PASS' "$RUNNER_TEMP/usb-kick.log"
+
+      - name: Charger guard and power monitor simulation
+        run: |
+          bash device/hisense/a6l/power/test/sim-power.sh device/hisense/a6l/power 2>&1 | tee "$RUNNER_TEMP/sim-power.log"
+          grep -q 'A6L_POWER_SIM PASS' "$RUNNER_TEMP/sim-power.log"
+
+      - name: CPR r5 script simulation
+        run: |
+          bash device/hisense/a6l/power/cpr-r5/tests/test-run-cpr-r5.sh 2>&1 | tee "$RUNNER_TEMP/cpr-r5.log"
+          grep -q 'A6L_CPR_R5_SIM PASS' "$RUNNER_TEMP/cpr-r5.log"
+
+      - name: CPR open-loop self-test
+        run: |
+          python3 device/hisense/a6l/kernel/cpr-sdm660/test_openloop_stock.py 2>&1 | tee "$RUNNER_TEMP/cpr-openloop.log"
+          grep -q 'A6L_CPR_STOCK_SELFTEST PASS' "$RUNNER_TEMP/cpr-openloop.log"
+
+      - name: Kernel q6voice restart tests
+        run: |
+          bash device/hisense/a6l/kernel/kvoice/tests/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/kvoice.log"
+          grep -q 'A6L_Q6VOICE_SSR_TESTS PASS' "$RUNNER_TEMP/kvoice.log"
+
+      - name: Kernel Bluetooth call bridge tests
+        run: |
+          bash device/hisense/a6l/kernel/kvoice/tests/run-btcall-tests.sh 2>&1 | tee "$RUNNER_TEMP/kvoice-btcall.log"
+          grep -q 'BTCALL_KERNEL_TESTS PASS' "$RUNNER_TEMP/kvoice-btcall.log"
+
+      - name: Camera autofocus tests
+        run: |
+          bash device/hisense/a6l/camera/af/tests/test-af.sh 2>&1 | tee "$RUNNER_TEMP/camera-af.log"
+          grep -q 'AF_TESTS_PASS' "$RUNNER_TEMP/camera-af.log"
+
+      - name: Diagnostic boot write (mock adb)
+        run: |
+          bash device/hisense/a6l/diagnostic/diag-r5/tests/test-bootwrite-mock.sh 2>&1 | tee "$RUNNER_TEMP/bootwrite.log"
+          grep -q 'BOOTWRITE_MOCK_PASS' "$RUNNER_TEMP/bootwrite.log"
+
+      - name: Diagnostic MMIO argument checks
+        run: |
+          bash device/hisense/a6l/diagnostic/tests/test-a6l-mmio.sh 2>&1 | tee "$RUNNER_TEMP/mmio.log"
+          grep -Eq 'a6l_mmio tests: pass=[0-9]+ fail=0' "$RUNNER_TEMP/mmio.log"
+
+      - name: Audio route tests
+        run: |
+          bash device/hisense/a6l/audio/route/tests/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/audio-route.log"
+          grep -Eq 'A6L_AUDIO_ROUTE_TESTS PASS pass=[0-9]+ fail=0' "$RUNNER_TEMP/audio-route.log"
+
+      - name: Bluetooth call audio checks
+        run: |
+          bash device/hisense/a6l/audio/bluetooth/btcall/tests/check-btcall.sh 2>&1 | tee "$RUNNER_TEMP/btcall.log"
+          grep -q 'BTCALL_CHECK PASS' "$RUNNER_TEMP/btcall.log"
+
+      - name: Radio HAL and QMI host tests
+        run: |
+          OUT="$(mktemp -d)" sh device/hisense/a6l/radio/tests/run-host-tests.sh 2>&1 | tee "$RUNNER_TEMP/radio.log"
+          grep -Eq 'a6l-review20261120 tests: [0-9]+ passed, 0 failed' "$RUNNER_TEMP/radio.log"
+
+      - name: USB gadget host tests
+        run: |
+          bash device/hisense/a6l/usb/tests/run-host-tests.sh 2>&1 | tee "$RUNNER_TEMP/usb.log"
+          grep -q 'A6L_USB_HOST_TESTS PASS' "$RUNNER_TEMP/usb.log"
+
+      - name: Sensors HAL host tests
+        run: |
+          sh device/hisense/a6l/hals/sensors/stk3338/tests/run-tests.sh "$(mktemp -d)" 2>&1 | tee "$RUNNER_TEMP/sensors.log"
+          grep -q 'A6L_SENSHAL_TESTS_PASS' "$RUNNER_TEMP/sensors.log"
+
+      - name: GNSS host tests
+        run: |
+          out="$(mktemp -d)"
+          for t in host_test round12_test bughunt2_test review20261120_test; do
+            g++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined -Idevice/hisense/a6l/gnss/lib \
+              "device/hisense/a6l/gnss/test/$t.cpp" device/hisense/a6l/gnss/lib/*.cpp -o "$out/$t"
+            "$out/$t" 2>&1 | tee "$RUNNER_TEMP/gnss-$t.log"
+            grep -Eq 'PASS pass=[0-9]+ fail=0' "$RUNNER_TEMP/gnss-$t.log"
+          done

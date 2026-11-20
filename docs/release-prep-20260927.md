@@ -1,5 +1,12 @@
 # Release preparation: signing, OTA, SELinux enforcing, encryption, Play (agent `rel27`, 27 Sep 2026)
 
+> **Update 20 Nov 2026.** The release path is now `tools/release/build-release.sh` (phases `check prep build sign ota
+> images`, `A6L_RELEASE=1 A6L_KERNEL=installed`, the 13 Oct signing recipe), which calls
+> `tools/release/make-ota-from-signed.sh` and, for publishing, `tools/release/publish-ota.sh`. `sign-a6l-release.sh` below
+> is superseded. The recovery kernel and modules come from `tools/release/stage-release-prebuilts.sh`, checked by
+> `tools/check-module-abi.py`. None of it has run on a real build yet; see `docs/port-status.md` (20 Nov 2026) and
+> README section 4.6. The statements below are the 27 Sep state.
+
 This is preparation only. Nothing was built (no `m`, no target-files, no OTA), no key was generated, the phone was not
 touched, nothing was committed. Every new switch defaults to **off**: with `A6L_RELEASE`, `A6L_SEPOLICY_ROM`, `A6L_FSTAB`
 and `A6L_SELINUX` unset, the tree builds exactly the r3 configuration.

@@ -73,6 +73,7 @@ if [[ $PH == *" prep "* ]]; then
   # + prebuilts for the build-made boot/recovery images. Both unset = r3 behaviour.
   # bug hunt round2 install-tools (29 Sep 2026): FBE needs CONFIG_FS_ENCRYPTION=y in the kernel that boots this ROM (V67: unset)
   if [ "${A6L_FSTAB:-}" = fbe ]; then KC=$R/firmware/extracted/phone-kernel-v67-candidate-20260919/config; [ "${A6L_KERNEL:-v67}" = r5 ] && KC=$R/firmware/extracted/kernel-r5-20260930/config
+    [ "${A6L_KERNEL:-v67}" = installed ] && KC=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}/out/.config
     grep -qx 'CONFIG_FS_ENCRYPTION=y' $KC || fail "A6L_FSTAB=fbe with a kernel without CONFIG_FS_ENCRYPTION ($KC); use A6L_KERNEL=r5"; fi
   if [ "${A6L_FSTAB:-}" = fbe ]; then cp $T/rom/vendor-etc/fstab.qcom.fbe $T/rom/vendor-etc/fstab.qcom; echo "fstab: FBE (fstab.qcom.fbe)"; fi
   if [ "${A6L_RELEASE:-0}" = 1 ]; then
@@ -134,6 +135,13 @@ if [[ $PH == *" build "* ]]; then
     [ -s "$ko" ] || fail "built vendor is missing qcom_smbx.ko"
     built_kernel=v67
     if grep -aq 'vermagic=.* modversions ' "$ko"; then built_kernel=r5; fi
+    # review 20 Nov 2026: r5 and installed share the vermagic; installed = every module of the installed-set manifest
+    # that the stage did not rebuild on purpose (build-rom-runtime-modules.sh installed) is byte-identical in the build.
+    if [ "$built_kernel" = r5 ] && [ "$A6L_KERNEL" = installed ]; then
+      man=$D/kernel/rom-v2/installed-modules-ed338859.sha256; rebuilt=" qcom_smbx.ko edt-ft5x06.ko stk3338_a6l.ko tmd3702.ko ipa2_lite.ko snd-soc-msm8916-analog.ko imx576_a6l.ko a6l_cpufreq_osm.ko "
+      if grep -v '^#' "$man" | while read -r sum n; do [[ $rebuilt == *" $n "* ]] && continue; printf '%s  %s\n' "$sum" "$A6L_PRODUCT_OUT/vendor/lib/modules/$n"; done |
+         sha256sum -c --quiet - > /dev/null 2>&1; then built_kernel=installed; fi
+    fi
     [ "$built_kernel" = "$A6L_KERNEL" ] || fail "built vendor module ABI differs from the selected kernel"
     sha256sum "$A6L_PRODUCT_OUT"/{system.img,vendor.img,ramdisk/init} "$W/fstab-$TAG" "$W/dt-$TAG/rom-v2.dtb" > "$BUILD_STAMP.SHA256SUMS" ||
       fail "record complete system/vendor build"
@@ -164,6 +172,11 @@ if [[ $PH == *" boot "* ]]; then
   A6L_V75_DTB=$W/dt-$TAG/rom-v2.dtb python3 $W/Prepare-RomV2Boot.py $B 2>&1 | tail -1 || fail "boot packaging"
   # kernel r5 (30 Sep 2026): A6L_KERNEL=r5 (inherited by the stage script and Prepare-RomV2Boot.py) -> r5 QEMU modules too
   if [ "${A6L_KERNEL:-v67}" = r5 ]; then K5=$R/firmware/extracted/kernel-r5-20260930; QM="$K5/qemu-modules/virtio_mmio.ko $K5/qemu-modules/virtio_blk.ko $K5/modules/a6l_simplefb.ko"
+  elif [ "${A6L_KERNEL:-v67}" = installed ]; then
+    # review 20 Nov 2026: the installed kernel (884deae2) has CONFIG_VIRTIO_MMIO unset and no retained QEMU module set (its
+    # 14 Oct QEMU check used its own initrd, idn-syscall-trace-20261014/test-vma-qemu.py). The QEMU variant is packaged
+    # without modules only so the kit layout stays the same; the qemu phase refuses this kernel (below).
+    QM=
   else QM="$Q/virtio_mmio.ko $Q/virtio_blk.ko $R/firmware/extracted/phone-kernel-v67-candidate-20260919/a6l_simplefb.ko"; fi
   A6L_V75_DTB=$W/dt-$TAG/rom-v2.dtb python3 $W/Prepare-RomV2Boot.py $B-qemu --qemu $QM 2>&1 | tail -1 || fail "QEMU boot packaging"
   timeout 900 /home/a6l/venv-abl/bin/python -I $R/tools/Test-RomV2Abl.py $B 2>&1 | tail -1 || fail "captured ABL validation"
@@ -189,6 +202,7 @@ if [[ $PH == *" flash "* ]]; then
 fi
 if [[ $PH == *" qemu "* ]]; then
   echo "== $(date) qemu"
+  [ "$A6L_KERNEL" != installed ] || fail "qemu: no QEMU module set for the installed kernel (CONFIG_VIRTIO_MMIO unset)"
   [ ! -e "$W/qemu-$TAG" ] || fail "QEMU run directory already exists: $W/qemu-$TAG"
   qemu_images=$W/kit-$TAG/rom-v2/images
   A6L_QEMU_PRODUCT="$qemu_images" python3 $W/Test-RomV1Qemu.py $W/qemu-$TAG $B-qemu ${A6L_QEMU_MIN:-45} 2>&1 | tail -3 ||

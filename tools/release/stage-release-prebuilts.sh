@@ -3,33 +3,60 @@
 # A6L_RELEASE=1, AFTER stage-rom-v2-prebuilts.sh (which recreates device/hisense/a6l/rom in the tree) and the V75 DT build.
 # usage: stage-release-prebuilts.sh <dt-dir with rom-v2.dtb>
 # Output (tree only): device/hisense/a6l/rom/release/prebuilt/{Image.gz-dtb, dtbo.img, recovery-modules/*.ko}
+#
+# review 20 Nov 2026: the recovery kernel and its modules now come from ONE kernel build, chosen by A6L_KERNEL (the same
+# variable as the pipeline): v67 (default, unchanged files), r5, or installed (Image 884deae2 = boot ed338859, the kernel on
+# the phone). Every recovery module is checked by tools/check-module-abi.py against that kernel: vermagic, every import
+# CRC (MODVERSIONS), depends= inside the set. A module that fails is REFUSED (the script stops); before, only depends= was
+# checked and the edt-ft5x06.ko of another build was copied in.
+# What the recovery gets (installed kernel, from its .config and the module set):
+#   built in: eMMC host core, DRM_SIMPLEDRM + SYSFB, gpio-keys (volume), pm8941-pwrkey/resin (power, volume down),
+#             dwc3 + USB gadget configfs + FunctionFS (adb/sideload transport), ext4/f2fs/erofs/vfat;
+#   modules : sdhci-msm (eMMC, REQUIRED), a6l_simplefb (registers the ABL splash framebuffer -> simpledrm card0 for minui),
+#             edt-ft5x06 (FT8719 touch; the vendor-staged build of this kernel).
+#   NOT in the recovery: msm DRM/DSI panel driver (screen output depends on the splash framebuffer the ABL leaves lit),
+#             charger driver qcom_smbx (no charge control in recovery), modem/Wi-Fi/audio.
+# None of this has booted on the phone. Without a working screen the AOSP recovery still installs an OTA unattended
+# (stub UI when minui cannot open a display); see docs/port-status.md (20 Nov 2026).
 set -euo pipefail
 DT=$1
-R=/mnt/c/Users/Pierre/Desktop/A6L; L=/home/a6l/android/a6l-lineage24
-P=$L/device/hisense/a6l/rom/release/prebuilt; rm -rf $P; mkdir -p $P/recovery-modules
-V67=$R/firmware/extracted/phone-kernel-v67-candidate-20260919; V74=$R/firmware/extracted/recovery-v74-candidate-20260923
-[ "$(sha256sum < $V67/Image | cut -c1-64)" = 0d7d2eb6692b0439a43306ce6f8e26b07334fe21897b8774f99317921fd5acf7 ] || { echo "V67 Image hash mismatch"; exit 1; }
+R=/mnt/c/Users/Pierre/Desktop/A6L; L=${A6L_TREE:-/home/a6l/android/a6l-lineage24}
+P=$L/device/hisense/a6l/rom/release/prebuilt; VND=$L/device/hisense/a6l/rom/prebuilt/vendor/lib/modules
+X=$R/firmware/extracted; V67=$X/phone-kernel-v67-candidate-20260919; V74=$X/recovery-v74-candidate-20260923
+VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
+case "${A6L_KERNEL:-v67}" in
+  v67) IMG=$V67/Image; IMG_SHA=0d7d2eb6692b0439a43306ce6f8e26b07334fe21897b8774f99317921fd5acf7
+       SDHCI=$X/rom-v1-20260924/stage/ramdisk-modules/sdhci-msm.ko; SIMPLEFB=$V67/a6l_simplefb.ko; SYMVERS=
+       VERMAGIC='7.2.3-a6l-probe+ SMP preempt mod_unload aarch64';;
+  r5)  K5=$X/kernel-r5-20260930; IMG=$K5/Image; IMG_SHA=de4970b302c1dbb2efde2718f6abb79ff0811ca726d1b41e92a3669e2c465fd6
+       SDHCI=$K5/ramdisk-modules/sdhci-msm.ko; SIMPLEFB=$K5/modules/a6l_simplefb.ko; SYMVERS=$K5/Module.symvers
+       VERMAGIC='7.2.3-a6l-probe+ SMP preempt mod_unload modversions aarch64';;
+  installed)
+       IMG=$VMA/out/arch/arm64/boot/Image; IMG_SHA=884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc
+       SDHCI=$VMA/modules/sdhci-msm.ko; SIMPLEFB=$VND/a6l_simplefb.ko; SYMVERS=$VMA/out/Module.symvers
+       VERMAGIC='7.2.3-a6l-probe+ SMP preempt mod_unload modversions aarch64'
+       [ "$(sha256sum < $SDHCI | cut -c1-64)" = f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8 ] ||
+         { echo "installed first-stage sdhci-msm.ko hash mismatch ($SDHCI)"; exit 1; }
+       [ "$(sha256sum < $SYMVERS | cut -c1-64)" = b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 ] ||
+         { echo "installed Module.symvers hash mismatch ($SYMVERS)"; exit 1; };;
+  *) echo "A6L_KERNEL must be v67, r5 or installed"; exit 2;;
+esac
+[ "$(sha256sum < $IMG | cut -c1-64)" = $IMG_SHA ] || { echo "kernel Image hash mismatch ($IMG)"; exit 1; }
 [ "$(fdtget $DT/rom-v2.dtb /chosen hisense,a6l-image)" = rom-v2 ] || { echo "not a rom-v2 DTB: $DT/rom-v2.dtb"; exit 1; }
-python3 - $V67/Image $DT/rom-v2.dtb $P/Image.gz-dtb <<'PY'
+rm -rf $P; mkdir -p $P/recovery-modules
+python3 - $IMG $DT/rom-v2.dtb $P/Image.gz-dtb <<'PY'
 import gzip, sys
 k = open(sys.argv[1], 'rb').read(); d = open(sys.argv[2], 'rb').read()
 open(sys.argv[3], 'wb').write(gzip.compress(k, mtime=0) + d)   # = Prepare-RomV2Boot.py payload
 PY
 cp $V74/recovery-dtbo.img $P/dtbo.img            # the ABL board-id selection table (425 B), embedded as recovery_dtbo
-# recovery ramdisk modules: eMMC + splash-framebuffer DRM for minui (+ touch if its deps are built in)
-cp $R/firmware/extracted/rom-v1-20260924/stage/ramdisk-modules/sdhci-msm.ko $P/recovery-modules/
-cp $V67/a6l_simplefb.ko $P/recovery-modules/
-E=$L/device/hisense/a6l/rom/prebuilt/vendor/lib/modules/edt-ft5x06.ko; [ -f $E ] && cp $E $P/recovery-modules/
-python3 - $P/recovery-modules <<'PY'
-import os, sys
-d = sys.argv[1]; have = {f[:-3].replace('-', '_') for f in os.listdir(d)}
-for f in sorted(os.listdir(d)):
-    b = open(os.path.join(d, f), 'rb').read(); i = b.find(b'\0depends=')
-    deps = [x for x in b[i + 9:b.index(b'\0', i + 1)].decode().split(',') if x] if i >= 0 else []
-    miss = [x for x in deps if x.replace('-', '_') not in have]
-    if miss:
-        print(f'drop {f}: needs {miss} (not in the recovery ramdisk)'); os.remove(os.path.join(d, f))
-    else:
-        print(f'keep {f} deps={deps}')
-PY
-ls -la $P $P/recovery-modules; echo STAGE_RELEASE_PASS
+# recovery ramdisk modules: eMMC + splash-framebuffer DRM for minui + touch, all from the chosen kernel's build
+cp $SDHCI $P/recovery-modules/sdhci-msm.ko
+cp $SIMPLEFB $P/recovery-modules/a6l_simplefb.ko
+[ -f $VND/edt-ft5x06.ko ] || { echo "no vendor-staged edt-ft5x06.ko in $VND (run stage-rom-v2-prebuilts.sh first)"; exit 1; }
+cp $VND/edt-ft5x06.ko $P/recovery-modules/edt-ft5x06.ko
+python3 $R/tools/check-module-abi.py --vermagic "$VERMAGIC" ${SYMVERS:+--symvers $SYMVERS} $P/recovery-modules/*.ko ||
+  { echo "recovery modules do not match kernel ${A6L_KERNEL:-v67} ($IMG_SHA): refused"; rm -rf $P; exit 1; }
+echo "recovery kernel ${A6L_KERNEL:-v67} Image ${IMG_SHA:0:16} DTB $(sha256sum < $DT/rom-v2.dtb | cut -c1-16)"
+( cd $P && sha256sum Image.gz-dtb dtbo.img recovery-modules/*.ko ) | sed 's/^/keep /'
+echo STAGE_RELEASE_PASS

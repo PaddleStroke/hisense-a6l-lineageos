@@ -1,5 +1,69 @@
 # A6L port checklist
 
+## Source review and OTA preparation — 20 Nov 2026
+
+**Nothing from this review has been built into an image or run on a phone. No release (OTA-capable) build exists.
+Updates from Settings > System > Updates do not work yet.** The phones still run the 16 Oct state below (boot
+`ed338859`, vendor `4ddfbd57`, system `4a2753bb`). Every change was checked with host tests or offline compiles only.
+
+Commits on `review-20261120` (working-tree changes from 3 Nov were committed as found):
+- `54b2235` tools: resumable keep-data updates, exact-stream hashing, pipeline stamps.
+- `aebe96b`, `ce156e5` radio, GNSS, Wi-Fi, USB and sensor HAL fixes (radio power retry and resync, cell broadcast
+  config, MT call setup, wakelock).
+- `d9758e1` audio: MM1 route check across PCM open, call fallback output. `f2ae34a` camera provider request cleanup.
+- `9ab8f4f`, `bfdb7cd` e-ink: lock-screen background sequencing and retry, rear touch forwarded only while the e-ink is
+  the active face; Codec2 keeps parameter sets across flush; hwcomposer no stale brightness after an off request;
+  camera 720x480 profile dropped, input-fence-only close on HAL failure.
+- `1abdc4d` kernel: charger HVDCP supervision, touch charger mode, stk3338, USB connect.
+- `1e6d685` ROM: USB adb **off by default on user builds** (the 13 Oct build has it on), module load order, codec
+  header bound. `7cecd81` docs.
+- `83711af` /cache mounted in the ROM fstab (required for any non-A/B OTA install), recovery fstab aligned, OTA
+  packaging and publishing scripts, empty feed `updater/a6l.json`.
+- `aa33512` kernel: PMIC JEITA soft-limit charge current 0.85 A in the cool/warm zones (holds while asleep), IPA
+  skb leak and resume state, MBHC mic bias release, tmd3702 powered down across suspend, imx576 controls; installed
+  module manifest `installed-modules-ed338859.sha256` and `A6L_KERNEL=installed` staging.
+
+Release path (same branch):
+- `A6L_KERNEL=installed` through `tools/rom-v2-pipeline.sh` and `tools/Prepare-RomV2Boot.py`. **Proof:** with the
+  recorded inputs (installed Image `884deae2`, its sdhci-msm `f50042c3`, DTB `db567625` rebuilt by
+  `build-rom-v2-dt.sh`, the ramdisk fstab of commit `744d0ce`, the userdebug first-stage init `0a2cd371`,
+  `A6L_SELINUX=enforcing`) the script reproduces boot `ed33885970bafa81...` **byte for byte**, and the captured-ABL
+  emulation passes on it. The only difference without the switch `A6L_REPRO_ED338859=1` is one character: the 14 Oct
+  repack (`idn-syscall-trace-20261014/package-vma-images.py`) wrote the cpio size field of sdhci-msm.ko in lower-case
+  hex (`000107e0`), where gen_init_cpio writes `000107E0`. The v67, r5 and r5p-fencefix boot images are unchanged
+  (old and new script compared byte for byte). The pipeline's gen_init_cpio path (`out-a6l-android-init`) no longer
+  exists; an identical binary from another kernel out/ is used. No QEMU module set exists for this kernel.
+- `tools/check-module-abi.py`: vermagic + every import CRC + depends. All 135 installed modules pass against the
+  installed kernel (8307 imports); the r5 sdhci-msm and the V67 a6l_simplefb are refused.
+- `tools/release/stage-release-prebuilts.sh`: the recovery kernel and modules now come from one build (`A6L_KERNEL`);
+  any module that fails the ABI check stops the stage. Before, the recovery used the V67 Image with an edt-ft5x06.ko
+  from another kernel that would not have loaded.
+- `tools/release/build-release.sh` (new) and fixes in `make-ota-from-signed.sh`: zip reads that failed under
+  `pipefail`; the 64 MiB-padded boot image, which releasetools' size check (>= 99 % of the partition) would have
+  refused; the LineageOS extra recovery key, which the recovery would have trusted besides the release key (now
+  mapped to the release key at signing); checks for non-A/B, no dynamic partitions, otacerts = release certificate,
+  and the vendor copy of the recovery.
+- `.github/workflows/ci.yml`: self-contained host suites on push/PR. `power/test/sim-power.sh` was stale against the
+  9 Oct guard changes Q8/Q9 (7b7ebf7, 10fac64); the test was fixed, the guard script is unchanged.
+
+Release build status: `build-release.sh check` passes in WSL except the disk-image guard (C: 111 GiB free, ext4.vhdx
+890/1024 GiB: a build could grow it by 134 GiB). Compact the vhdx or free C: first, or accept the risk explicitly.
+
+**Attended tests still owed** (spare phone first; none done):
+1. First release build: `build-release.sh all`, then the offline OTA checks it runs.
+2. Back up the `recovery` partition from the diagnostic recovery, then fastboot-flash the Lineage recovery and boot
+   it from the bootloader menu: screen, volume/power keys, touch, adb. This test leaves Android untouched.
+3. Install the release images by fastboot (boot `ed338859`, dtbo, system, vendor, recovery) without wiping data. Then
+   check boot, user/release-keys, Enforcing, USB debugging off by default, and `/cache` mounted.
+4. Updater: it reads the empty feed without an error. Then publish a second build and install it from Settings: the
+   download, uncrypt, the recovery install and the reboot. Afterwards check `/cache/recovery/last_log`.
+5. Hardware behind today's fixes: charging in cool/warm conditions and asleep on the charger (current), QC/HVDCP,
+   touch while charging, rear touch only on the e-ink face, e-ink lock background, headset detection and mic,
+   proximity/light across suspend (tmd3702, stk3338), mobile data after suspend (IPA), camera, video playback after
+   seeking, brightness off/on, calls (MT setup), cell broadcast, GNSS, USB connect and adb.
+6. Restore the diagnostic recovery from the backup (fastboot), and run one keep-data update to show the old
+   maintenance path still works.
+
 ## GitHub reports reviewed — 27 Oct 2026
 
 [Issue review](github-issues-20261027.md): Windows11 installation success is now

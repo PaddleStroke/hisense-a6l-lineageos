@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # A6L RELEASE board flags (release-prep, 27 Sep 2026). Included from BoardConfig.mk only with A6L_RELEASE=1.
-# UNTESTED (no build was run): first release build = `A6L_RELEASE=1 bash tools/rom-v2-pipeline.sh <tag> prep build boot`
-# with the build phase running `m target-files-package otatools` (pipeline A6L_RELEASE branch).
+# UNTESTED (no build was run): first release build = `A6L_TAG=<tag> bash tools/release/build-release.sh all` (20 Nov 2026;
+# pipeline prep + build with A6L_RELEASE=1 A6L_KERNEL=installed, `m ... target-files-package otatools`, sign, ota, images).
 #
 # Boot chain facts (docs/flash-20260924.md 1): A-only, fixed GPT, no super; ABL = Qualcomm LinuxLoader, boot header v1,
 # Image.gz + appended DTB, vbmeta flags=2 + unlocked -> AVB result 5 accepted, nothing is verified. Normal boot reads the
 # dtbo PARTITION; the recovery path uses the recovery_dtbo embedded in recovery.img (as the V74 diagnostic recovery).
 
-# --- kernel for the build-made boot/recovery images: the proven V67 Image + V75 DTB (Image.gz-dtb staged by
-# tools/release/stage-release-prebuilts.sh from the pipeline's boot-<tag> output). The ROM's real boot.img stays the
-# tools/Prepare-RomV2Boot.py one (injected into the target-files by tools/release/sign-a6l-release.sh).
+# --- kernel for the build-made boot/recovery images: Image.gz-dtb staged by tools/release/stage-release-prebuilts.sh for
+# the pipeline's A6L_KERNEL (20 Nov 2026: tools/release/build-release.sh uses A6L_KERNEL=installed = Image 884deae2 + DTB
+# db567625, the kernel of boot ed338859 on the phone; its recovery modules are ABI-checked against that kernel). Only the
+# RECOVERY image uses it. The build-made boot.img (generic ramdisk without sdhci-msm) is never shipped: the OTA and the
+# images carry the A6L boot (tools/Prepare-RomV2Boot.py / boot ed338859), injected by tools/release/make-ota-from-signed.sh.
 TARGET_NO_KERNEL := false
 TARGET_PREBUILT_KERNEL := device/hisense/a6l/rom/release/prebuilt/Image.gz-dtb
 TARGET_FORCE_PREBUILT_KERNEL := true
@@ -36,7 +38,11 @@ BOARD_PREBUILT_DTBOIMAGE := device/hisense/a6l/rom/release/prebuilt/dtbo.img
 TARGET_RECOVERY_FSTAB := device/hisense/a6l/rom/release/recovery/recovery.fstab
 TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
 TARGET_USERIMAGES_USE_EXT4 := true
-# eMMC (sdhci-msm is a module in V67), splash-framebuffer display for minui (a6l_simplefb -> simpledrm), touch
+# eMMC (sdhci-msm is a module), splash-framebuffer display for minui (a6l_simplefb -> simpledrm), touch (edt-ft5x06).
+# Empty if the release prebuilts were not staged: tools/release/build-release.sh refuses a target-files whose recovery
+# ramdisk has no sdhci-msm.ko (a recovery without it cannot see the eMMC).
+# The ROM does NOT write this recovery by itself: /vendor/etc/recovery.img is flashed by vendor_flash_recovery only when
+# persist.vendor.recovery_update=true (Updater preference "Update recovery", off by default). First install: fastboot.
 BOARD_RECOVERY_KERNEL_MODULES := $(wildcard device/hisense/a6l/rom/release/prebuilt/recovery-modules/*.ko)
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := $(BOARD_RECOVERY_KERNEL_MODULES)
 

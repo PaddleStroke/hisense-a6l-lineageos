@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# A6L OTA-capable release build (review 20 Nov 2026). Derived from the proven recipe of the 13 Oct user build
+# (firmware/extracted/user-build-20261012/build-user.sh: same environment, guards and signing) with A6L_RELEASE=1 (Lineage
+# recovery, non-A/B OTA, Updater feed) and A6L_KERNEL=installed (the kernel and modules on the phone: boot ed338859).
+# NOT RUN YET: no A6L_RELEASE=1 build exists and its recovery has never booted on the phone. Runs in WSL as a6l.
+#
+#   usage:  A6L_TAG=<tag> build-release.sh <phase>...     phases run in the order given; A6L_TAG is the same for all
+#     check   preconditions only, writes NOTHING: keys present, installed kernel inputs, disk + C:/vhdx headroom, no build
+#     prep    tools/rom-v2-pipeline.sh <tag> prep (sync, stage installed modules, DT, release prebuilts, SELinux prep)
+#     build   tools/rom-v2-pipeline.sh <tag> build (user, OUT_DIR=out-user: m systemimage vendorimage target-files-package
+#             otatools), then checks the unsigned target-files for a non-A/B release                    (~1-7 h, see docs)
+#     sign    sign_target_files_apks with the release keys (as build-user.sh) + the Lineage extra recovery key mapped to
+#             releasekey; check_target_files_signatures; release-keys/user; otacerts = release certificate only
+#     ota     tools/release/make-ota-from-signed.sh with the INSTALLED boot image ed338859 (proven on the phone)
+#     images  fastboot-ready boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS
+#     all     = check prep build sign ota images
+#   e.g.  wsl -u a6l -e env A6L_TAG=rel1 bash /mnt/c/Users/Pierre/Desktop/A6L/tools/release/build-release.sh check
+# Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE.
+# It never prints, copies or hashes private key material (it only tests that the key files exist).
+set -euo pipefail
+
+R=$(cd "$(dirname "$0")/../.." && pwd)
+L=${A6L_TREE:-/home/a6l/android/a6l-lineage24}
+OUTREL=${A6L_OUT_DIR:-out-user}                  # relative to $L; NEVER "out" (userdebug intermediates)
+O=$L/$OUTREL; P=$O/target/product/a6l; HOSTOUT=$O/host/linux-x86
+K=${A6L_KEYDIR:-/home/a6l/.android-certs}
+TAG=${A6L_TAG:-}
+W=${A6L_WORK:-/home/a6l/release-build}/$TAG     # big artifacts (WSL side)
+RD=$R/firmware/extracted/release-$TAG            # small receipts/logs (repo side, gitignored)
+VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
+BOOT_INST=$VMA/boot.img; BOOT_INST_SHA=ed33885970bafa8122a57361056aa797a28ea38ca1447c69e4e893eae55ce524
+DTBO_INST_SHA=6925112258af276ad2d16757df054bbc6e98148b5273f0a214e7d8ddd5044e7e
+SDHCI_SHA=f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8
+MESA=$R/firmware/extracted/mesa-backport-r6g-20261002
+VHDX_DEFAULT='/mnt/c/Users/Pierre/AppData/Local/wsl/{e72bde1f-8a6e-4af6-bc9e-6f14af93c1df}/ext4.vhdx'   # Ubuntu-24.04 BasePath
+VHDX=${A6L_VHDX:-$VHDX_DEFAULT}; VHDX_MAX_GIB=${A6L_VHDX_MAX_GIB:-1024}; GIB=$((1024 * 1024 * 1024))
+
+die() { echo "A6L_RELEASE_BUILD REFUSED: $*" >&2; exit 1; }
+log() { echo "[$(date -u +%FT%TZ)] $*"; }
+usage() { sed -n '2,22p' "$0"; exit 2; }
+
+# ---- shared guards (as build-user.sh) -----------------------------------------------------------------------------
+need_gib() { case $1 in build) echo "${A6L_MIN_FREE_GIB:-185}";; sign) echo 40;; ota) echo 15;; images) echo 10;; prep) echo 10;; *) echo 0;; esac; }
+check_disk() {
+  local need avail cfree vsz head grow
+  need=$(need_gib "$1"); avail=$(( $(df -B1 --output=avail "$L" | tail -1) / GIB ))
+  [ "$avail" -ge "$need" ] || die "phase $1 needs $need GiB free on the WSL filesystem, only $avail GiB"
+  if [ -e "$VHDX" ]; then
+    cfree=$(( $(df -B1 --output=avail /mnt/c | tail -1) / GIB )); vsz=$(( $(stat -c %s "$VHDX") / GIB ))
+    head=$(( VHDX_MAX_GIB - vsz )); [ $head -lt 0 ] && head=0; grow=$need; [ $head -lt $grow ] && grow=$head
+    log "disk: WSL avail ${avail} GiB (need $need), C: free ${cfree} GiB, ext4.vhdx ${vsz}/${VHDX_MAX_GIB} GiB -> worst-case growth ${grow} GiB"
+    if [ $((cfree - grow)) -lt 8 ]; then
+      [ "${A6L_ACCEPT_VHDX_RISK:-0}" = 1 ] && log "WARNING: C: may fill up (A6L_ACCEPT_VHDX_RISK=1 given)" ||
+        die "C: has ${cfree} GiB free but the vhdx may grow by ${grow} GiB (user-build-20261012/README.md 6.3), or A6L_ACCEPT_VHDX_RISK=1"
+    fi
+  else
+    log "disk: WSL avail ${avail} GiB (need $need); vhdx not found at $VHDX, C: headroom NOT checked"
+    [ "${A6L_ACCEPT_VHDX_RISK:-0}" = 1 ] || die "cannot check the vhdx/C: headroom (A6L_VHDX), or A6L_ACCEPT_VHDX_RISK=1"
+  fi
+}
+no_build_running() { local n; for n in ninja soong_ui soong_build; do ! pgrep -x $n > /dev/null || die "$n is running"; done
+  ! pgrep -f 'rom-v2-pipeline.sh' > /dev/null || die "a rom-v2 pipeline is running"; }
+as_user() { [ "$(id -un)" = "$1" ] || die "phase $2 must run as $1 (wsl -u $1); now $(id -un)"; }
+sha_is() { [ -f "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$2" ]; }
+signed_tf() { echo "$W/signed-target_files.zip"; }
+# The proven build environment (build-user.sh) + release: A6L_RELEASE=1, the installed kernel, enforcing cmdline.
+# A6L_MSM_PAYLOAD is NOT set: it is an r5-kernel module (the stage refuses it); the installed msm.ko already carries the
+# GPU CP-reset fix (installed-modules-ed338859.sha256). A6L_KERNEL_IMAGE is r5-only.
+release_env() {
+  export A6L_RELEASE=1 A6L_KERNEL=installed A6L_SEPOLICY_ROM=1 A6L_SELINUX_PREP=1 A6L_SELINUX=enforcing
+  export A6L_MESA_PAYLOAD=$MESA A6L_SOONG_GOMEMLIMIT=36GiB A6L_HIGHMEM=2 A6L_NINJA=ninja A6L_J=${A6L_JOBS:-8}
+  export OUT_DIR=$OUTREL BUILD_USERNAME=a6l BUILD_HOSTNAME=a6l A6L_VARIANT=user
+  unset A6L_DEBUG_ADBKEY A6L_FSTAB A6L_KERNEL_IMAGE A6L_MSM_PAYLOAD A6L_MSM_SHA256 A6L_AUDIO_SET A6L_BUILD_TARGETS
+}
+
+# ---- phase: check (no writes) ---------------------------------------------------------------------------------------
+phase_check() {
+  no_build_running
+  [ "$O" != "$L/out" ] || die "OUT_DIR must not be out/ (userdebug intermediates)"
+  [ -d "$L/build/make" ] || die "no Lineage tree at $L"
+  [ -d "$K" ] && [ "$(stat -c %a "$K")" = 700 ] || die "$K missing or not chmod 700"
+  local c; for c in releasekey platform shared media networkstack sdk_sandbox bluetooth nfc; do
+    [ -s "$K/$c.pk8" ] && [ -s "$K/$c.x509.pem" ] || die "missing key $K/$c.{pk8,x509.pem}"; done
+  # installed kernel inputs (boot ed338859): Image, export ABI, first-stage module, module set, the boot image itself
+  sha_is "$VMA/out/arch/arm64/boot/Image" 884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc || die "installed Image 884deae2 missing ($VMA/out)"
+  sha_is "$VMA/out/Module.symvers" b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 || die "installed Module.symvers b572ea92 missing"
+  sha_is "$VMA/modules/sdhci-msm.ko" $SDHCI_SHA || die "installed first-stage sdhci-msm.ko f50042c3 missing"
+  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "installed boot image ed338859 missing ($BOOT_INST)"
+  [ -f "$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256" ] || die "installed module manifest missing"
+  ( cd "$MESA" && sha256sum -c --quiet SHA256SUMS ) || die "Mesa payload $MESA differs from its SHA256SUMS"
+  grep -q '^    lineage.updater.uri=https://raw.githubusercontent.com/' "$R/device/hisense/a6l/rom/release/release.mk" ||
+    die "rom/release/release.mk has no raw.githubusercontent.com updater URI"
+  [ -f "$R/device/hisense/a6l/rom/release/recovery/recovery.fstab" ] && grep -q '^/dev/block/by-name/cache ' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom" ||
+    die "recovery.fstab or the ROM /cache mount missing"
+  [ -s "$R/updater/a6l.json" ] || die "updater/a6l.json missing"
+  local t; for t in python3 unzip fdtget cpp flock; do command -v $t > /dev/null || die "missing host tool $t"; done
+  [ -e /home/a6l/venv-abl/bin/python ] || log "note: /home/a6l/venv-abl missing (only the pipeline boot phase uses it)"
+  [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || die "A6L_TAG must be set (letters, digits, . _ -), the same for every phase"
+  [ ! -e "$W/signed-target_files.zip" ] || log "note: $W already holds a signed target-files (a new build phase replaces it)"
+  check_disk "${NEXT_PHASE:-build}"
+  log "A6L_RELEASE_BUILD CHECK PASS (tag $TAG, tree $L, OUT_DIR $OUTREL, work $W)"
+}
+
+# ---- phase: prep ------------------------------------------------------------------------------------------------------
+phase_prep() {
+  as_user a6l prep; no_build_running; check_disk prep; mkdir -p "$W" "$RD"
+  ( release_env; bash "$R/tools/rom-v2-pipeline.sh" "$TAG" prep ) > "$W/prep.log" 2>&1 || {
+    tail -30 "$W/prep.log"; cp "$W/prep.log" "$RD/prep-failed.log"; die "pipeline prep failed ($W/prep.log)"; }
+  grep -q PREP_DONE "$W/prep.log" || die "pipeline prep did not finish"
+  grep -q 'INSTALLED-SET PASS' "$W/prep.log" "/home/a6l/rom-v2/stage-$TAG.log" 2>/dev/null || die "installed module set not confirmed by the stage"
+  local D=$L/device/hisense/a6l RP=$L/device/hisense/a6l/rom/release/prebuilt
+  # = the build-user.sh tree checks + the release prebuilts this build needs
+  [ -f $D/rom/selinux/.prep-applied ] || die "rom/selinux/.prep-applied missing after prep"
+  [ -f $D/rom/user/user.mk ] && [ -f $D/rom/user/init.a6l.gpu-pm.rc ] || die "rom/user/ missing in the tree"
+  grep -q '^ifeq ($(TARGET_BUILD_VARIANT),user)$' $D/rom/debug/adbkey.mk || die "rom/debug/adbkey.mk has no variant gate in the tree"
+  [ -f $D/rom/sepolicy/vendor/a6l_reboot_guard.te ] || die "a6l_reboot_guard.te missing in the tree"
+  local f; for f in BoardConfig-release.mk release.mk recovery/recovery.fstab recovery/init.recovery.qcom.rc; do
+    cmp -s <(tr -d '\r' < "$R/device/hisense/a6l/rom/release/$f") <(tr -d '\r' < $D/rom/release/$f) ||
+      die "tree rom/release/$f differs from the repository"; done
+  sha_is $RP/Image.gz-dtb acc24a2ea77203d76272e13972138c16749d68ef666913ad3d81bb1d9251c41c ||
+    die "release Image.gz-dtb is not the installed kernel + DTB (= the kernel blob of boot ed338859)"
+  sha_is $RP/recovery-modules/sdhci-msm.ko $SDHCI_SHA || die "recovery sdhci-msm.ko is not the installed one"
+  grep -q STAGE_RELEASE_PASS "/home/a6l/rom-v2/stage-release-$TAG.log" || die "release prebuilts not staged"
+  diff -rq --exclude=prebuilt --exclude='*.orig' --exclude='*.rej' --exclude=__pycache__ "$R/device/hisense/a6l" "$D" > "$RD/device-tree-diff.txt" 2>&1 || true
+  log "tree: $(grep -c . "$RD/device-tree-diff.txt") workspace/tree difference line(s) in $RD/device-tree-diff.txt"
+  log "A6L_RELEASE_BUILD PREP PASS"
+}
+
+# ---- phase: build -----------------------------------------------------------------------------------------------------
+phase_build() {
+  as_user a6l build; no_build_running; check_disk build; mkdir -p "$W" "$RD"
+  local t0; t0=$(date +%s)
+  log "build: OUT_DIR=$OUTREL user, pipeline build (log $W/build.log)"
+  ( release_env; bash "$R/tools/rom-v2-pipeline.sh" "$TAG" build ) > "$W/build.log" 2>&1 || {
+    tail -40 "$W/build.log"; cp "$W/build.log" "$RD/build-failed.log"; die "build failed ($W/build.log)"; }
+  grep -q BUILD_DONE "$W/build.log" || die "pipeline build did not finish"
+  local tf; tf=$(ls -t "$P"/obj/PACKAGING/target_files_intermediates/lineage_gsi_a6l-target_files*.zip 2>/dev/null | head -1 || true)
+  [ -n "$tf" ] && [ -s "$tf" ] || die "no target-files zip under $P/obj/PACKAGING/target_files_intermediates"
+  [ "$tf" -nt "$W/prep.log" ] || die "target-files $tf is older than this tag's prep"
+  echo "$tf" > "$W/unsigned-target-files.path"
+  check_release_tf "$tf" unsigned
+  printf '{"phase":"build","passed":true,"minutes":%d,"target_files":"%s","out_dir":"%s"}\n' $(( ($(date +%s) - t0) / 60 )) "$tf" "$O" > "$RD/build-receipt.json"
+  log "A6L_RELEASE_BUILD BUILD PASS ($(( ($(date +%s) - t0) / 60 )) min) $tf"
+}
+check_release_tf() {   # check_release_tf <target-files> <label>: what a non-A/B release OTA needs (static, no keys)
+  # (outputs go through variables: `unzip | grep -q` under pipefail can fail on SIGPIPE although it matched)
+  local tf=$1 misc sprop vprop names
+  misc=$(unzip -p "$tf" META/misc_info.txt); sprop=$(unzip -p "$tf" SYSTEM/build.prop); vprop=$(unzip -p "$tf" VENDOR/build.prop)
+  names=$(unzip -Z1 "$tf")
+  grep -qx 'ro.build.type=user' <<< "$sprop" || die "$2 target-files is not a user build"
+  ! grep -qx 'ab_update=true' <<< "$misc" || die "$2 target-files is A/B (ab_update=true)"
+  ! grep -qx 'use_dynamic_partitions=true' <<< "$misc" || die "$2 target-files uses dynamic partitions (no super on the A6L)"
+  grep -qx 'full_recovery_image=true' <<< "$misc" || die "$2 target-files has no full_recovery_image=true"
+  ! grep -qx 'ro.build.ab_update=true' <<< "$vprop" || die "$2 vendor build.prop says ro.build.ab_update=true (the Updater would use update_engine)"
+  grep -qx 'RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko' <<< "$names" || die "$2 recovery ramdisk has no sdhci-msm.ko (no eMMC in recovery)"
+  [ "$(unzip -p "$tf" RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko | sha256sum | cut -c1-64)" = $SDHCI_SHA ] || die "$2 recovery sdhci-msm.ko is not the installed-kernel build"
+  grep -qx 'VENDOR/etc/recovery.img' <<< "$names" || die "$2 target-files has no VENDOR/etc/recovery.img (full recovery for install-recovery.sh)"
+  log "$2 target-files: user, non-A/B, no dynamic partitions, full recovery image, recovery eMMC module present"
+}
+
+# ---- phase: sign (= build-user.sh sign + Lineage extra recovery key -> releasekey + otacerts check) ---------------------
+phase_sign() {
+  as_user a6l sign; no_build_running; check_disk sign; mkdir -p "$RD"
+  local tf; tf=$(cat "$W/unsigned-target-files.path")
+  [ -x "$HOSTOUT/bin/sign_target_files_apks" ] || die "otatools not built ($HOSTOUT/bin/sign_target_files_apks)"
+  local ARGS=() apk n name base missing=0
+  for apk in AdServicesApk FederatedCompute HalfSheetUX HealthConnectBackupRestore HealthConnectController OsuLogin \
+             SafetyCenterResources ServiceConnectivityResources ServiceUwbResources ServiceWifiResources \
+             TelecomServiceResources TelecomUi WebAppService WifiDialog com.android.appsearch.apk; do
+    n=$apk; case $n in *.apk) ;; *) n=$n.apk;; esac; ARGS+=(--extra_apks "$n=$K/releasekey"); done
+  while read -r name; do
+    base=${name%.apex}; base=${base%.capex}
+    if [ -s "$K/$base.pk8" ] && [ -s "$K/$base.x509.pem" ] && [ -s "$K/$base.pem" ]; then
+      ARGS+=(--extra_apks "$name=$K/$base" --extra_apex_payload_key "$name=$K/$base.pem")
+    else echo "MISSING release key for APEX $name"; missing=1; fi
+  done < <(unzip -p "$tf" META/apexkeys.txt | grep -v 'private_key="PRESIGNED"' | sed -n 's/^name="\([^"]*\)".*/\1/p')
+  [ $missing = 0 ] || die "APEX keys missing: Pierre decides (gen-release-keys.sh A6L_KEYS_ADD_MISSING=1 --apex-from <tf>)"
+  # PRODUCT_EXTRA_RECOVERY_KEYS (vendor/lineage) adds the LineageOS key to the recovery otacerts; map it to our releasekey so
+  # the recovery accepts packages signed with the release key only.
+  ARGS+=(-k "vendor/lineage/build/target/product/security/lineage=$K/releasekey")
+  if unzip -l "$tf" | grep -qE "BOOT/RAMDISK/(first_stage_ramdisk/)?force_debuggable"; then die "force_debuggable in the boot ramdisk"; fi
+  ARGS+=(--allow_gsi_debug_sepolicy)
+  rm -rf "$W/tmp"; mkdir -p "$W/tmp"; rm -f "$(signed_tf)"
+  log "sign: ${#ARGS[@]} key arguments (log $W/sign.log)"
+  ( cd "$L"; export TMPDIR=$W/tmp PATH=$HOSTOUT/bin:$PATH
+    sign_target_files_apks -p "$HOSTOUT" -o -d "$K" "${ARGS[@]}" "$tf" "$(signed_tf)" ) > "$W/sign.log" 2>&1 || {
+      tail -30 "$W/sign.log"; die "sign_target_files_apks failed ($W/sign.log)"; }
+  rm -rf "$W/tmp"
+  local S; S=$(signed_tf)
+  ( cd "$L"; export PATH=$HOSTOUT/bin:$PATH; check_target_files_signatures "$S" ) > "$W/check-sigs.txt" 2>&1 ||
+    die "check_target_files_signatures failed ($W/check-sigs.txt)"
+  local bad; bad=$(awk '/^[^ ].*:$/ { t = ($0 ~ /testkey|security\/(platform|shared|media|networkstack|sdk_sandbox|bluetooth|nfc)/) } t && /^  /' \
+    "$W/check-sigs.txt" | grep -vc 'com.android.apex.cts.shim.apex' || true)
+  unzip -p "$S" SYSTEM/build.prop > "$W/system-build.prop"
+  grep -qx 'ro.build.tags=release-keys' "$W/system-build.prop" || die "ro.build.tags is not release-keys after signing"
+  grep -qx 'ro.build.type=user' "$W/system-build.prop" || die "ro.build.type is not user"
+  [ "$bad" = 0 ] || die "installed APK/APEX still test-signed: $bad (see $W/check-sigs.txt)"
+  # PUBLIC certificates only: platform seinfo signer and every otacerts.zip entry must be the release certificates
+  unzip -p "$S" SYSTEM/etc/selinux/plat_mac_permissions.xml > "$W/plat_mac_permissions.xml"
+  python3 -I - "$S" "$W/plat_mac_permissions.xml" "$K/platform.x509.pem" "$K/releasekey.x509.pem" \
+      "$L/build/make/target/product/security/platform.x509.pem" <<'PY' || die "release certificate check failed (see above)"
+import base64, io, sys, zipfile
+import xml.etree.ElementTree as ET
+der = lambda t: base64.b64decode(''.join(l for l in t.splitlines() if l and not l.startswith('-----')))
+tf, mac, plat, rel, tst = sys.argv[1:6]
+plat, rel, tst = (der(open(p).read()) for p in (plat, rel, tst))
+sig = [bytes.fromhex(s.get('signature')) for s in ET.parse(mac).getroot().iter('signer')
+       if any(i.get('value') == 'platform' for i in s.iter('seinfo'))]
+ok = bool(sig) and sig[0] == plat and plat != tst
+print('platform signer:', 'release' if ok else 'NOT release')
+with zipfile.ZipFile(tf) as z:
+    names = [n for n in z.namelist() if n.endswith('/otacerts.zip')]
+    if not any(n.startswith('RECOVERY/') for n in names):
+        print('no RECOVERY/.../otacerts.zip'); ok = False
+    for n in names:
+        with zipfile.ZipFile(io.BytesIO(z.read(n))) as oz:
+            certs = {der(oz.read(m).decode()) for m in oz.namelist()}
+        good = certs == {rel}
+        print(f'{n}: {len(certs)} certificate(s), {"release only" if good else "NOT release only"}'); ok &= good
+sys.exit(0 if ok else 1)
+PY
+  check_release_tf "$S" signed
+  grep -E '^ro\.(build\.(fingerprint|type|tags|user|host|version\.incremental|date\.utc)|system\.build\.fingerprint)=' "$W/system-build.prop" > "$RD/signed-build-props.txt" || true
+  printf '{"phase":"sign","passed":true,"not_release_signed":%s,"platform_cert":"release","otacerts":"release"}\n' "$bad" > "$RD/sign-receipt.json"
+  log "A6L_RELEASE_BUILD SIGN PASS $S"
+}
+
+# ---- phase: ota ---------------------------------------------------------------------------------------------------------
+phase_ota() {
+  as_user a6l ota; check_disk ota
+  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "installed boot image ed338859 missing"
+  cp "$BOOT_INST" "$W/boot.img"
+  rm -rf "$W/ota"
+  A6L_TREE=$L A6L_OUT_DIR=$OUTREL A6L_KEYDIR=$K A6L_RELEASE_TAG=$TAG \
+    bash "$R/tools/release/make-ota-from-signed.sh" "$(signed_tf)" "$W/boot.img" "$W/ota" || die "make-ota-from-signed.sh failed"
+  cp "$W/ota/"*.sha256sum "$W/ota/a6l.json" "$RD/"
+  log "A6L_RELEASE_BUILD OTA PASS $W/ota (publish: tools/release/publish-ota.sh $W/ota <release-tag> --check)"
+}
+
+# ---- phase: images (what a first install by fastboot flashes) ------------------------------------------------------------
+phase_images() {
+  as_user a6l images; check_disk images
+  local S n I=$W/images; S=$(signed_tf); [ -s "$S" ] || die "no signed target-files ($S)"
+  rm -rf "$I"; mkdir -p "$I"
+  for n in system vendor; do
+    unzip -p "$S" IMAGES/$n.img > "$I/$n.img"
+    [ "$(head -c 4 "$I/$n.img" | od -An -tx1 | tr -d ' ')" != 3aff26ed ] || die "$n.img is sparse (board says TARGET_USERIMAGES_SPARSE_EROFS_DISABLED)"
+    python3 -I - "$I/$n.img" "$I/$n.erofs" <<'PY'
+import struct, sys
+src, dst = sys.argv[1:3]
+with open(src, 'rb') as f:
+    f.seek(1024); sb = f.read(128)
+    assert sb[:4] == bytes.fromhex('e2e1f5e0'), 'not erofs'
+    size = struct.unpack_from('<I', sb, 36)[0] << sb[12]
+    f.seek(0)
+    with open(dst, 'wb') as o:
+        left = size
+        while left:
+            b = f.read(min(left, 1 << 22)); assert b, 'short image'
+            o.write(b); left -= len(b)
+PY
+    rm -f "$I/$n.img"
+  done
+  cp "$BOOT_INST" "$I/boot.img"; sha_is "$I/boot.img" $BOOT_INST_SHA || die "boot copy differs"
+  unzip -p "$S" IMAGES/recovery.img > "$I/recovery.img"
+  [ "$(stat -c %s "$I/recovery.img")" -le 67108864 ] || die "recovery.img larger than the 64 MiB recovery partition"
+  # dtbo: the build's prebuilt table (V74 recovery-dtbo.img) padded to the 8 MiB partition = the installed dtbo 69251122
+  unzip -p "$S" IMAGES/dtbo.img > "$I/dtbo.img"; truncate -s 8388608 "$I/dtbo.img"
+  sha_is "$I/dtbo.img" $DTBO_INST_SHA || die "dtbo.img (padded) is not the installed dtbo 69251122"
+  ( cd "$I" && sha256sum boot.img dtbo.img recovery.img system.erofs vendor.erofs > SHA256SUMS )
+  cp "$I/SHA256SUMS" "$RD/images-SHA256SUMS"
+  log "A6L_RELEASE_BUILD IMAGES PASS $I"; cat "$I/SHA256SUMS"
+}
+
+[ $# -ge 1 ] || usage
+phases=("$@"); [ "$1" = all ] && phases=(check prep build sign ota images)
+for ph in "${phases[@]}"; do case $ph in check|prep|build|sign|ota|images) ;; *) die "unknown phase $ph";; esac; done
+[[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || die "A6L_TAG must be set (letters, digits, . _ -), the same for every phase"
+for i in "${!phases[@]}"; do
+  ph=${phases[$i]}; NEXT_PHASE=${phases[$((i + 1))]:-}
+  [ "$ph" = check ] && NEXT_PHASE=${NEXT_PHASE:-build}
+  case $ph in
+    check) phase_check ;; prep) phase_prep ;; build) phase_build ;; sign) phase_sign ;; ota) phase_ota ;; images) phase_images ;;
+  esac
+done
