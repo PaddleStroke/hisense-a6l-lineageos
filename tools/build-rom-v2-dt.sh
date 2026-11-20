@@ -36,7 +36,31 @@ done
 #  - image marker (controls marker stays v71 so the attended bundles keep accepting this kernel)
 fdtput -t s $OUT/cur.dtb /chosen hisense,a6l-image rom-v2
 fdtput -t s $OUT/cur.dtb /chosen hisense,a6l-dt v75
+# review 20 Nov 2026: the INSTALLED DTB (boot ed338859 = boot 9f96cd55 / 10affa76 / 2a1b8a8f, DTB db567625, built by
+# firmware/extracted/cpufreq-20261007/tools/build-cci-boot.py) is this DTB + three overlays applied after the image
+# markers, in this order, + the cpufreq marker. Without them the ROM DTB had no CPRh/OSM cpufreq nodes, no Venus CX vote
+# and no thermal cooling maps (a6l_cpr3/a6l_cpufreq_osm/venus would not bind). Reproduced byte-exact on 20 Nov 2026.
+X=$R/firmware/extracted
+EXTRA="$X/venus-impl-20261006/dt/venus-cx-vote.dtso:1c6bc52cf4f10c2e $X/cpufreq-20261007/dt/a6l-cpufreq-osm.dtso:07b3dddf59d8db84
+       $KD/a6l-thermal-cooling-v75.dtso:ba3d4b46e3b66e35"
+for e in $EXTRA; do
+  src=${e%:*}; want=${e##*:}; n=$(basename $src .dtso); tr -d '\r' < $src > $OUT/dtbo/$n.dtso
+  cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I $K/include -I $K/arch/arm64/boot/dts -I $K/scripts/dtc/include-prefixes \
+      $OUT/dtbo/$n.dtso -o $OUT/dtbo/$n.pp
+  $DTC -@ -q -I dts -O dtb -o $OUT/dtbo/$n.dtbo $OUT/dtbo/$n.pp
+  got=$(sha256sum < $OUT/dtbo/$n.dtbo | cut -c1-16)
+  [ "$got" = "$want" ] || [ -n "${A6L_DT_EXPECT:-}" ] || { echo "A6L_V75DT_OVERLAY_CHANGED $n $got (installed $want): set A6L_DT_EXPECT=<sha256> for a deliberate DT change"; exit 2; }
+  fdtoverlay -i $OUT/cur.dtb -o $OUT/next.dtb $OUT/dtbo/$n.dtbo || { echo "A6L_V75DT_MERGE_FAIL $n"; exit 2; }
+  mv $OUT/next.dtb $OUT/cur.dtb; echo "merged $n $got"
+done
+fdtput -t s $OUT/cur.dtb /chosen hisense,a6l-cpufreq osm-20261007
 mv $OUT/cur.dtb $OUT/rom-v2.dtb
+# Installed-DTB pin: audio4 must reproduce db567625 exactly; a deliberate change sets A6L_DT_EXPECT=<new sha256>.
+INSTALLED_DTB=db567625cfbc46bed01c10759e031b7c11c9dfb90007a0ed5281f62cb8aa2fda
+case "${A6L_AUDIO_SET:-audio4}" in audio4) want=${A6L_DT_EXPECT:-$INSTALLED_DTB};; *) want=${A6L_DT_EXPECT:-};; esac
+got=$(sha256sum < $OUT/rom-v2.dtb | cut -c1-64)
+if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "A6L_V75DT_PIN_FAIL rom-v2.dtb $got != $want"; exit 2; fi
+if [ -n "$want" ]; then echo "dtb pin: matches $want"; else echo "dtb pin: not pinned (A6L_AUDIO_SET=$A6L_AUDIO_SET)"; fi
 $DTC -q -I dtb -O dts -o $OUT/rom-v2.dts $OUT/rom-v2.dtb
 echo "== checks"
 python3 $R/tools/check-voice-dt-links.py $OUT/rom-v2.dtb 2>&1 | tail -4

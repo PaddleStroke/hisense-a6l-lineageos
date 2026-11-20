@@ -817,6 +817,15 @@ static int sns_set_ctrl(struct v4l2_ctrl *ctrl)
 					 1, min_t(s64, s->exposure->default_value, max));
 	}
 
+	/*
+	 * Derived from the mode by sns_set_pad_format(), no sensor register behind them. They must be accepted while
+	 * the sensor is runtime-active too: the control core only commits a new value when s_ctrl returns 0
+	 * (try_or_set_cluster), so the -EINVAL below left LINK_FREQ / PIXEL_RATE / HBLANK at the previous mode's values
+	 * after a mode change inside the autosuspend delay (CAMSS sizes its clocks from them).
+	 */
+	if (ctrl->id == V4L2_CID_LINK_FREQ || ctrl->id == V4L2_CID_PIXEL_RATE || ctrl->id == V4L2_CID_HBLANK)
+		return 0;
+
 	if (!pm_runtime_get_if_active(s->dev))
 		return 0;
 

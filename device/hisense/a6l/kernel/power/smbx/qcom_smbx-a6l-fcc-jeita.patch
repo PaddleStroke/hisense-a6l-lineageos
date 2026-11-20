@@ -1,6 +1,6 @@
 --- a/drivers/power/supply/qcom_smbx.c
 +++ b/drivers/power/supply/qcom_smbx.c
-@@ -385,6 +385,24 @@
+@@ -385,6 +385,30 @@
   * @usb_in_v_chan:	USB_IN voltage measurement channel
   * @chg_psy:		Charger power supply instance
   */
@@ -18,6 +18,12 @@
 +static bool jeita_hard = true;
 +module_param(jeita_hard, bool, 0444);
 +MODULE_PARM_DESC(jeita_hard, "A6L: enable the SMB2 JEITA hard limits (stop charging outside FG cold/hot)");
++static bool jeita_soft = true;
++module_param(jeita_soft, bool, 0444);
++MODULE_PARM_DESC(jeita_soft, "A6L: PMIC JEITA soft-limit FCC reduction in the FG cool/warm zones (0 = leave as booted)");
++#define JEITA_FVCOMP_CFG				0x91	/* msm-4.4 smb-reg.h JEITA_FVCOMP_CFG_REG (CHGR_BASE + 0x91) */
++#define JEITA_CCCOMP_CFG				0x92	/* msm-4.4 smb-reg.h JEITA_CCCOMP_CFG_REG (CHGR_BASE + 0x92) */
++#define A6L_JEITA_SOFT_FCC_UA				850000	/* stock qcom,cool-fcc-ua (warm-fcc-ua is 900000) */
 +#define A6L_FCC_MIN_UA					500000
 +#define A6L_FCC_MAX_UA					2400000
 +#define A6L_FV_MAX_UV					4400000
@@ -25,7 +31,7 @@
  struct smb_chip {
  	struct device *dev;
  	const char *name;
-@@ -994,6 +1012,12 @@
+@@ -994,6 +1018,12 @@
  		return dev_err_probe(chip->dev, rc,
  				     "Failed to init status change work\n");
  
@@ -38,7 +44,7 @@
  	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
  	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
  				FLOAT_VOLTAGE_SETTING_MASK, rc);
-@@ -1033,12 +1057,22 @@
+@@ -1033,12 +1063,56 @@
  	 * would expect this to be changed dynamically based on temperature
  	 * reporting.
  	 */
@@ -55,6 +61,40 @@
 +				jeita_hard ? JEITA_EN_HARDLIMIT_BIT : 0);
 +	if (rc < 0)
 +		return dev_err_probe(chip->dev, rc, "Couldn't write JEITA_EN_CFG\n");
++
++	/*
++	 * Review 20 Nov 2026: stock (qpnp-smb2 + fg-gen3) lets the PMIC reduce the charge current itself in the FG JEITA
++	 * soft zones (cool 0-10 C, warm 45-55 C on this phone), so it also holds while the phone sleeps on the charger;
++	 * a6l-chg-guard only acts while the CPU is awake. JEITA_CCCOMP = FCC reduction in 25 mA steps (msm-4.4
++	 * qpnp-smb2.c v1_params "jeita fcc reduction": reg JEITA_CCCOMP_CFG_REG, step 25000, max 4.5 A), applied when the
++	 * HOT/COLD_SL_CCC bits are set. One register serves both soft zones: FCC - comp = 0.85 A (stock cool-fcc; stock
++	 * warm-fcc is 0.9 A). The normal zone is untouched (full fcc_max_ua). The float compensation (JEITA_FVCOMP, stock
++	 * warm -0.3 V) is NOT programmed: its encoding is not in the reference driver, so the FCV bits and FVCOMP stay
++	 * as booted (logged below) and the guard keeps its warm 4.10 V hold.
++	 */
++	if (jeita_soft) {
++		unsigned int comp = fcc_max_ua > A6L_JEITA_SOFT_FCC_UA ? fcc_max_ua - A6L_JEITA_SOFT_FCC_UA : 0;
++
++		rc = regmap_write(chip->regmap, chip->base + JEITA_CCCOMP_CFG, comp / CURRENT_SCALE_FACTOR);
++		if (!rc)
++			rc = regmap_update_bits(chip->regmap, chip->base + JEITA_EN_CFG,
++						JEITA_EN_HOT_SL_CCC_BIT | JEITA_EN_COLD_SL_CCC_BIT,
++						JEITA_EN_HOT_SL_CCC_BIT | JEITA_EN_COLD_SL_CCC_BIT);
++		if (rc < 0)
++			return dev_err_probe(chip->dev, rc, "Couldn't write the JEITA soft-limit FCC reduction\n");
++	}
++	{
++		unsigned int en = 0, fvc = 0, ccc = 0;
++
++		regmap_read(chip->regmap, chip->base + JEITA_EN_CFG, &en);
++		regmap_read(chip->regmap, chip->base + JEITA_FVCOMP_CFG, &fvc);
++		regmap_read(chip->regmap, chip->base + JEITA_CCCOMP_CFG, &ccc);
++		dev_info(chip->dev,
++			 "A6L: JEITA_EN_CFG 0x%02x (hard %d, hot/cold SL FCC %d/%d, FV %d/%d), CCCOMP 0x%02x = -%u uA, FVCOMP 0x%02x (as booted)\n",
++			 en, !!(en & JEITA_EN_HARDLIMIT_BIT), !!(en & JEITA_EN_HOT_SL_CCC_BIT),
++			 !!(en & JEITA_EN_COLD_SL_CCC_BIT), !!(en & JEITA_EN_HOT_SL_FCV_BIT),
++			 !!(en & JEITA_EN_COLD_SL_FCV_BIT), ccc, ccc * CURRENT_SCALE_FACTOR, fvc);
++	}
 +	dev_info(chip->dev, "A6L: FCC %u uA, float %d uV, JEITA hard limit %s\n",
 +		 fcc_max_ua, chip->batt_info->voltage_max_design_uv,
 +		 jeita_hard ? "on" : "off");

@@ -35,7 +35,7 @@
  #include <linux/types.h>
  #include <linux/workqueue.h>
  
-@@ -403,6 +408,93 @@
+@@ -409,6 +414,93 @@
  #define A6L_FCC_MAX_UA					2400000
  #define A6L_FV_MAX_UV					4400000
  
@@ -129,7 +129,7 @@
  struct smb_chip {
  	struct device *dev;
  	const char *name;
-@@ -418,6 +510,33 @@
+@@ -424,6 +516,33 @@
  	struct iio_channel *usb_in_v_chan;
  
  	struct power_supply *chg_psy;
@@ -163,7 +163,7 @@
  };
  
  static enum power_supply_property smb_properties[] = {
-@@ -565,6 +684,682 @@
+@@ -571,6 +690,682 @@
  			    val_raw);
  }
  
@@ -846,7 +846,7 @@
  static void smb_status_change_work(struct work_struct *work)
  {
  	unsigned int charger_type, current_ua;
-@@ -575,8 +1370,11 @@
+@@ -581,8 +1376,11 @@
  	chip = container_of(work, struct smb_chip, status_change_work.work);
  
  	smb_get_prop_usb_online(chip, &usb_online);
@@ -859,7 +859,7 @@
  
  	for (count = 0; count < 3; count++) {
  		dev_dbg(chip->dev, "get charger type retry %d\n", count);
-@@ -606,6 +1404,10 @@
+@@ -612,6 +1410,10 @@
  		break;
  	case POWER_SUPPLY_USB_TYPE_DCP:
  		current_ua = chip->batt_info->constant_charge_current_max_ua;
@@ -870,7 +870,7 @@
  		break;
  	case POWER_SUPPLY_USB_TYPE_SDP:
  	default:
-@@ -613,8 +1415,14 @@
+@@ -619,8 +1421,14 @@
  		break;
  	}
  
@@ -886,7 +886,7 @@
  }
  
  static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
-@@ -714,11 +1522,39 @@
+@@ -720,11 +1528,39 @@
  	struct smb_chip *chip = power_supply_get_drvdata(psy);
  
  	switch (psp) {
@@ -931,7 +931,7 @@
  	default:
  		dev_err(chip->dev, "No setter for property: %d\n", psp);
  		return -EINVAL;
-@@ -759,6 +1595,10 @@
+@@ -765,6 +1601,10 @@
  	struct smb_chip *chip = data;
  
  	power_supply_changed(chip->chg_psy);
@@ -942,7 +942,7 @@
  
  	schedule_delayed_work(&chip->status_change_work,
  			      msecs_to_jiffies(1500));
-@@ -1012,6 +1852,17 @@
+@@ -1018,6 +1858,17 @@
  		return dev_err_probe(chip->dev, rc,
  				     "Failed to init status change work\n");
  
@@ -960,7 +960,7 @@
  	if (chip->batt_info->voltage_max_design_uv <= 0 ||
  	    chip->batt_info->voltage_max_design_uv > A6L_FV_MAX_UV) {
  		dev_warn(chip->dev, "A6L: float %d uV clamped to %d uV\n",
-@@ -1073,6 +1924,19 @@
+@@ -1113,6 +1964,19 @@
  		 fcc_max_ua, chip->batt_info->voltage_max_design_uv,
  		 jeita_hard ? "on" : "off");
  
@@ -980,7 +980,7 @@
  	/* Initialise charger state */
  	schedule_delayed_work(&chip->status_change_work, 0);
  
-@@ -1086,8 +1950,17 @@
+@@ -1126,8 +1990,17 @@
  };
  MODULE_DEVICE_TABLE(of, smb_match_id_table);
  

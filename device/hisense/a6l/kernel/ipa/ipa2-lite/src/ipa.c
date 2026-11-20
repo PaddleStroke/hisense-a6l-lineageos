@@ -181,6 +181,7 @@ struct ipa {
 
 struct ipa_ndev {
 	struct ipa_ep *rx, *tx;
+	bool opened;	/* A6L: ipa_ndev_open() succeeded and ipa_ndev_stop() has not run since */
 	struct napi_struct napi_rx;
 	struct napi_struct napi_tx[];
 };
@@ -1161,6 +1162,7 @@ static int ipa_ndev_open(struct net_device *ndev)
 	}
 
 	netif_start_queue(ndev);
+	ipa_ndev->opened = true;
 
 	return 0;
 
@@ -1176,6 +1178,14 @@ static int ipa_ndev_stop(struct net_device *ndev)
 	struct ipa *ipa = ipa_ndev->rx->ipa;
 
 	netif_stop_queue(ndev);
+
+	/*
+	 * A6L: a resume whose ipa_ndev_open() failed leaves the interface up for the stack but the pipes reset,
+	 * NAPI disabled and no PM reference: nothing to undo (a second napi_disable() would never return).
+	 */
+	if (!ipa_ndev->opened)
+		return 0;
+	ipa_ndev->opened = false;
 
 	iowrite32(0, ipa->mmio + REG_BAM_P_IRQ_EN(ipa_ndev->rx->id));
 
@@ -1197,10 +1207,22 @@ static void ipa_ndev_suspend_resume(struct net_device *ndev, bool resume)
 	if (!ndev || !netif_running(ndev))
 		return;
 
-	if (resume)
-		ipa_ndev_open(ndev);
-	else
+	if (!resume) {
 		ipa_ndev_stop(ndev);
+		return;
+	}
+
+	/*
+	 * A6L: the RX refill (GFP_ATOMIC) can fail at resume. The pipes then stay closed with the queue stopped
+	 * (ipa_ndev_stop() tolerates it) and the open is tried again at the next resume or by an ifdown/ifup.
+	 */
+	if (!((struct ipa_ndev *)netdev_priv(ndev))->opened) {
+		int ret = ipa_ndev_open(ndev);
+
+		if (ret)
+			netdev_err(ndev, "A6L_IPA resume: open failed (%d), no data until the next resume or ifdown/ifup\n",
+				   ret);
+	}
 }
 
 static netdev_tx_t ipa_ndev_start_xmit(struct sk_buff *skb,
@@ -1209,8 +1231,11 @@ static netdev_tx_t ipa_ndev_start_xmit(struct sk_buff *skb,
 	struct ipa_ndev *ipa_ndev = netdev_priv(ndev);
 	int ret;
 
-	if (skb->protocol != htons(ETH_P_MAP) || skb_linearize(skb) || !ipa_ndev->tx)
+	if (skb->protocol != htons(ETH_P_MAP) || skb_linearize(skb) || !ipa_ndev->tx) {
+		/* A6L: not handed to ipa_enqueue_skb() (which frees on its own errors): free it here */
+		dev_kfree_skb_any(skb);
 		goto drop_tx;
+	}
 
 	ret = ipa_enqueue_skb(skb, ndev, ipa_ndev->tx);
 	if (ret == -EBUSY)

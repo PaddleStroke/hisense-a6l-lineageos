@@ -107,14 +107,30 @@ case "$A6L_KERNEL" in
       for f in $BH2/r5/*.ko; do cp $f $P/lib/modules/$(basename $f); done   # bug hunt round2 kernel-drivers: r5 rebuilds (CRCs checked)
       cp $FC/r5/qcom_smbx.ko $P/lib/modules/qcom_smbx.ko       # fastcharge-rom: fcc-jeita + hvdcp built against out-a6l-rom-r5 (CRCs checked)
       echo "kernel r5: $(ls $P/lib/modules | wc -l) modules replaced by the r5 rebuilds";;
-  *) echo "A6L_KERNEL must be v67 or r5"; exit 2;;
+  # review 20 Nov 2026: A6L_KERNEL=installed stages EXACTLY the module set on the phone (boot ed338859 / Image 884deae2 =
+  # the CONFIG_ANON_VMA_NAME rebuild; vendor 4ddfbd57), recorded in device/hisense/a6l/kernel/rom-v2/
+  # installed-modules-ed338859.sha256. r5 modules (out-a6l-rom-r5 CRCs) are refused by that kernel, and the r5 set lacks
+  # the installed pmi8998_fg (bms-20261009) and tps65185 (latched-fault fix) builds. Every manifest entry is hash-checked.
+  installed) VERMAGIC="vermagic=7.2.3-a6l-probe+ SMP preempt mod_unload modversions aarch64"
+      INST_MAN=$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256
+      INST_MODS=${A6L_INSTALLED_MODULES:-/home/a6l/idn-vma-20261014/modules}   # vendor 0ed8fc4d set (vma-final-module-audit.json)
+      INST_TOUCH=$X/touch-charger-20261016/module/edt-ft5x06.ko                 # vendor 4ddfbd57 replaced only this one
+      rm -f $P/lib/modules/*.ko
+      grep -v '^#' $INST_MAN | while read -r sum n; do
+        src=$INST_MODS/$n; [ "$n" = edt-ft5x06.ko ] && src=$INST_TOUCH
+        printf '%s  %s\n' "$sum" "$src" | sha256sum -c --quiet - || { echo "INSTALLED MISMATCH $n ($src)"; exit 1; }
+        cp $src $P/lib/modules/$n
+      done
+      echo "kernel installed: $(ls $P/lib/modules | wc -l) modules = $(basename $INST_MAN)";;
+  *) echo "A6L_KERNEL must be v67, r5 or installed"; exit 2;;
 esac
 # These drivers have source fixes beyond the dated module sets. Build against
 # the selected kernel's existing objects and let modpost check its exports.
 runtime=$STAGE_TMP/runtime
 bash "$R/tools/build-rom-runtime-modules.sh" "$A6L_KERNEL" "$runtime"
 (cd "$runtime" && sha256sum -c --quiet SHA256SUMS)
-for name in qcom_smbx edt-ft5x06 stk3338_a6l; do setko "$runtime/$name.ko"; done
+RUNTIME_NAMES=$(awk '{print $2}' "$runtime/SHA256SUMS")   # installed mode: + tmd3702 ipa2_lite mbhc imx576 osm (review fixes)
+for name in $RUNTIME_NAMES; do setko "$runtime/$name"; done
 # Optional reviewed MSM diagnostic module, rebuilt against the r5 kernel's
 # unchanged export CRCs. Retained kernel payloads are never overwritten.
 if [ -n "${A6L_MSM_PAYLOAD:-}" ]; then
@@ -127,7 +143,7 @@ fi
 # r5 replacement (so the r5 set-size check above is unchanged): xt_quota2 (netd data limits/alerts) + uid_sys_stats (per-UID
 # cputime/io for BatteryStats/storaged), loaded by base.txt. dm-default-key (r5 only) is NOT staged (FBE+metadata trial).
 KG=$X/kernel-gaps-20260929; ( cd $KG && sha256sum -c --quiet SHA256SUMS ) || { echo "kernel-gaps SHA256SUMS mismatch"; exit 1; }
-for m in xt_quota2 uid_sys_stats; do cp $KG/$A6L_KERNEL/$m.ko $P/lib/modules/$m.ko; done
+[ "$A6L_KERNEL" = installed ] || for m in xt_quota2 uid_sys_stats; do cp $KG/$A6L_KERNEL/$m.ko $P/lib/modules/$m.ko; done   # installed: in the manifest
 # btcall (29 Sep 2026, docs/btcall-kernel-20260929.md): A6L_AUDIO_SET=series stages the q6voice SERIES audio set instead of audio4:
 # every staged sound/soc/qcom module rebuilt together from rom-v2/series incl. kvoice/a6l-btcall-incall-v75.patch (AFE pseudo ports,
 # q6cvs in-call record/music; tools/build-btcall-series-modules.sh, V67 + r5 builds, r5 import CRCs checked). Needs the matching DT
@@ -135,7 +151,8 @@ for m in xt_quota2 uid_sys_stats; do cp $KG/$A6L_KERNEL/$m.ko $P/lib/modules/$m.
 A6L_AUDIO_SET=${A6L_AUDIO_SET:-audio4}
 case "$A6L_AUDIO_SET" in
   audio4) ;;
-  series) BT=$X/btcall-20260929; ( cd $BT && sha256sum -c --quiet SHA256SUMS ) || { echo "btcall SHA256SUMS mismatch"; exit 1; }
+  series) [ "$A6L_KERNEL" != installed ] || { echo "A6L_AUDIO_SET=series has no build for the installed kernel"; exit 2; }
+    BT=$X/btcall-20260929; ( cd $BT && sha256sum -c --quiet SHA256SUMS ) || { echo "btcall SHA256SUMS mismatch"; exit 1; }
     for f in $BT/$A6L_KERNEL/*.ko; do n=$(basename $f); [ -e $P/lib/modules/$n ] || { echo "SERIES $n is not in the staged set"; exit 1; }; setko $f; done
     echo "audio set: series ($(ls $BT/$A6L_KERNEL | wc -l) modules, $BT/$A6L_KERNEL)";;
   *) echo "A6L_AUDIO_SET must be audio4 or series"; exit 2;;
@@ -144,7 +161,7 @@ esac
 # out-of-tree W=1 against each kernel; r5 import CRCs checked), loaded by base.txt; binds the rom-v2 DT watchdog@17817000. Inert
 # until watchdogd opens /dev/watchdog (init.a6l-watchdog.rc, opt-in persist.vendor.a6l.watchdog=1). QEMU-tested, not phone-tested.
 WG=$X/wdt-20260929; ( cd $WG && sha256sum -c --quiet SHA256SUMS ) || { echo "wdt SHA256SUMS mismatch"; exit 1; }
-cp $WG/$A6L_KERNEL/qcom-wdt.ko $P/lib/modules/qcom-wdt.ko
+[ "$A6L_KERNEL" = installed ] || cp $WG/$A6L_KERNEL/qcom-wdt.ko $P/lib/modules/qcom-wdt.ko   # installed: in the manifest
 # venus-impl (6 Oct 2026, firmware/extracted/venus-impl-20261006): Venus video codec modules for the r5 kernel only
 # (stagec: venus-core/enc/dec = hfi3 prod SDM660 fixes built against out-a6l-rom-r5; v4l2-mem2mem/videobuf2-dma-contig =
 # out-a6l-rom-r5/modinst; every import CRC checked vs Module.symvers; Stage B passed 7 Oct 2026 with these sources),
@@ -178,8 +195,21 @@ if [ "$A6L_KERNEL" = r5 ]; then
     setko "$CPUFREQ/$name.ko"
   done
 fi
+# Installed-set pin (review 20 Nov 2026): every staged module is the recorded installed binary, or a deliberate rebuild
+# from tools/build-rom-runtime-modules.sh (OVERRIDE lines in conflicts.txt); nothing missing, nothing extra.
+if [ "$A6L_KERNEL" = installed ]; then
+  bad=0
+  while read -r sum n; do
+    case " $(echo $RUNTIME_NAMES) " in *" $n "*) echo "INSTALLED-SET rebuilt $n $(sha256sum < $P/lib/modules/$n | cut -c1-16) (installed ${sum:0:16})"; continue;; esac
+    [ -e $P/lib/modules/$n ] || { echo "INSTALLED-SET missing $n"; bad=1; continue; }
+    [ "$(sha256sum < $P/lib/modules/$n | cut -c1-64)" = "$sum" ] || { echo "INSTALLED-SET hash mismatch $n"; bad=1; }
+  done < <(grep -v '^#' $INST_MAN)
+  for k in $P/lib/modules/*.ko; do grep -q "  $(basename $k)\$" $INST_MAN || { echo "INSTALLED-SET extra $(basename $k)"; bad=1; }; done
+  [ $bad = 0 ] || { echo "staged modules differ from $(basename $INST_MAN)"; exit 1; }
+  echo "INSTALLED-SET PASS: $(grep -vc '^#' $INST_MAN) modules, rebuilt on purpose: $(echo $RUNTIME_NAMES)"
+fi
 # --- module lists: every listed module must exist; dependency order across the boot sequence ---
-for l in $T/modules/*.txt; do [ "$A6L_KERNEL" != r5 ] && case "$(basename $l)" in video.txt|video-dec.txt|cpufreq.txt) true;; *) false;; esac && continue; cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
+for l in $T/modules/*.txt; do [ "$A6L_KERNEL" = v67 ] && case "$(basename $l)" in video.txt|video-dec.txt|cpufreq.txt) true;; *) false;; esac && continue; cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
 [ -e $P/lib/modules/q6routing-upstream.ko ]
 python3 - $P/lib/modules $T/modules <<'PY'
 import sys, os

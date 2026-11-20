@@ -104,7 +104,7 @@
  	btn_result = snd_soc_component_read(component, CDC_A_MBHC_RESULT_1) &
  				  CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK;
  
-@@ -1170,6 +1227,128 @@
+@@ -1170,6 +1227,132 @@
  	return IRQ_HANDLED;
  }
  
@@ -145,7 +145,7 @@
 +	struct snd_soc_component *component = priv->component;
 +	struct snd_soc_dapm_context *dapm;
 +	u32 rt = 0, res = 0, elect = 0, elect_schmt, ctl2, micb2;
-+	int i, n_rt_press = 0, n_hscomp = 0, presses, releases;
++	int i, n_rt_press = 0, n_hscomp = 0, presses, releases, micb2_pin;
 +	bool grounded;
 +
 +	/* the card (and its DAPM mutex) exists once the machine driver has set the jack */
@@ -159,6 +159,7 @@
 +	priv->a6l_win_releases = 0;
 +	priv->a6l_win_press_res = 0xff;
 +	priv->a6l_measuring = true;
++	micb2_pin = snd_soc_dapm_get_pin_status(dapm, "MIC BIAS External2");
 +	snd_soc_dapm_force_enable_pin(dapm, "MIC BIAS External2");
 +	snd_soc_dapm_sync(dapm);
 +	msleep(100);
@@ -186,8 +187,11 @@
 +		a6l_mbhc_dump(component, "schmt");
 +	snd_soc_component_update_bits(component, CDC_A_MBHC_DET_CTL_2,
 +				      CDC_A_MBHC_ELECT_SCHMT_ISRC_MASK, ctl2);
-+	/* drop the force but keep the pin connected (disable_pin would cut the headset-mic bias for later captures) */
-+	snd_soc_dapm_enable_pin(dapm, "MIC BIAS External2");
++	/* drop the force: only disable_pin clears w->force (enable_pin alone left the bias forced on until reboot);
++	 * then restore the pin state seen before the measurement (connected for later headset-mic captures), one sync */
++	snd_soc_dapm_disable_pin(dapm, "MIC BIAS External2");
++	if (micb2_pin)
++		snd_soc_dapm_enable_pin(dapm, "MIC BIAS External2");
 +	snd_soc_dapm_sync(dapm);
 +	msleep(60);	/* let the mic line settle before button interrupts count again */
 +	presses = priv->a6l_win_presses;
@@ -233,7 +237,7 @@
  static irqreturn_t pm8916_mbhc_switch_irq_handler(int irq, void *arg)
  {
  	struct pm8916_wcd_analog_priv *priv = arg;
-@@ -1209,8 +1388,19 @@
+@@ -1209,8 +1392,19 @@
  					    SND_JACK_HEADPHONE, hs_jack_mask);
  
  		priv->detect_accessory_type = false;
@@ -253,7 +257,7 @@
  		snd_soc_jack_report(priv->jack, 0, hs_jack_mask);
  		priv->detect_accessory_type = true;
  		priv->mbhc_btn0_released = false;
-@@ -1326,6 +1516,7 @@
+@@ -1326,6 +1520,7 @@
  	ret = pm8916_wcd_analog_parse_dt(dev, priv);
  	if (ret < 0)
  		return ret;
@@ -261,7 +265,7 @@
  
  	for (i = 0; i < ARRAY_SIZE(supply_names); i++)
  		priv->supplies[i].supply = supply_names[i];
-@@ -1341,6 +1532,7 @@
+@@ -1341,6 +1536,7 @@
  	if (irq < 0)
  		return irq;
  
@@ -269,7 +273,7 @@
  	ret = devm_request_threaded_irq(dev, irq, NULL,
  			       pm8916_mbhc_switch_irq_handler,
  			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
-@@ -1356,6 +1548,7 @@
+@@ -1356,6 +1552,7 @@
  		if (irq < 0)
  			return irq;
  
@@ -277,7 +281,7 @@
  		ret = devm_request_threaded_irq(dev, irq, NULL,
  				       mbhc_btn_press_irq_handler,
  				       IRQF_TRIGGER_RISING |
-@@ -1370,6 +1563,7 @@
+@@ -1370,6 +1567,7 @@
  		if (irq < 0)
  			return irq;
  

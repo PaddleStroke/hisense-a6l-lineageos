@@ -26,6 +26,7 @@
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/sysfs.h>
@@ -343,6 +344,7 @@ static int tmd3702_probe(struct i2c_client *client)
 	t->client = client;
 	t->crosstalk = -1;
 	mutex_init(&t->lock);
+	i2c_set_clientdata(client, indio_dev);
 
 	id = i2c_smbus_read_byte_data(client, TMD_ID);
 	rev = i2c_smbus_read_byte_data(client, TMD_REVID);
@@ -392,13 +394,47 @@ static int tmd3702_probe(struct i2c_client *client)
 	return devm_iio_device_register(dev, indio_dev);
 }
 
+/*
+ * System sleep: the sensor is polled (no interrupt, never a wake-up source), so nothing can read it while the system
+ * sleeps. ENABLE = 0 (PON off: oscillator, ALS, wait and the proximity VCSEL pulses stop; the configuration registers
+ * are kept, the supplies stay on) and the previous ENABLE value again at resume. A failed write never blocks the
+ * suspend/resume (logged only).
+ */
+static int tmd3702_suspend(struct device *dev)
+{
+	struct tmd3702 *t = iio_priv(i2c_get_clientdata(to_i2c_client(dev)));
+	int ret;
+
+	mutex_lock(&t->lock);
+	ret = tmd_w(t, TMD_ENABLE, 0);
+	mutex_unlock(&t->lock);
+	if (ret)
+		dev_warn(dev, "suspend: ENABLE = 0 failed %d (sensor keeps running)\n", ret);
+	return 0;
+}
+
+static int tmd3702_resume(struct device *dev)
+{
+	struct tmd3702 *t = iio_priv(i2c_get_clientdata(to_i2c_client(dev)));
+	int ret;
+
+	mutex_lock(&t->lock);
+	ret = tmd_w(t, TMD_ENABLE, t->enable);
+	mutex_unlock(&t->lock);
+	if (ret)
+		dev_warn(dev, "resume: ENABLE = 0x%02x failed %d\n", t->enable, ret);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tmd3702_pm_ops, tmd3702_suspend, tmd3702_resume);
+
 static const struct i2c_device_id tmd3702_id[] = { { "tmd3702" }, { } };
 MODULE_DEVICE_TABLE(i2c, tmd3702_id);
 static const struct of_device_id tmd3702_of_match[] = { { .compatible = "ams,tmd3702" }, { } };
 MODULE_DEVICE_TABLE(of, tmd3702_of_match);
 
 static struct i2c_driver tmd3702_driver = {
-	.driver = { .name = "tmd3702", .of_match_table = tmd3702_of_match },
+	.driver = { .name = "tmd3702", .of_match_table = tmd3702_of_match, .pm = pm_sleep_ptr(&tmd3702_pm_ops) },
 	.probe = tmd3702_probe,
 	.id_table = tmd3702_id,
 };
