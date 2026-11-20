@@ -92,6 +92,7 @@ static int pw(const void *buf, uint64_t off) {
     return 0;
 }
 static int write_block(void) {
+    if (bseq == 0 || bseq >= SLOT_BLOCKS) return -1;
     memcpy(blk, "A6LB", 4);
     put64(blk + 8, run); put32(blk + 16, bseq); put16(blk + 20, used); put16(blk + 22, 0);
     put32(blk + 24, nrec); put64(blk + 28, kseq_first); put64(blk + 36, kseq_last); put32(blk + 44, 0);
@@ -119,7 +120,11 @@ static int append(const char *s, size_t n, uint64_t kseq) {
     if (n > PAYLOAD) n = PAYLOAD;
     if (used + n > PAYLOAD) {
         if (write_block()) return -1;
-        if (++bseq >= SLOT_BLOCKS) return 1;
+        if (bseq + 1 >= SLOT_BLOCKS) {
+            new_block();
+            return 1;
+        }
+        ++bseq;
         new_block();
     }
     memcpy(blk + DHDR + used, s, n); used += (uint32_t)n; nrec++;

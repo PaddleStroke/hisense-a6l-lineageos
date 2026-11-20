@@ -1,0 +1,24 @@
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -663,6 +663,13 @@
+     const size_t size = std::min<size_t>(request.buffer->size, view.capacity());
+ 
+     if (mMergeCsd && isParameterSetsOnly(data, size, mCodec)) {
++        if (size > kInputBufferSizeMmap - mPendingParamSets.size()) {
++            ALOGE("Too much parameter-set data without a picture, bitstreamId=%d", bitstreamId);
++            mPendingParamSets.clear();
++            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
++            onError();
++            return false;
++        }
+         ALOGV("bitstreamId=%d: %zu bytes of parameter sets, merged into the next frame", bitstreamId,
+               size);
+         mPendingParamSets.insert(mPendingParamSets.end(), data, data + size);
+@@ -719,6 +726,7 @@
+     ATRACE_CALL();
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
++    mPendingParamSets.clear();
+ 
+     if (mState == State::Idle) {
+         ALOGV("Nothing need to flush, ignore.");

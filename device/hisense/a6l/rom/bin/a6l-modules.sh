@@ -125,19 +125,25 @@ touch_rebind() {
 # the camera registers its nodes first), give it to the V4L2 Codec2 service (user media; ueventd made it system:camera) and
 # publish vendor.a6l.venus=ready (init.a6l.venus.rc then restarts the codec service) or =failed (software encoding stays).
 venus_ready() {
-    i=0; enc=""
-    while [ $i -lt 50 ] && [ -z "$enc" ]; do
+    i=0; enc=""; dec=""; want_dec=$(getprop persist.vendor.a6l.venus.dec)
+    while [ $i -lt 50 ]; do
         for d in /sys/class/video4linux/video*; do
-            [ "$(cat $d/name 2>/dev/null)" = qcom-venus-encoder ] && enc=/dev/${d##*/}
+            node=/dev/${d##*/}
+            [ -c "$node" ] || continue
+            case "$(cat "$d/name" 2>/dev/null)" in
+                qcom-venus-encoder) enc=$node ;;
+                qcom-venus-decoder) dec=$node ;;
+            esac
         done
-        [ -n "$enc" ] || sleep 0.1; i=$((i+1))
+        [ -n "$enc" ] && { [ "$want_dec" != 1 ] || [ -n "$dec" ]; } && break
+        sleep 0.1; i=$((i+1))
     done
-    if [ -n "$enc" ] && [ -c "$enc" ]; then
-        chown media:camera "$enc"; chmod 0660 "$enc"  # owner media (codec2 HAL), group camera as ueventd sets for video*
-        dec=""; for d in /sys/class/video4linux/video*; do [ "$(cat $d/name 2>/dev/null)" = qcom-venus-decoder ] && dec=/dev/${d##*/}; done
-        if [ -n "$dec" ] && [ -c "$dec" ]; then
-            chown media:camera "$dec"; chmod 0660 "$dec"; setprop vendor.a6l.venus.dec "$dec"
+    if [ -n "$enc" ] && chown media:camera "$enc" && chmod 0660 "$enc"; then
+        if [ -n "$dec" ] && chown media:camera "$dec" && chmod 0660 "$dec"; then
+            setprop vendor.a6l.venus.dec "$dec"
             log "misc: venus decoder $dec ($(ls -l $dec | cut -d' ' -f1,3,4))"
+        elif [ "$want_dec" = 1 ]; then
+            log "misc: venus decoder unavailable after ${i}x0.1s"
         fi
         setprop vendor.a6l.venus.enc "$enc"; setprop vendor.a6l.venus ready
         log "misc: venus encoder $enc ready after ${i}x0.1s ($(ls -l $enc | cut -d' ' -f1,3,4))"
@@ -191,7 +197,6 @@ display)
         else log "display: LCD connector missing, simplefb fallback failed"; fi
     else
         log "display: LCD $lcd"
-        touch_rebind &	# eink-round6e: bounded (15 x 2 s), never blocks the group
     fi
     # The e-ink (384x725 DSI connector on the same msm card) must NOT become a second SurfaceFlinger display:
     # drm_hwcomposer attaches every connected DSI connector and keeps DRM master (docs/eink-mirror-milestone-20260923.md).
@@ -208,6 +213,8 @@ display)
             else echo off > "$c/status"; log "display: e-ink ${c##*/} forced off (mode saved)"; fi;; esac
     done
     setprop vendor.a6l.display done
+    # Keep the oneshot alive for the bounded retry. Init reaps its children when it exits.
+    [ -z "$lcd" ] || touch_rebind
     ;;
 adsp)
     # sensor registry -> ADSP remoteproc -> start -> audio card -> TMD3702 ALS/proximity (all non-RF)

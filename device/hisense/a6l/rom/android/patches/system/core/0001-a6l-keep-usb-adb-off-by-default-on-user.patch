@@ -1,0 +1,15 @@
+--- a/init/property_service.cpp
++++ b/init/property_service.cpp
+@@ -854,7 +854,11 @@
+ static void update_sys_usb_config() {
+     // emulators don't have USB, they enable adb another way.
+-    const bool add_adb_func = android::base::GetBoolProperty("ro.adb.secure", false) &&
++    const bool a6l_user =
++            android::base::GetProperty("ro.product.vendor.device", "") == "a6l" &&
++            android::base::GetProperty("ro.build.type", "") == "user" &&
++            !android::base::GetBoolProperty("ro.force.debuggable", false);
++    const bool add_adb_func = !a6l_user && android::base::GetBoolProperty("ro.adb.secure", false) &&
+                               android::base::GetBoolProperty("ro.adb.has_usb", true);
+ 
+     std::string config = android::base::GetProperty("persist.sys.usb.config", "");
+     // b/150130503, add (config == "none") condition here to prevent appending
