@@ -123,8 +123,11 @@ lp = [p for p in settings_patches if 'lockscreen' in os.path.basename(p)]
 lpt = rd(lp[0]) if lp else ''
 check(all(k in lpt for k in ('"lock"', '"lock_bg"', '"lock_clock"', '"lock_battery"', 'LockImagePickActivity')), 'lock-screen options + picture picker in the Settings E-ink tab')
 lrc = rd(os.path.join(APP, 'a6l_eink_lock.rc'))
-check('copy /data/misc/a6l_eink/lock_bg.pgm /data/vendor/a6l_eink_lock/bg.pgm' in lrc and 'setprop vendor.dualux.lock_bg_seq' in lrc
-      and 'LockBackground.SEQ' not in lrc and 'sys.a6l.eink.lock_bg_seq' in rd(os.path.join(SW, 'sepolicy/system_ext/private/property_contexts')), 'init copies the lock picture (system_ext rc), trigger property labelled')
+lock_props = rd(os.path.join(SW, 'sepolicy/system_ext/private/property_contexts'))
+check(all(f'copy /data/misc/a6l_eink/lock_{name}.pgm /data/vendor/a6l_eink_lock/{name}.pgm' in lrc
+          and f'setprop vendor.dualux.{seq}' in lrc and f'sys.a6l.eink.{seq}' in lock_props
+          for name, seq in [('photo', 'lock_bg_seq'), ('lcd', 'lock_lcd_seq')]),
+      'init publishes separate copies of the lock photo and LCD wallpaper')
 check('/data/misc/a6l_eink' in rd(os.path.join(SW, 'sepolicy/system_ext/private/file_contexts')) and '/data/vendor/a6l_eink_lock' in rd(os.path.join(SW, 'sepolicy/vendor/file_contexts')), 'lock picture paths labelled on both sides')
 print('%s %d/%d' % ('CHECK_APP PASS' if not fails else 'CHECK_APP FAIL', n - fails, n))
 sys.exit(1 if fails else 0)

@@ -235,8 +235,31 @@ static void test_rtc_fallback(void) {
     EXPECT(small > 300 && L.date.y1 < L.time.y0, "updated variant: date, then the small 'updated' line (%ld px)", small);
 }
 
+static void test_failed_lock_retry(void) {
+    struct elk_sm s;
+    elk_sm_init(&s);
+    struct elk_in in = {.enabled = 1, .asleep_eink = 1, .on_eink = 1, .now = 10};
+    EXPECT(elk_step(&s, &in).hold, "lock entry holds wake lock");
+    in.now = 11;
+    struct elk_act a = elk_step(&s, &in);
+    EXPECT(a.draw, "lock entry attempts frame with clock disabled");
+    elk_sm_draw_failed(&s, &a, in.now);
+    EXPECT(!s.drew && !s.frames, "failed frame is not counted as shown");
+    in.now = 11.5;
+    a = elk_step(&s, &in);
+    EXPECT(a.hold && !a.draw, "failed frame keeps wake lock through retry backoff");
+    in.now = 12;
+    a = elk_step(&s, &in);
+    EXPECT(a.draw, "failed entry frame retries independently of the clock");
+    elk_sm_sent(&s, &a, in.now);
+    in.now = 13;
+    a = elk_step(&s, &in);
+    EXPECT(s.frames == 1 && !a.draw && !a.hold, "successful retry clears the pending frame");
+}
+
 int main(void) {
     test_format(); test_render(); test_pgm(); test_schedule(); test_sm(); test_lcd_mode(); test_wallclock(); test_rtc_fallback();
+    test_failed_lock_retry();
     printf("%d checks, %d failures\n", checks, fails);
     printf("%s\n", fails ? "EINKLOCK_TESTS_FAIL" : "EINKLOCK_TESTS_PASS");
     return fails ? 1 : 0;

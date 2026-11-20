@@ -27,10 +27,10 @@ public final class SettingsProvider extends ContentProvider {
             android.util.Log.i(Dualux.TAG, "setting " + arg + " = " + value + " (caller uid " + android.os.Binder.getCallingUid()
                     + " " + getCallingPackage() + ")");
             if ("theme".equals(arg)) PerScreenAppearance.get(getContext()).setTheme(value);
+            else if ("lock_bg".equals(arg)) {
+                if (LockBackground.select(value) && "lcd".equals(value)) LockSync.exportLcdAsync(getContext());
+            }
             else Dualux.set(SettingsValues.property(arg), value);
-            /* eink-lockscreen: "lcd" = export the LCD wallpaper for the e-ink lock screen now (and after each change);
-             * "image" keeps the last chosen picture, Settings opens LockImagePickActivity to choose one */
-            if ("lock_bg".equals(arg) && "lcd".equals(value)) LockSync.exportLcdAsync(getContext());
         } else if ("request".equals(method)) {
             if (!"eink".equals(arg) && !"lcd".equals(arg) && !"clear".equals(arg)) {
                 throw new IllegalArgumentException("Invalid display request");
@@ -48,7 +48,9 @@ public final class SettingsProvider extends ContentProvider {
         result.putString("reader_list", PerScreenMemory.readerList(getContext()));	// eink-round9
         result.putString("theme", PerScreenAppearance.get(getContext()).theme());
         for (String key : SettingsValues.KEYS) {
-            result.putString(key, Dualux.get(SettingsValues.property(key), SettingsValues.defaultValue(key)));
+            String value = "lock_bg".equals(key) && android.os.UserHandle.myUserId() != android.os.UserHandle.USER_SYSTEM
+                    ? "white" : Dualux.get(SettingsValues.property(key), SettingsValues.defaultValue(key));
+            result.putString(key, value);
         }
         return result;
     }

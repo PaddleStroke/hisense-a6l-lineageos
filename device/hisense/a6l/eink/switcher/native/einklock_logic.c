@@ -320,28 +320,48 @@ struct elk_act elk_step(struct elk_sm *s, const struct elk_in *in) {
         if (!in->asleep_eink && in->settling) return a;	/* eink-round6: LCD mode: not during an LCD power change */
         s->locked = 1; s->drew = 0; s->frames = 0; s->last_clean = in->now; s->restore_pending = 0; s->eink_since = 0; s->deferred = 0;
         s->lcd_lock = !in->asleep_eink; s->restore_by_mirror = 0;	/* eink-round10 */
+        s->draw_retry_at = 0; s->draw_failures = 0;
         a.restore = 0; a.draw = 1; return a;
     }
     if (in->lcd_idle) s->lcd_lock = 1;	/* eink-round10: asleep-on-the-e-ink lock continued in LCD mode: the mirror went off */
     if (!want) {	/* woke up, left the e-ink, or the lock screen was disabled */
         if (s->drew) { s->restore_pending = 1; s->restore_by_mirror = s->lcd_lock; s->eink_since = awake_eink ? in->now : 0; }
         s->locked = 0; s->drew = 0; s->asleep_since = 0; s->frames = 0; s->deferred = 0; s->lcd_lock = 0;
+        s->draw_retry_at = 0;
         if (s->restore_pending && (in->asleep_eink || in->lcd_idle) && !in->enabled) { a.restore = 1; s->restore_pending = 0; s->restore_by_mirror = 0; }	/* disabled while not in use */
         else if (s->restore_pending && s->restore_by_mirror && in->mirror_on && !in->asleep_eink) { a.mirror_redraw = 1; s->restore_pending = 0; s->restore_by_mirror = 0; s->eink_since = 0; }	/* eink-round10 */
         return a;
     }
     int tick = (in->timer_fired && in->clock) || s->deferred == 2;	/* eink-round6: a deferred tick stays a tick */
     if (tick || in->changed || s->deferred) {
-        if (in->settling) { s->deferred = tick ? 2 : s->deferred ? s->deferred : 1; return a; }	/* drawn once the display transition settled */
+        if (s->draw_retry_at > in->now) {
+            a.hold = 1;
+            if (tick) s->deferred = 2;
+            return a;
+        }
+        if (in->settling) { s->deferred = tick ? 2 : s->deferred ? s->deferred : 1; a.hold = s->draw_retry_at > 0; return a; }
         a.draw = 1; s->deferred = 0;
         a.force = tick && in->clean_min > 0 && in->now - s->last_clean >= in->clean_min * 60.0 - 1.0;
     }
     return a;
 }
-void elk_sm_abort(struct elk_sm *s) { if (!s->frames) { s->locked = 0; s->drew = 0; s->asleep_since = 0; } }
+void elk_sm_abort(struct elk_sm *s) {
+    s->draw_retry_at = 0;
+    if (!s->frames) { s->locked = 0; s->drew = 0; s->asleep_since = 0; }
+}
 void elk_restore_failed(struct elk_sm *s, double now) { s->restore_pending = 1; s->eink_since = now + 4.0; s->restore_by_mirror = 0; }
 void elk_sm_sent(struct elk_sm *s, const struct elk_act *a, double now) {
     if (!a->draw) return;
     s->drew = 1; s->frames++;
+    s->draw_retry_at = 0; s->draw_failures = 0;
     if (a->force) s->last_clean = now;
+}
+void elk_sm_draw_failed(struct elk_sm *s, const struct elk_act *a, double now) {
+    s->draw_retry_at = 0;
+    if (++s->draw_failures <= 3) {
+        s->draw_retry_at = now + (1u << (s->draw_failures - 1));
+        s->deferred = a->force ? 2 : 1;
+    } else {
+        s->draw_failures = 0;
+    }
 }

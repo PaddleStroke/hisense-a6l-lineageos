@@ -99,6 +99,8 @@ struct elk_sm {
     int deferred;		/* eink-round6: a tick/settings redraw came during a display transition: drawn once it settled */
     int lcd_lock;		/* eink-round10: the mirror was off during this lock (LCD mode lock: lcd_idle seen) */
     int restore_by_mirror;	/* eink-round10: the pending restore is replaced by the mirror's first frame once it is on */
+    double draw_retry_at;
+    unsigned draw_failures;
 };
 struct elk_in {
     int enabled, clock;
@@ -154,6 +156,7 @@ struct elk_act {
 #define ELK_SETTLE_S 1.5
 void elk_sm_init(struct elk_sm *s);
 struct elk_act elk_step(struct elk_sm *s, const struct elk_in *in);
-void elk_sm_sent(struct elk_sm *s, const struct elk_act *a, double now);	/* a lockframe was sent (OK or not) */
+void elk_sm_sent(struct elk_sm *s, const struct elk_act *a, double now);
+void elk_sm_draw_failed(struct elk_sm *s, const struct elk_act *a, double now);
 void elk_sm_abort(struct elk_sm *s);		/* eink-round5: the state changed just before the entry frame: not locked */
 void elk_restore_failed(struct elk_sm *s, double now);	/* eink-round5: "lock restore" failed: retried 5 s later */

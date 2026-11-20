@@ -6,7 +6,13 @@ on post-fs-data
     mkdir /data/misc/a6l_eink 0770 system system
 
 on property:sys.a6l.eink.lock_bg_seq=*
-    copy /data/misc/a6l_eink/lock_bg.pgm /data/vendor/a6l_eink_lock/bg.pgm
-    chown system system /data/vendor/a6l_eink_lock/bg.pgm
-    chmod 0640 /data/vendor/a6l_eink_lock/bg.pgm
+    copy /data/misc/a6l_eink/lock_photo.pgm /data/vendor/a6l_eink_lock/photo.pgm
+    chown system system /data/vendor/a6l_eink_lock/photo.pgm
+    chmod 0640 /data/vendor/a6l_eink_lock/photo.pgm
     setprop vendor.dualux.lock_bg_seq ${sys.a6l.eink.lock_bg_seq}
+
+on property:sys.a6l.eink.lock_lcd_seq=*
+    copy /data/misc/a6l_eink/lock_lcd.pgm /data/vendor/a6l_eink_lock/lcd.pgm
+    chown system system /data/vendor/a6l_eink_lock/lcd.pgm
+    chmod 0640 /data/vendor/a6l_eink_lock/lcd.pgm
+    setprop vendor.dualux.lock_lcd_seq ${sys.a6l.eink.lock_lcd_seq}

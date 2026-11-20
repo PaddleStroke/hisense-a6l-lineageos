@@ -21,6 +21,7 @@ R = os.path.join(W, "elk_root"); P = os.path.join(W, "elk_props"); D = os.path.j
 for p in (R, P, D): subprocess.run(["rm", "-rf", p]); os.makedirs(p)
 w(R + "/sys/class/power_supply/qcom-battery/capacity", 64); w(R + "/sys/class/power_supply/qcom-battery/status", "Discharging")
 w(P + "/persist.sys.locale", "fr-FR"); w(P + "/vendor.dualux.state", "eink")
+w(P + "/sys.a6l.eink.lock_bg_owner", 1)
 
 # ---------------- part 1: fake a6l_epdd ----------------
 cmds = []; lock = threading.Lock()
@@ -70,6 +71,10 @@ os.makedirs(R + "/data/a6l_eink_lock", exist_ok=True); open(R + "/data/a6l_eink_
 t = time.monotonic(); w(P + "/persist.sys.a6l.eink.lock_bg", "image"); w(P + "/vendor.dualux.lock_bg_seq", 5); time.sleep(0.6)
 last = newest(); px = open(last, "rb").read()[-FR:]
 check(len(since(t, "lockframe")) >= 1 and px[0] == 77 and px[-1] == 77, "new picture copied by init (vendor.dualux.lock_bg_seq): redrawn with it")
+t = time.monotonic(); w(P + "/sys.a6l.eink.lock_bg_owner", 0); time.sleep(0.6)
+px = open(newest(), "rb").read()[-FR:]
+check(since(t, "lockframe") and px[0] == 255 and px[-1] == 255, "revoking owner access redraws with a public background")
+w(P + "/sys.a6l.eink.lock_bg_owner", 1); time.sleep(0.6)
 t = time.monotonic(); w(P + "/vendor.dualux.state", "eink"); time.sleep(0.6)
 check(not since(t, "lock"), "round 5: wake-up on the e-ink: nothing during the first second (the LCD CRTC comes up too)")
 time.sleep(1.0)

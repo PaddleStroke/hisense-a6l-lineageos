@@ -78,7 +78,8 @@
 #define EPOLLWAKEUP (1u << 29)
 #endif
 
-static const char *sysroot = "", *prop_dir, *epd_socket = "/dev/socket/a6l_epd", *bg_path = "/data/vendor/a6l_eink_lock/bg.pgm", *dump_dir;
+static const char *sysroot = "", *prop_dir, *epd_socket = "/dev/socket/a6l_epd", *bg_path = "/data/vendor/a6l_eink_lock/photo.pgm", *dump_dir;
+static const char *lcd_bg_path = "/data/vendor/a6l_eink_lock/lcd.pgm";
 static int period_s = 60, lead_ms = 1000, use_wakelock = 1, force_realtime;
 static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
@@ -144,7 +145,8 @@ static void prop_set(const char *k, const char *v) {
 /* RTC wake check (einklock_logic.h): learned state, consecutive on-time ticks, lateness threshold (--late-s) */
 static int rtc_state = ELK_RTC_UNKNOWN, rtc_ontime; static double late_s = 20;
 
-static void read_cfg(struct elk_cfg *c) {
+enum bg_source { BG_NONE, BG_PHOTO, BG_LCD };
+static enum bg_source read_cfg(struct elk_cfg *c) {
     char v[128]; elk_default_cfg(c);
     c->enabled = prop_int("persist.sys.a6l.eink.lock", 1) != 0;
     c->clock = prop_int("persist.sys.a6l.eink.lock_clock", 1) != 0;
@@ -152,21 +154,52 @@ static void read_cfg(struct elk_cfg *c) {
     prop_get("persist.sys.a6l.eink.lock_24h", v, sizeof v); c->use24 = !strcmp(v, "1") ? 1 : !strcmp(v, "0") ? 0 : -1;
     int cm = prop_int("persist.sys.a6l.eink.lock_clean_min", 60); c->clean_min = cm < 0 ? 0 : cm > 1440 ? 1440 : cm;
     prop_get("persist.sys.a6l.eink.lock_bg", v, sizeof v); c->bg = elk_parse_bg(v);
+    enum bg_source source = BG_NONE;
+    if (c->bg == ELK_BG_IMAGE) {
+        if (prop_int("sys.a6l.eink.lock_bg_owner", 0) == 1)
+            source = !strcmp(v, "lcd") ? BG_LCD : BG_PHOTO;
+        else
+            c->bg = ELK_BG_WHITE;
+    }
     if (prop_get("persist.sys.locale", c->locale, sizeof c->locale) <= 0) prop_get("ro.product.locale", c->locale, sizeof c->locale);
     prop_get("persist.sys.a6l.eink.lock_msg", c->msg, sizeof c->msg);
+    return source;
 }
 
 /* ---------------- background picture ---------------- */
-static uint8_t bg[ELK_W * ELK_H]; static int have_bg; static long bg_seq = -2;
-static void load_bg(void) {
-    char p[600]; snprintf(p, sizeof p, "%s%s", sysroot, bg_path);
+static uint8_t bg[ELK_W * ELK_H]; static int have_bg;
+static void load_bg(const char *path, long expected) {
+    char p[600]; snprintf(p, sizeof p, "%s%s", sysroot, path);
     int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); have_bg = 0;
     if (fd < 0) { LOG("background %s: %s (plain white instead)", p, strerror(errno)); return; }
     static uint8_t buf[ELK_W * ELK_H + 256]; size_t n = 0; ssize_t r;
     while (n < sizeof buf && (r = read(fd, buf + n, sizeof buf - n)) > 0) n += (size_t)r;
     close(fd);
     long seq; if (elk_parse_pgm(buf, n, bg, &seq)) { LOG("WARN background %s: not a 720x1440 8-bit PGM (%zu bytes): plain white instead", p, n); return; }
+    if (expected > 0 && seq != expected) return;
     have_bg = 1; LOG("background loaded (seq %ld)", seq);
+}
+static int refresh_bg(enum bg_source source) {
+    static enum bg_source previous;
+    static long previous_seq;
+    char value[32];
+    long seq = 0;
+    if (source == BG_PHOTO) {
+        prop_get("vendor.dualux.lock_bg_seq", value, sizeof value);
+        seq = atol(value);
+    } else if (source == BG_LCD) {
+        prop_get("sys.a6l.eink.lock_lcd_seq", value, sizeof value);
+        long requested = atol(value);
+        prop_get("vendor.dualux.lock_lcd_seq", value, sizeof value);
+        if (requested > 0 && requested == atol(value)) seq = requested;
+    }
+    if (source == previous && seq == previous_seq) return 0;
+    previous = source;
+    previous_seq = seq;
+    have_bg = 0;
+    if (source == BG_PHOTO) load_bg(bg_path, 0);
+    if (source == BG_LCD && seq) load_bg(lcd_bg_path, seq);
+    return 1;
 }
 
 /* ---------------- battery ---------------- */
@@ -255,10 +288,16 @@ static int draw(const struct elk_cfg *c, int force, const char *why) {
     render_at(t, c);
     double tr = mono();
     static int nframe; char reply[256], line[64]; snprintf(line, sizeof line, "lockframe %d %d reading%s", ELK_W, ELK_H, force ? " force" : "");
+    if (c->bg == ELK_BG_IMAGE && prop_int("sys.a6l.eink.lock_bg_owner", 0) != 1) {
+        struct elk_cfg public_cfg = *c;
+        public_cfg.bg = ELK_BG_WHITE;
+        render_at(t, &public_cfg);
+    }
     if (dump_dir) { char p[600]; snprintf(p, sizeof p, "%s/lock%03d.pgm", dump_dir, nframe); write_pgm(p); }
-    nframe++; drawn_t = t;
+    nframe++;
     kmark("lock frame %d (%s) sent", nframe, why);
     int rc = transact(line, canvas, sizeof canvas, reply, sizeof reply);
+    if (!rc) drawn_t = t;
     struct tm tm; time_t tt = (time_t)t; localtime_r(&tt, &tm);
     LOG("lock frame %d (%s%s) for %02d:%02d: render %.0f ms, a6l_epdd %.0f ms: %s", nframe, why, force ? ", forced ghost cleanup" : "",
         tm.tm_hour, tm.tm_min, (tr - t0) * 1000, (mono() - tr) * 1000, reply[0] ? reply : "no reply");
@@ -282,10 +321,9 @@ int main(int argc, char **argv) {
     if (period_s < 1 || period_s > 3600) period_s = 60;
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN); signal(SIGUSR1, on_usr1);
     { char v[16]; prop_get("persist.vendor.eink.lock_rtc", v, sizeof v); rtc_state = !strcmp(v, "late") ? ELK_RTC_LATE : !strcmp(v, "ok") ? ELK_RTC_OK : ELK_RTC_UNKNOWN; }
-    struct elk_cfg cfg, prev; read_cfg(&cfg);
+    struct elk_cfg cfg, prev; refresh_bg(read_cfg(&cfg));
     { char m[16]; prop_get("persist.sys.a6l.eink.lock_clock_mode", m, sizeof m); cfg.stale = elk_stale_variant(m, rtc_state); }
     prev = cfg;
-    char seq[32] = ""; prop_get("vendor.dualux.lock_bg_seq", seq, sizeof seq); bg_seq = atol(seq); load_bg();
     if (render_once) { render_at(at >= 0 ? (long long)at : (long long)realtime(), &cfg); return write_pgm(render_once) ? 1 : 0; }
     timer_open();
     int ep = epoll_create1(EPOLL_CLOEXEC); struct epoll_event ev = {.events = EPOLLIN | EPOLLWAKEUP, .data.fd = tfd};
@@ -318,10 +356,9 @@ int main(int argc, char **argv) {
                 prop_set("persist.vendor.eink.lock_rtc", rtc_state == ELK_RTC_LATE ? "late" : "ok");
             }
         }
-        read_cfg(&cfg);
+        int bg_changed = refresh_bg(read_cfg(&cfg));
         { char m[16]; prop_get("persist.sys.a6l.eink.lock_clock_mode", m, sizeof m); cfg.stale = elk_stale_variant(m, rtc_state); }
         char st[32]; prop_get("vendor.dualux.state", st, sizeof st);
-        prop_get("vendor.dualux.lock_bg_seq", seq, sizeof seq);
         /* eink-round6: LCD mode with the e-ink not mirroring = not in use; display transitions (awake/asleep, switches) */
         char em[16], aw[8]; prop_get("persist.vendor.eink.mode", em, sizeof em); prop_get("vendor.dualux.awake", aw, sizeof aw);
         int lcd_idle = !strcmp(st, "lcd") && strcmp(em, "mirror") && prop_int("persist.sys.a6l.eink.lock_lcd", 1) != 0;
@@ -332,10 +369,9 @@ int main(int argc, char **argv) {
          * failed open at 3.3 s (LCD-mode lock entry at +2.2 s). The window counts as a transition until 1.5 s after it ends. */
         { char pr[96]; if (prop_get("vendor.dualux.prepare", pr, sizeof pr) > 0) last_transition = mono(); }
         int settling = mono() - last_transition < ELK_SETTLE_S;
-        int changed = !elk_cfg_equal(&cfg, &prev);
+        int changed = bg_changed || !elk_cfg_equal(&cfg, &prev);
         if (cfg.clock != prev.clock || cfg.enabled != prev.enabled)	/* eink-round8c: visible in the kernel log too */
             KLOG("lock screen settings: enabled=%d clock=%d (persist.sys.a6l.eink.lock / .lock_clock)", cfg.enabled, cfg.clock);
-        if (atol(seq) != bg_seq) { bg_seq = atol(seq); load_bg(); changed |= cfg.bg == ELK_BG_IMAGE; }
         prev = cfg;
         /* eink-round5: a system suspend since the previous loop (CLOCK_MONOTONIC stops in s2idle, CLOCK_BOOTTIME does not) */
         double gap = boottime() - mono(); int resumed = gap - gap_prev > 0.5; gap_prev = gap;
@@ -368,8 +404,14 @@ int main(int argc, char **argv) {
             prop_get("persist.vendor.eink.mode", em2, sizeof em2);
             int still = !strcmp(st2, "eink-asleep") || (in.lcd_idle && !strcmp(st2, "lcd") && strcmp(em2, "mirror"));	/* eink-round6 */
             if (!still) { KLOG("state %s just before the lock frame: not drawn (no e-ink modeset during a display transition)", st2[0] ? st2 : "empty"); if (!was_locked) elk_sm_abort(&sm); }
-            else { wakelock(1); draw(&cfg, a.force, !was_locked ? (in.asleep_eink ? "lock entry" : "lock entry (LCD mode)") : fired ? "minute" : "settings changed / deferred"); elk_sm_sent(&sm, &a, mono()); }
-            wakelock(0); holding = 0;
+            else {
+                if (!holding) { wakelock(1); holding = 1; }
+                int rc = draw(&cfg, a.force, !was_locked ? (in.asleep_eink ? "lock entry" : "lock entry (LCD mode)")
+                              : fired ? "minute" : "settings changed / deferred");
+                if (rc) elk_sm_draw_failed(&sm, &a, mono());
+                else elk_sm_sent(&sm, &a, mono());
+            }
+            if (!sm.draw_retry_at && holding) { wakelock(0); holding = 0; }
         } else if (holding && !a.hold) { wakelock(0); holding = 0; }
         if (a.arm) { if (!armed) timer_arm(elk_next_target(realtime(), period_s, lead_ms / 1000.0)); }
         else if (armed) timer_disarm();

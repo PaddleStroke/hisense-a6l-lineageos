@@ -1202,11 +1202,14 @@ static int lock_restore(int off, char *reply, size_t rn) {
     else if (have_mirror && cold_guard("lock restore", reply, rn)) rc = -1;	/* eink-round6: kept pending, retried later */
     else if (!have_mirror) { lock_on_panel = 0; snprintf(reply, rn, "OK lock restore: no earlier picture, lock picture kept"); }
     else {
-        lock_on_panel = 0; rc = recover();
+        rc = recover();
         if (!rc) { memcpy(img.data, mirror_img, RGBA); memcpy(last_img, mirror_img, RGBA); have_last = 1; last_mode = mirror_mode; rc = run_update(lock_clean, lock_clean ? 2 : mirror_mode, lock_clean ? "lock-restore-clean" : "lock-restore"); }
         if (!rc && mirror_grey) { grey_note(mirror_grey, mirror_gw, mirror_gh, "lock-restore"); grey_ring(); }	/* eink-round8c */
         if (rc) snprintf(reply, rn, "ERR lock restore failed (see log)");
-        else snprintf(reply, rn, "OK lock restore: earlier picture redrawn in %d ms (update %d)", last_ms, updates);
+        else {
+            lock_on_panel = 0;
+            snprintf(reply, rn, "OK lock restore: earlier picture redrawn in %d ms (update %d)", last_ms, updates);
+        }
     }
     if (off) crtc_off("lock restore: not awake on the e-ink");
     return rc;
