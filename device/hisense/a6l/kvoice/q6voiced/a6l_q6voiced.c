@@ -557,7 +557,8 @@ static int rx_fallback(struct voice *v, struct retry *rt, int rx, long long now)
 {
 	int fb = rt->ok_set ? rt->ok_rx : RX_EAR;
 
-	if (!v->set_routes || fb == rx || (!rt->fb_active && rt->fails < FALLBACK_AFTER))
+	/* A failed private-route request must never send the call to the loudspeaker. */
+	if (!v->set_routes || fb != RX_EAR || fb == rx || (!rt->fb_active && rt->fails < FALLBACK_AFTER))
 		return 0;
 	if (rt->fb_active) {
 		rt->fb_tries++;
@@ -949,6 +950,7 @@ int main(int argc, char **argv)
 		const char *prop = optind + 1 < argc ? argv[optind + 1] : "vendor.a6l.voice.active";
 		struct retry rt = { 0 };
 		int lfd = ctl_socket_open(sock_path);
+		int published_rx = -2;
 
 		signal(SIGPIPE, SIG_IGN);
 		q6_info("A6L_Q6VOICED daemon card %d dev %d prop %s outprop %s socket %s\n", v.card, v.dev, prop, OUT_PROP,
@@ -965,6 +967,10 @@ int main(int argc, char **argv)
 			/* btcall: bridged -> earpiece port (DSP clock; the codec is silenced by a6l-audio-route) */
 			rx = bt.active ? RX_EAR : rx_route_for(out);
 			daemon_step(&v, &rt, want, rx, mono_ms());	/* r5 F7 reopen + pass2 F19 retry */
+			int fallback_rx = want && v.tx >= 0 && v.rx_route != rx ? v.rx_route : -1;
+			if (published_rx != fallback_rx &&
+			    !prop_set("vendor.a6l.audio.call_fallback_out", fallback_rx < 0 ? "" : rx_name(fallback_rx)))
+				published_rx = fallback_rx;
 			if (lfd >= 0) {
 				if (poll(&pfd, 1, 250) > 0 && (pfd.revents & POLLIN))
 					serve_one(lfd, &v);
@@ -974,6 +980,7 @@ int main(int argc, char **argv)
 			}
 		}
 		voice_close(&v);
+		prop_set("vendor.a6l.audio.call_fallback_out", "");
 		return 0;
 	}
 	usage();

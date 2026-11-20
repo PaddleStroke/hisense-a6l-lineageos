@@ -748,6 +748,10 @@ static int route_step(struct routed *r, const char *cname)
 
 	property_get("vendor.a6l.voice.active", vp, "0");
 	property_get("vendor.a6l.audio.call_out", co, "");
+	char fallback[PROPERTY_VALUE_MAX];
+	property_get("vendor.a6l.audio.call_fallback_out", fallback, "");
+	if (!strcmp(co, "speaker") && !strcmp(fallback, "earpiece"))
+		snprintf(co, sizeof(co), "%s", fallback);
 	property_get("vendor.a6l.audio.call_in", ci, "");
 	property_get("vendor.a6l.audio.media_out", mo, "");
 	property_get("vendor.a6l.audio.media_in", mi, "");
@@ -805,15 +809,23 @@ static int route_step(struct routed *r, const char *cname)
 		      c.out, c.in);
 	/* re-created right before the retry (not at failure time: audio_route_init() writes the XML defaults itself and
 	 * would cache a still-failing write again) */
+	property_set("vendor.a6l.audio.mm1_route_epoch", "changing");
 	if (r->ar_stale) {
-		if (rebuild_ar(r))
+		if (rebuild_ar(r)) {
+			char epoch[PROPERTY_VALUE_MAX];
+			snprintf(epoch, sizeof(epoch), "%lld", now_ms());
+			property_set("vendor.a6l.audio.mm1_route_epoch", epoch);
 			return 1;
+		}
 		r->ar_stale = 0;
 	}
 	if (!gain_eq(&g, &r->last_gain) && s.voice)
 		ALOGI("call volume '%s' (range '%s', boost '%s', steps '%s') -> codec %+d dB, TFA -%d dB: %+d dB on %s", cv,
 		      cr, cb, cn, g.codec_db, g.tfa_att_db, path_gain_db(c.out, &g), c.out);
 	int ret = apply(r->x, r->ar, r->m, c.out, c.in, &g);
+	char epoch[PROPERTY_VALUE_MAX];
+	snprintf(epoch, sizeof(epoch), "%lld", now_ms());
+	property_set("vendor.a6l.audio.mm1_route_epoch", epoch);
 	if (ret == 0) {
 		r->cur_out = c.out;
 		r->cur_in = c.in;

@@ -13,3 +13,4 @@ allow a6l_audio_route vendor_configs_file:file r_file_perms;
 get_prop(a6l_audio_route, vendor_a6l_voice_prop)
 # r5 review F7: follows Android's call devices (vendor.a6l.audio.call_out / call_in, set by the audio HAL)
 get_prop(a6l_audio_route, vendor_a6l_audio_prop)
+set_prop(a6l_audio_route, vendor_a6l_mm1_route_prop)

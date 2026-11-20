@@ -148,6 +148,12 @@ int property_get(const char *key, char *value, const char *def)
 	snprintf(value, PROPERTY_VALUE_MAX, "%s", def);
 	return (int)strlen(value);
 }
+int property_set(const char *key, const char *value)
+{
+	(void)key;
+	(void)value;
+	return 0;
+}
 static void setprop(int i, const char *v) { snprintf(props[i][0], PROPERTY_VALUE_MAX, "%s", v); props[i][1][0] = 1; }
 static void jack(int hp, int mic) { ctl("Headphone Jack")->value = hp; ctl("Mic Jack")->value = mic; }
 #define STEP() route_step(&r, "Hisense A6L")

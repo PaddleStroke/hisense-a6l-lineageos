@@ -1,2 +1,3 @@
 # r5 review F7 (28 Sep 2026): Android's call devices published by the audio HAL (vendor.a6l.audio.call_out / call_in)
 vendor_internal_prop(vendor_a6l_audio_prop)
+vendor_internal_prop(vendor_a6l_mm1_route_prop)

@@ -9,36 +9,42 @@
 # working files hold (HEAD + 0001..n, rebuilt in a scratch dir and compared byte for byte), then applies n+1..last.
 # Any other state (foreign edits in these files) is refused, nothing is written then. --check: report only.
 set -euo pipefail
-T=/home/a6l/android/a6l-lineage24; CHECK=0
-for a in "$@"; do case "$a" in --check) CHECK=1 ;; *) T=$a ;; esac; done
-D=$(cd "$(dirname "$0")" && pwd); HI=$T/hardware/interfaces; G="git -c safe.directory=*"
+T=/home/a6l/android/a6l-lineage24; CHECK=0; PROJECT=hardware/interfaces
+D=$(cd "$(dirname "$0")" && pwd)
+for a in "$@"; do
+  case "$a" in
+    --check) CHECK=1 ;;
+    --project=*) PROJECT=${a#*=} ;;
+    --patch-dir=*) D=${a#*=} ;;
+    *) T=$a ;;
+  esac
+done
+HI=$T/$PROJECT; G="git -c safe.directory=*"
 [ -d "$HI/.git" ] || [ -f "$HI/.git" ] || { echo "A6L_HAL_PATCHES_FAIL not a git checkout: $HI"; exit 1; }
 S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
 PATCHES=("$D"/0*.patch); N=${#PATCHES[@]}
 for i in "${!PATCHES[@]}"; do tr -d '\r' < "${PATCHES[$i]}" > "$S/$i.patch"; done
 FILES=$(sed -n 's#^+++ b/\([^[:space:]]*\).*#\1#p' "$S"/*.patch | sort -u)
-# state k = HEAD + patches 1..k (scratch copy, no git repo needed for git apply)
-build_state() {
-  rm -rf "$S/st"; mkdir -p "$S/st"
-  for f in $FILES; do mkdir -p "$S/st/$(dirname "$f")"; $G -C "$HI" show "HEAD:$f" > "$S/st/$f"; done
-  for ((j = 0; j < $1; j++)); do (cd "$S/st" && $G apply "$S/$j.patch") || return 1; done
-}
+# Walk HEAD + patches 1..k once. Compare the resulting files at each prefix.
+mkdir "$S/st"
+for f in $FILES; do mkdir -p "$S/st/$(dirname "$f")"; $G -C "$HI" show "HEAD:$f" > "$S/st/$f"; done
 same_as_tree() { for f in $FILES; do cmp -s "$S/st/$f" "$HI/$f" || return 1; done; }
 have=-1
-for ((k = N; k >= 0; k--)); do
-  build_state $k || { echo "A6L_HAL_PATCHES_FAIL the series does not apply on HEAD at patch $((k))"; exit 1; }
-  if same_as_tree; then have=$k; break; fi
+if same_as_tree; then have=0; fi
+for ((k = 0; k < N; k++)); do
+  (cd "$S/st" && $G apply "$S/$k.patch") ||
+    { echo "A6L_HAL_PATCHES_FAIL the series does not apply on HEAD at ${PATCHES[$k]##*/}"; exit 1; }
+  if same_as_tree; then have=$((k+1)); fi
 done
 if [ $have -lt 0 ]; then
   echo "A6L_HAL_PATCHES_FAIL $HI holds neither HEAD nor HEAD + a prefix of the series in:"; echo "$FILES" | sed 's/^/  /'
   exit 1
 fi
-echo "hardware/interfaces = HEAD + ${have}/${N} patches of the series"
+echo "$PROJECT = HEAD + ${have}/${N} patches of the series"
 for ((j = 0; j < N; j++)); do
   [ $j -lt $have ] && echo "already applied: ${PATCHES[$j]##*/}" || echo "to apply:        ${PATCHES[$j]##*/}"
 done
 if [ $have -lt $N ] && [ $CHECK = 0 ]; then
-  build_state $N || exit 1
   for ((j = have; j < N; j++)); do
     (cd "$HI" && $G apply --check "$S/$j.patch" && $G apply "$S/$j.patch") || { echo "A6L_HAL_PATCHES_FAIL ${PATCHES[$j]##*/}"; exit 1; }
     echo "applied: ${PATCHES[$j]##*/}"
@@ -46,6 +52,8 @@ if [ $have -lt $N ] && [ $CHECK = 0 ]; then
   same_as_tree || { echo "A6L_HAL_PATCHES_FAIL result differs from HEAD + the whole series"; exit 1; }
 fi
 [ $CHECK = 1 ] && [ $have -lt $N ] && { echo "A6L_HAL_PATCHES_PENDING $((N - have))"; exit 0; }
-(cd "$HI" && sha256sum audio/aidl/default/primary/StreamPrimary.cpp audio/aidl/default/include/core-impl/StreamPrimary.h \
-  audio/aidl/default/ModulePrimary.cpp)
+if [ "$PROJECT" = hardware/interfaces ]; then
+  (cd "$HI" && sha256sum audio/aidl/default/primary/StreamPrimary.cpp audio/aidl/default/include/core-impl/StreamPrimary.h \
+    audio/aidl/default/ModulePrimary.cpp)
+fi
 echo A6L_HAL_PATCHES_OK

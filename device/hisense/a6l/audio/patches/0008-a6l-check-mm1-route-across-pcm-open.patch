@@ -1,0 +1,61 @@
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -113,6 +113,17 @@
+     if (lpi == 1 && tert == 0) return kA6lBeLpi;
+     return kA6lBeUnknown;
+ }
++
++std::string a6lMm1RouteEpoch() {
++    return ::android::base::GetProperty("vendor.a6l.audio.mm1_route_epoch", "");
++}
++
++int a6lConfirmMm1Open(int before, const std::string& epoch) {
++    const int after = a6lSelectedMm1BackEnd();
++    if (epoch != "changing" && epoch == a6lMm1RouteEpoch() && before == after)
++        return after;
++    return kA6lBeUnknown;
++}
+ }  // namespace
+ 
+ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+@@ -167,14 +178,17 @@
+         return mStubDriver.start();
+     }
+     // A6L (0007): empty = this start opens the PCM (not a resume after a pause).
+     const bool a6lOpensPcm = mAlsaDeviceProxies.empty();
++    const bool follow = a6lOpensPcm && !mIsInput && !getContext().isMmap() &&
++                        mCurrAlsaDeviceId == kDefaultCardAndDeviceId &&
++                        GetBoolProperty("vendor.a6l.audio.media_follow_be", true) &&
++                        a6lMm1Controls().mixer != nullptr;
++    const auto epoch = follow ? a6lMm1RouteEpoch() : std::string{};
++    const int before = follow ? a6lSelectedMm1BackEnd() : kA6lBeUnknown;
+     RETURN_STATUS_IF_ERROR(StreamAlsaMonoPipe::start());
+     if (a6lOpensPcm) {
+-        mA6lFollowBackEnd = !mIsInput && !getContext().isMmap() &&
+-                            mCurrAlsaDeviceId == kDefaultCardAndDeviceId &&
+-                            GetBoolProperty("vendor.a6l.audio.media_follow_be", true) &&
+-                            a6lMm1Controls().mixer != nullptr;
+-        mA6lOpenBackEnd = mA6lFollowBackEnd ? a6lSelectedMm1BackEnd() : kA6lBeUnknown;
++        mA6lFollowBackEnd = follow;
++        mA6lOpenBackEnd = follow ? a6lConfirmMm1Open(before, epoch) : kA6lBeUnknown;
+         mA6lReopenFailed = false;
+     }
+     mStartTimeNs = ::android::uptimeNanos();
+@@ -229,6 +243,8 @@
+ }
+ 
+ bool StreamPrimary::a6lFollowBackEnd() {
++    const auto epoch = a6lMm1RouteEpoch();
++    if (epoch == "changing") return !mAlsaDeviceProxies.empty();
+     const int be = a6lSelectedMm1BackEnd();
+     if (be != kA6lBeUnknown && be != mA6lOpenBackEnd && !mAlsaDeviceProxies.empty()) {
+         LOG(INFO) << __func__ << ": A6L MultiMedia1 back end " << a6lBackEndName(mA6lOpenBackEnd) << " -> "
+@@ -242,7 +258,7 @@
+             mA6lReopenFailed = true;
+             return false;
+         }
+-        mA6lOpenBackEnd = a6lSelectedMm1BackEnd();
++        mA6lOpenBackEnd = a6lConfirmMm1Open(be, epoch);
+         LOG(INFO) << __func__ << ": A6L PCM reopened on " << a6lBackEndName(mA6lOpenBackEnd);
+         mA6lReopenFailed = false;
+     }
