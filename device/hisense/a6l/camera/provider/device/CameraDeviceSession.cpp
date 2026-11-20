@@ -1168,7 +1168,6 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
     std::vector<int> allFences;
     bool hasInputBuf = (request.inputBuffer.streamId != -1 && request.inputBuffer.bufferId != 0);
     size_t numOutputBufs = request.outputBuffers.size();
-    size_t numBufs = numOutputBufs + (hasInputBuf ? 1 : 0);
 
     if (numOutputBufs == 0) {
         ALOGE("%s: capture request must have at least one output buffer!", __FUNCTION__);
@@ -1279,8 +1278,18 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         Mutex::Autolock _l(mInflightLock);
         ALOGE("%s: HAL process_capture_request call failed!", __FUNCTION__);
 
-        cleanupInflightFences(allFences, numBufs);
+        // A6L (20 Nov 2026): the libcamera HAL moves every OUTPUT acquire fence into its request descriptor
+        // (Camera3RequestDescriptor::StreamBuffer::fence, a UniqueFD) before the steps that can fail (frame
+        // buffer creation, control translation, camera start) and closes them itself when it returns the
+        // error. Closing them here again closed an fd number another thread of this process may already
+        // have reused. Only the input fence, which that HAL never takes, is still ours. A request the HAL
+        // rejects before building the descriptor (no configured stream) now leaks its fences instead of
+        // double-closing them; cameraserver does not submit such requests. Restore cleanupInflightFences()
+        // for all buffers if the HAL is ever changed to release() its fences on error (camera3 contract).
+        // Source checked: HAL r15 (e3744657) recipe, firmware/extracted/camera-iq-20261008/scripts/53-build-r15-hal.sh
+        // (lc-c + 0104..0119): camera_request.cpp StreamBuffer ctor, camera_device.cpp processCaptureRequest().
         if (hasInputBuf) {
+            sHandleImporter.closeFence(allFences[numOutputBufs]);
             auto key = std::make_pair(request.inputBuffer.streamId, request.frameNumber);
             mInflightBuffers.erase(key);
         }

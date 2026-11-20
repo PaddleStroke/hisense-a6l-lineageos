@@ -168,16 +168,31 @@ static enum bg_source read_cfg(struct elk_cfg *c) {
 
 /* ---------------- background picture ---------------- */
 static uint8_t bg[ELK_W * ELK_H]; static int have_bg;
+/* 20 Nov 2026: a failed load is retried when the file changes. LockBackground.store() sets sys.a6l.eink.lock_lcd_seq
+ * to 0, writes lock_lcd.pgm, then sets N; init's action for the "0" write can copy the OLD picture and expand
+ * ${sys.a6l.eink.lock_lcd_seq} after N is set, so vendor.dualux.lock_lcd_seq = N arrives with lcd.pgm still carrying the
+ * old embedded sequence (or half written by init's second run). The (source, seq) pair was latched anyway, and the
+ * correct copy of init's second run (same value N) was never read: white lock background until the next wallpaper
+ * change. bg_seen = identity of the file the failed load read (st_ino 0: missing); checked with stat() every loop. */
+static int bg_retry; static struct stat bg_seen;
+static int bg_file_changed(const char *path) {
+    char p[600]; snprintf(p, sizeof p, "%s%s", sysroot, path); struct stat st;
+    if (stat(p, &st)) memset(&st, 0, sizeof st);
+    return st.st_dev != bg_seen.st_dev || st.st_ino != bg_seen.st_ino || st.st_size != bg_seen.st_size ||
+           st.st_mtim.tv_sec != bg_seen.st_mtim.tv_sec || st.st_mtim.tv_nsec != bg_seen.st_mtim.tv_nsec ||
+           st.st_ctim.tv_sec != bg_seen.st_ctim.tv_sec || st.st_ctim.tv_nsec != bg_seen.st_ctim.tv_nsec;
+}
 static void load_bg(const char *path, long expected) {
     char p[600]; snprintf(p, sizeof p, "%s%s", sysroot, path);
-    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); have_bg = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); have_bg = 0; bg_retry = 1; memset(&bg_seen, 0, sizeof bg_seen);
     if (fd < 0) { LOG("background %s: %s (plain white instead)", p, strerror(errno)); return; }
+    if (fstat(fd, &bg_seen)) memset(&bg_seen, 0, sizeof bg_seen);
     static uint8_t buf[ELK_W * ELK_H + 256]; size_t n = 0; ssize_t r;
     while (n < sizeof buf && (r = read(fd, buf + n, sizeof buf - n)) > 0) n += (size_t)r;
     close(fd);
     long seq; if (elk_parse_pgm(buf, n, bg, &seq)) { LOG("WARN background %s: not a 720x1440 8-bit PGM (%zu bytes): plain white instead", p, n); return; }
-    if (expected > 0 && seq != expected) return;
-    have_bg = 1; LOG("background loaded (seq %ld)", seq);
+    if (expected > 0 && seq != expected) { LOG("background %s: seq %ld, %ld expected (copy not done yet): plain white, read again when the file changes", p, seq, expected); return; }
+    have_bg = 1; bg_retry = 0; LOG("background loaded (seq %ld)", seq);
 }
 static int refresh_bg(enum bg_source source) {
     static enum bg_source previous;
@@ -193,13 +208,14 @@ static int refresh_bg(enum bg_source source) {
         prop_get("vendor.dualux.lock_lcd_seq", value, sizeof value);
         if (requested > 0 && requested == atol(value)) seq = requested;
     }
-    if (source == previous && seq == previous_seq) return 0;
+    const char *path = source == BG_PHOTO ? bg_path : source == BG_LCD && seq ? lcd_bg_path : NULL;
+    int same = source == previous && seq == previous_seq;
+    if (same && !(bg_retry && path && bg_file_changed(path))) return 0;
     previous = source;
     previous_seq = seq;
-    have_bg = 0;
-    if (source == BG_PHOTO) load_bg(bg_path, 0);
-    if (source == BG_LCD && seq) load_bg(lcd_bg_path, seq);
-    return 1;
+    have_bg = 0; bg_retry = 0;
+    if (path) load_bg(path, source == BG_LCD ? seq : 0);
+    return !same || have_bg;	/* a retry that fails again changes nothing on the screen */
 }
 
 /* ---------------- battery ---------------- */

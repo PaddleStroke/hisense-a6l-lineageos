@@ -15,6 +15,9 @@
  *    "a6l-eink-rear-touch" sized like the front display (idc: internal, display 0). Mirror off: dropped.
  *    eink-round10: when forwarding starts (mirror ON, front screen back on) contacts already down are ignored until
  *    lifted; after mirror ON new contacts are also held until the e-ink shows its first page (or --touch-guard-ms).
+ *    20 Nov 2026: forwarded only while the e-ink is the active face (vendor.dualux.state = eink*; unset = no a6l_dualux,
+ *    as before). With "mirror on the e-ink while using the LCD" (state lcd, mode mirror) the picture is mirrored but
+ *    rear contacts are dropped: fingers holding the phone no longer tap and swipe in the app shown on the LCD.
  *
  * Capture sources (--source):
  *   drm (default, ROM): LCD CRTC planes via GETFB2 + PRIME mmap (CAP_SYS_ADMIN, never DRM master; linear buffers only).
@@ -915,6 +918,18 @@ static void touch_gate_open(const char *why) {	/* under touch_mu */
     touch_gate = 0; LOG("rear touch: guard ended (%s), %u contact(s) held back", why, touch_gate_ignored);
 }
 static void touch_gate_page_shown(void) { touch_lock(); touch_gate_open("first page shown on the e-ink"); touch_unlock(); }
+/* 20 Nov 2026: the rear panel is an input device of the e-ink face only. a6l_dualux turns the mirror on in LCD mode too
+ * when persist.sys.a6l.dualux.mirror_in_lcd = 1 (Settings: "also show the LCD content on the e-ink"); forwarding then
+ * injected the fingers that hold the phone into the LCD's foreground app. rear_face = the e-ink is the active face:
+ * vendor.dualux.state starts with "eink". No state (no a6l_dualux: --no-props, host tests, the old --key-dev auto mode
+ * where this daemon owns the key) = yes, as before. Read at mirror ON / front screen on and at every property poll;
+ * a change to the LCD lifts forwarded contacts, a change to the e-ink starts forwarding like mirror ON (round-10 rules). */
+static int rear_face = 1, rear_face_guard;	/* _guard: the face became the e-ink while not forwarding (paused / mirror off) */
+static int rear_face_read(void) {
+    char st[32];
+    if (!use_props || prop_get("vendor.dualux.state", st, sizeof st) <= 0) return 1;
+    return !strncmp(st, "eink", 4);
+}
 static int suppress_drag_frames(void) { return use_props && prop_int("sys.a6l.eink.no_animations", 0); }
 static struct tmap tm;
 /* eink-round11: e-ink warm-up during the LCD -> e-ink switch. a6l_dualux publishes the switch request
@@ -1216,6 +1231,12 @@ int main(int argc, char **argv) {
           if (rp && ack_policy && suppress_drag_frames()) pol_gesture_released(ack_policy, rt); }
         /* mode transitions */
         if (t >= next_props) { next_props = t + (use_props && prop_int("sys.a6l.dualux.theme_sync", 0) ? 0.05 : 0.5); int m1, r1; read_props(&m1, &r1);
+            { int rf = rear_face_read();	/* 20 Nov 2026: rear touch follows the active face (see rear_face) */
+              if (rf != rear_face) { rear_face = rf; touch_lock();
+                  if (!rf) { forward = 0; touch_release_all(); LOG("rear touch: not forwarded (the LCD is the active screen)"); }
+                  else if (active && !paused) touch_enable("the e-ink is the active screen", 1);
+                  else rear_face_guard = 1;	/* forwarding starts at mirror ON / front screen on, with the first-page guard */
+                  touch_unlock(); } }
             if (use_props && !active && mode != EINK_MIRROR) prewarm_check(t);	/* eink-round11 */
             if (use_props) { int mx = prop_int("persist.vendor.eink.idle_max_ms", idle_max_ms), kn = prop_int("persist.vendor.eink.idle_knee", idle_knee);	/* eink-round9 */
                 if (mx != ibo.max_ms || kn != ibo.knee) { ibo.max_ms = mx; ibo.knee = kn > 0 ? kn : 10; LOG("idle back-off: max %d ms, knee %d captures%s", mx, ibo.knee, mx <= ibo.base_ms ? " (off)" : ""); } }
@@ -1238,7 +1259,9 @@ int main(int argc, char **argv) {
          * every screen switch reset it, so with frequent switches the periodic ghost cleanup never came) */
         if (mode == EINK_MIRROR && !active) { active = 1; if (!refresh_mode[0]) pcfg.reading = reading; { int keep_reading_n = ps.reading_n, keep_clean_n = ps.clean_n; pol_init(&ps, &pcfg, t); ps.reading_n = keep_reading_n; ps.clean_n = keep_clean_n; } policy_epoch++; have_prev = have_shown = 0; staged.valid = 0;
             if (use_props) touch_guard_ms = prop_int("sys.a6l.eink.touch_guard_ms", touch_guard_ms);
-            touch_lock(); touch_enable("mirror ON", 1); touch_unlock(); LOG("mirror ON%s", reading ? " (reading)" : ""); next_cap = t; idle_bo_reset(&ibo); }
+            rear_face = rear_face_read(); rear_face_guard = 0;
+            touch_lock(); if (rear_face) touch_enable("mirror ON", 1); else LOG("rear touch: not forwarded (mirror ON while the LCD is the active screen)"); touch_unlock();
+            LOG("mirror ON%s", reading ? " (reading)" : ""); next_cap = t; idle_bo_reset(&ibo); }
         if (mode != EINK_MIRROR && active) { active = 0; staged.valid = 0; policy_epoch++; touch_lock(); forward = 0; touch_release_all(); touch_unlock(); qn = 0; queue_cmd("power off", 0); LOG("mirror OFF (e-ink keeps the last picture)"); }
         if (!dry && epd < 0) epd_connect();
         { static double next_touch_scan; touch_lock(); if (touch_fd < 0 && t >= next_touch_scan) { next_touch_scan = t + 5; input_quiet = 1; touch_attach(); input_quiet = 0; } touch_unlock(); }
@@ -1347,7 +1370,9 @@ int main(int argc, char **argv) {
          * the LCD power-on (7 Oct 12:14:04: "front screen on: resumed" 479.84 -> "e-ink CRTC 70 modeset" 480.19 -> "power
          * off" 481.43, with LCD vblank timeouts around it). Re-read the mode before the first frame after a pause. */
         if (paused && use_props && mode_forced < 0) { char mv[16]; if (prop_get(P_MODE, mv, sizeof mv) > 0 && mode_parse(mv, mode) != EINK_MIRROR) { next_props = 0; continue; } }
-        if (paused) { KLOG("front screen on: resumed"); paused = 0; touch_lock(); touch_enable("front screen on", 0); touch_unlock(); idle_bo_reset(&ibo); }
+        if (paused) { KLOG("front screen on: resumed"); paused = 0;
+            int guard = rear_face_guard || !rear_face; rear_face = rear_face_read();	/* 20 Nov 2026: only on the e-ink face */
+            touch_lock(); if (rear_face) { touch_enable("front screen on", guard); rear_face_guard = 0; } touch_unlock(); idle_bo_reset(&ibo); }
         fails = 0; double tcap = now() - t0;
         double tr = now(); resample(); cur_land = out_w > out_h; tiles(cur_t); double tresample = now() - tr;
         est_capture_s = 0.7 * est_capture_s + 0.3 * (tcap + tresample);

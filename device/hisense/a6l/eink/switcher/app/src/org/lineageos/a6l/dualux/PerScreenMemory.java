@@ -163,10 +163,13 @@ final class PerScreenMemory {
             @Override public String appearance() { return Dualux.get(Dualux.APPEARANCE, ""); }
             @Override public String themeReady() { return Dualux.get(Dualux.THEME_READY, ""); }
             @Override public void notifyWindow(String pair, boolean ready) {
-                // Unlike local reportSyspropChanged(), this dispatches callbacks in system_server.
+                // Unlike local reportSyspropChanged(), this dispatches callbacks in system_server (WM) and, because
+                // only ActivityManagerService.onTransact fans SYSPROPS_TRANSACTION out to every app process, in
+                // SystemUI too (keyguard re-theme callback of frameworks/base 0005: the "window" binder reached
+                // system_server only, so the keyguard kept its LCD text colour after a switch).
                 Parcel data = null;
                 try {
-                    IBinder window = ServiceManager.checkService(Context.WINDOW_SERVICE);
+                    IBinder window = ServiceManager.checkService(Context.ACTIVITY_SERVICE);
                     if (window == null || !WindowPropertyNotifier.current(pair, ready, this)) return;
                     data = Parcel.obtain();
                     boolean queued = window.transact(IBinder.SYSPROPS_TRANSACTION, data, null,
@@ -278,7 +281,7 @@ final class PerScreenMemory {
         if (Process.myUid() != Process.SYSTEM_UID) return;
         Parcel data = null;
         try {
-            IBinder window = ServiceManager.checkService(Context.WINDOW_SERVICE);
+            IBinder window = ServiceManager.checkService(Context.ACTIVITY_SERVICE);	// AMS: system_server + every app
             if (window == null) return;
             data = Parcel.obtain();
             window.transact(IBinder.SYSPROPS_TRANSACTION, data, null, IBinder.FLAG_ONEWAY);

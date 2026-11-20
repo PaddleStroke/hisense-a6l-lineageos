@@ -71,6 +71,23 @@ os.makedirs(R + "/data/a6l_eink_lock", exist_ok=True); open(R + "/data/a6l_eink_
 t = time.monotonic(); w(P + "/persist.sys.a6l.eink.lock_bg", "image"); w(P + "/vendor.dualux.lock_bg_seq", 5); time.sleep(0.6)
 last = newest(); px = open(last, "rb").read()[-FR:]
 check(len(since(t, "lockframe")) >= 1 and px[0] == 77 and px[-1] == 77, "new picture copied by init (vendor.dualux.lock_bg_seq): redrawn with it")
+# 20 Nov 2026: LCD wallpaper copy race. init's run for lock_lcd_seq=0 copied the OLD lcd.pgm but acknowledged the new N;
+# the correct copy of its second run (same value N) must still be read (before: white until the next wallpaper change)
+LCDP = R + "/data/vendor/a6l_eink_lock/lcd.pgm"; os.makedirs(os.path.dirname(LCDP), exist_ok=True)
+open(LCDP, "wb").write(b"P5\n# a6l-lock seq=6\n720 1440\n255\n" + bytes([99]) * FR)
+t = time.monotonic(); w(P + "/persist.sys.a6l.eink.lock_bg", "lcd"); w(P + "/sys.a6l.eink.lock_lcd_seq", 6); w(P + "/vendor.dualux.lock_lcd_seq", 6); time.sleep(0.6)
+px = open(newest(), "rb").read()[-FR:]
+check(since(t, "lockframe") and px[0] == 99 and px[-1] == 99, "LCD wallpaper seq 6 copied and acknowledged: redrawn with it")
+t = time.monotonic(); w(P + "/sys.a6l.eink.lock_lcd_seq", 7); w(P + "/vendor.dualux.lock_lcd_seq", 7); time.sleep(0.6)   # lcd.pgm still seq 6
+px = open(newest(), "rb").read()[-FR:]
+check(since(t, "lockframe") and px[0] == 255 and "seq 6, 7 expected" in open(os.path.join(W, "einklock_e2e.log")).read(),
+      "LCD wallpaper acknowledged as 7 while lcd.pgm is still seq 6: plain white, mismatch logged")
+time.sleep(0.5)
+with open(LCDP, "wb") as f: f.write(b"P5\n# a6l-lock seq=7\n720 1440\n255\n" + bytes([33]) * FR)   # init's copy: same file, truncated
+t = time.monotonic(); time.sleep(0.7)
+px = open(newest(), "rb").read()[-FR:]
+check(since(t, "lockframe") and px[0] == 33 and px[-1] == 33, "init's second copy (seq 7, no property change): read again and redrawn with it")
+w(P + "/persist.sys.a6l.eink.lock_bg", "image"); time.sleep(0.6)
 t = time.monotonic(); w(P + "/sys.a6l.eink.lock_bg_owner", 0); time.sleep(0.6)
 px = open(newest(), "rb").read()[-FR:]
 check(since(t, "lockframe") and px[0] == 255 and px[-1] == 255, "revoking owner access redraws with a public background")

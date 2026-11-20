@@ -3,7 +3,10 @@ Subject: [PATCH] hwc: blank the independent backlight with display power
 
 The A6L LCD remains lit after CRTC shutdown because WLED is independently
 controlled. Blank it on power-off, retain brightness updates while off, and
-restore the requested value on wake. SysfsBacklightController retains the
+restore the requested value on wake. An explicit "off" request (-1) is
+remembered too: nothing is restored at power-on then, the framework's next
+brightness request lights the panel (no flash at the pre-sleep level over a
+frame that is not drawn yet). SysfsBacklightController retains the
 existing dualux hold, so waking the compositor cannot light the front LCD
 while the rear e-ink screen is selected.
 
@@ -58,7 +61,7 @@ while the rear e-ink screen is selected.
    }
    return HwcDisplay::Error::kNone;
  }
-@@ -1486,8 +1506,15 @@
+@@ -1486,8 +1506,17 @@
    if (!HasBacklight()) {
      return false;
    }
@@ -67,6 +70,8 @@ while the rear e-ink screen is selected.
 +  }
 +  if (brightness >= 0.0F) {
 +    last_brightness_ = brightness;
++  } else {
++    last_brightness_.reset();
 +  }
    return backlight_controller_->SetBrightness(
 -      brightness >= 0.0F ? std::optional<float>(brightness) : std::nullopt);

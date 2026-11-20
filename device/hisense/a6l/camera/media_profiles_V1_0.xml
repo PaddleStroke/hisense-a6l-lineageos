@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 8 Oct 2026: high = 720p30 on every camera. The libcamera HAL rejects a 1920x1080 video stream next to the
+<!-- 20 Nov 2026: no "480p" (720x480) profile: the HAL lists no 720x480 stream (320x240, 640x480, 1280x720, ... only;
+     HAL r15 log 12 Oct), so CamcorderProfile.QUALITY_480P pointed apps at a size they could not configure. "low" stays 640x480.
+     8 Oct 2026: high = 720p30 on every camera. The libcamera HAL rejects a 1920x1080 video stream next to the
      1600x1200 preview (configureStreams: inputs/outputs not supported), so 1080p entries stay out until it supports that pair.
      venus-impl (6 Oct 2026): 30 fps profiles for the Venus hardware encoder with the hardware ISP (NV12 ~30 fps);
      rear cameras high = 1080p30 at 20 Mb/s (stock 20 Mb/s), 720p30 at 12 Mb/s (stock 14). Apply only after stage C passes.
@@ -75,10 +77,6 @@
             <Video codec="h264" bitRate="12000000" width="1280" height="720" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
         </EncoderProfile>
-        <EncoderProfile quality="480p" fileFormat="mp4" duration="30">
-            <Video codec="h264" bitRate="2000000" width="720" height="480" frameRate="30" />
-            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
-        </EncoderProfile>
         <EncoderProfile quality="720p" fileFormat="mp4" duration="30">
             <Video codec="h264" bitRate="12000000" width="1280" height="720" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
@@ -97,10 +95,6 @@
             <Video codec="h264" bitRate="12000000" width="1280" height="720" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
         </EncoderProfile>
-        <EncoderProfile quality="480p" fileFormat="mp4" duration="30">
-            <Video codec="h264" bitRate="2000000" width="720" height="480" frameRate="30" />
-            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
-        </EncoderProfile>
         <EncoderProfile quality="720p" fileFormat="mp4" duration="30">
             <Video codec="h264" bitRate="12000000" width="1280" height="720" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
@@ -117,10 +111,6 @@
         </EncoderProfile>
         <EncoderProfile quality="high" fileFormat="mp4" duration="30">
             <Video codec="h264" bitRate="12000000" width="1280" height="720" frameRate="30" />
-            <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
-        </EncoderProfile>
-        <EncoderProfile quality="480p" fileFormat="mp4" duration="30">
-            <Video codec="h264" bitRate="2000000" width="720" height="480" frameRate="30" />
             <Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1" />
         </EncoderProfile>
         <EncoderProfile quality="720p" fileFormat="mp4" duration="30">
