@@ -15,6 +15,7 @@
 #include <aidlcommonsupport/NativeHandle.h>
 #include <cutils/properties.h>
 #include <cutils/trace.h>
+#include <memory>
 
 namespace android {
 namespace hardware {
@@ -308,8 +309,7 @@ Status CameraDeviceSession::importBuffer(int32_t streamId, uint64_t bufId, buffe
     if (cbs.count(bufId) == 0) {
         // Register a newly seen buffer
         buffer_handle_t importedBuf = buf;
-        sHandleImporter.importBuffer(importedBuf);
-        if (importedBuf == nullptr) {
+        if (!importedBuf || !sHandleImporter.importBuffer(importedBuf) || !importedBuf) {
             ALOGE("%s: output buffer for stream %d is invalid!", __FUNCTION__, streamId);
             return Status::INTERNAL_ERROR;
         } else {
@@ -333,54 +333,34 @@ Status CameraDeviceSession::importRequestImpl(const CaptureRequest& request,
     size_t numOutputBufs = request.outputBuffers.size();
     size_t numBufs = numOutputBufs + (hasInputBuf ? 1 : 0);
     // Validate all I/O buffers
-    std::vector<buffer_handle_t> allBufs;
-    std::vector<uint64_t> allBufIds;
-    allBufs.resize(numBufs);
-    allBufIds.resize(numBufs);
     allBufPtrs.resize(numBufs);
     allFences.resize(numBufs);
-    std::vector<int32_t> streamIds(numBufs);
 
-    for (size_t i = 0; i < numOutputBufs; i++) {
-        allBufs[i] = ::android::makeFromAidl(request.outputBuffers[i].buffer);
-        allBufIds[i] = request.outputBuffers[i].bufferId;
-        allBufPtrs[i] = &allBufs[i];
-        streamIds[i] = request.outputBuffers[i].streamId;
-    }
-    if (hasInputBuf) {
-        allBufs[numOutputBufs] = ::android::makeFromAidl(request.inputBuffer.buffer);
-        allBufIds[numOutputBufs] = request.inputBuffer.bufferId;
-        allBufPtrs[numOutputBufs] = &allBufs[numOutputBufs];
-        streamIds[numOutputBufs] = request.inputBuffer.streamId;
-    }
-
+    // AIDL owns the FDs. Delete only the temporary wrapper after the mapper imports it.
+    using BorrowedHandle = std::unique_ptr<native_handle_t, decltype(&native_handle_delete)>;
     for (size_t i = 0; i < numBufs; i++) {
-        Status st = importBuffer(streamIds[i], allBufIds[i], allBufs[i], &allBufPtrs[i],
-                                 // Disallow empty buf for input stream, otherwise follow
-                                 // the allowEmptyBuf argument.
-                                 (hasInputBuf && i == numOutputBufs) ? false : allowEmptyBuf);
+        const bool input = i == numOutputBufs;
+        const auto& buffer = input ? request.inputBuffer : request.outputBuffers[i];
+        const bool empty = buffer.buffer.fds.empty() && buffer.buffer.ints.empty();
+        BorrowedHandle handle(empty ? nullptr : ::android::makeFromAidl(buffer.buffer),
+                              native_handle_delete);
+        if (!empty && !handle) return Status::INTERNAL_ERROR;
+        Status st = importBuffer(buffer.streamId, buffer.bufferId, handle.get(), &allBufPtrs[i],
+                                 !input && allowEmptyBuf);
         if (st != Status::OK) {
             // Detailed error logs printed in importBuffer
             return st;
         }
     }
 
-    // All buffers are imported. Now validate output buffer acquire fences
-    for (size_t i = 0; i < numOutputBufs; i++) {
-        if (!sHandleImporter.importFence(
-                    ::android::makeFromAidl(request.outputBuffers[i].acquireFence), allFences[i])) {
-            ALOGE("%s: output buffer %zu acquire fence is invalid", __FUNCTION__, i);
+    // The importer duplicates the fence FD.
+    for (size_t i = 0; i < numBufs; i++) {
+        const auto& fence = (i == numOutputBufs ? request.inputBuffer : request.outputBuffers[i]).acquireFence;
+        const bool empty = fence.fds.empty() && fence.ints.empty();
+        BorrowedHandle handle(empty ? nullptr : ::android::makeFromAidl(fence), native_handle_delete);
+        if ((!empty && !handle) || !sHandleImporter.importFence(handle.get(), allFences[i])) {
+            ALOGE("%s: acquire fence for buffer %zu is invalid", __FUNCTION__, i);
             cleanupInflightFences(allFences, i);
-            return Status::INTERNAL_ERROR;
-        }
-    }
-
-    // Validate input buffer acquire fences
-    if (hasInputBuf) {
-        if (!sHandleImporter.importFence(::android::makeFromAidl(request.inputBuffer.acquireFence),
-                                         allFences[numOutputBufs])) {
-            ALOGE("%s: input buffer acquire fence is invalid", __FUNCTION__);
-            cleanupInflightFences(allFences, numOutputBufs);
             return Status::INTERNAL_ERROR;
         }
     }
@@ -1484,11 +1464,7 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
         result.inputBuffer.status = (BufferStatus)hal_result->input_buffer->status;
         // skip acquire fence since it's no use to camera service
         if (hal_result->input_buffer->release_fence != -1) {
-            native_handle_t* handle = native_handle_create(/*numFds*/ 1, /*numInts*/ 0);
-            handle->data[0] = hal_result->input_buffer->release_fence;
-            result.inputBuffer.releaseFence = makeToAidlIfNotNull(handle);
-        } else {
-            result.inputBuffer.releaseFence = makeToAidlIfNotNull(nullptr);
+            result.inputBuffer.releaseFence.fds.emplace_back(hal_result->input_buffer->release_fence);
         }
     } else {
         result.inputBuffer.streamId = -1;
@@ -1509,11 +1485,7 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
         result.outputBuffers[i].status = (BufferStatus)hal_result->output_buffers[i].status;
         // skip acquire fence since it's of no use to camera service
         if (hal_result->output_buffers[i].release_fence != -1) {
-            native_handle_t* handle = native_handle_create(/*numFds*/ 1, /*numInts*/ 0);
-            handle->data[0] = hal_result->output_buffers[i].release_fence;
-            result.outputBuffers[i].releaseFence = makeToAidlIfNotNull(handle);
-        } else {
-            result.outputBuffers[i].releaseFence = makeToAidlIfNotNull(nullptr);
+            result.outputBuffers[i].releaseFence.fds.emplace_back(hal_result->output_buffers[i].release_fence);
         }
     }
 
