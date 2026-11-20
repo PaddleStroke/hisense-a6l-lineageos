@@ -107,6 +107,7 @@ La Poste’s original Identité Numérique app passed activation and account use
 **Partitions the ROM uses.** The A6L has one eMMC, an A-only layout and no dynamic partitions.
 - The ROM writes `boot`, `dtbo`, `system` (EROFS) and `vendor` (EROFS).
 - A wipe zeroes the first MiB of `metadata` and of `userdata`. The first boot then formats both as ext4.
+  This resets the filesystem. Old data can remain recoverable from raw storage.
 - `recovery` holds the diagnostic recovery, which is the maintenance path. The ROM never writes it.
 - `vbmeta` stays stock (verification disabled; the unlocked bootloader accepts this).
 - Never written: `persist`, modem EFS (`modemst1/2`, `fsg`, `fsc`), `misc`, `devinfo`, the GPT and the bootloader
@@ -218,7 +219,7 @@ If a run stops: keep USB connected, do not retry blindly, and read `report.json`
 | Root / `adb root` | yes | no |
 | Kernel log kept after a crash | yes (copy in /data) | no |
 | SELinux | enforcing | enforcing |
-| Known issues | stability under load (open) | USB debugging comes up **enabled** (cause not found yet); setup with USB plugged in can loop ("Copy apps & data" crash), so unplug during setup; two hard resets seen, cause unknown |
+| Known issues | stability under load (open) | USB debugging comes up **enabled** on the published build. The init default is fixed in source and requires a new user build. Setup with USB plugged in can loop ("Copy apps & data" crash), so unplug during setup. Two hard resets were seen, cause unknown. |
 
 Build recipe for the user build: `build-user.sh check | build | sign | images | audit | prekit`. It lives in the
 ignored `firmware/` tree. The signing scripts are in `tools/release/` (`gen-release-keys.sh`, `sign-a6l-release.sh`).
@@ -291,6 +292,9 @@ Outline. **The public repository is not enough to reproduce a build.**
      - qemu: test boot in QEMU;
      - flash: install test on a virtual eMMC;
      - then it creates the kit.
+   - Use the same tag across `prep`, `build` and `boot`. Packaging requires a completed system and vendor build
+     for that tag. The staging phase rebuilds the charger, front touchscreen, and proximity modules against
+     the selected kernel's build objects.
    - Useful environment flags: `A6L_KERNEL=r5`, `A6L_SEPOLICY_ROM=1`, and `A6L_SELINUX_PREP=1` (required for enforcing
      and user builds).
 5. **Private inputs.** `tools/stage-rom-v2-prebuilts.sh` pulls firmware blobs and modules from local paths and from
@@ -308,10 +312,23 @@ Start with [docs/build-checkpoint.md](docs/build-checkpoint.md), [docs/merge-202
   step 3). It reads `/data` (not encrypted) for logs and tombstones, and it is the transport for every update.
 - **Phone stuck on a backlit black screen** after a restart with USB plugged in: unplug USB first, then force it off
   by holding Power, and reboot.
-- **Undo a keep-data update.** Re-flash the previous kit. If the update was run with `--backup-policy snapshot`,
+- **Undo a keep-data update.** If the update was run with `--backup-policy snapshot`,
   `Launch-RomUpdateV1.py --mode rollback --transport adb-recovery --update-capture <capture>/edl` writes the saved
   partitions back.
-  - Hash-only updates (the default) save no partition copies: roll back by flashing the previous kit.
+  - To resume an interrupted snapshot rollback, reuse the same `--update-capture` and add
+    `--resume-rollback <interrupted-rollback-capture>/edl`. The updater checks the original snapshot,
+    the interrupted write record and the protected-region hashes before proceeding.
+  - Hash-only updates (the default) save no partition copies. Make a fresh staging copy of the old image kit
+    (with `images/` and the original ROM v1 tools) and run
+    `Prepare-RomUpdateStage.py <fresh-old-kit> <currently-installed-kit>`. Run the regular keep-data update
+    from the resulting reverse kit if its compatibility check passes. The original forward kit still expects
+    its own predecessor and cannot serve as this reverse kit.
+  - If a hash-only update is interrupted and the phone is still in diagnostic recovery, run the same kit
+    with `--mode update --transport adb-recovery --resume-update <interrupted-update-capture>/edl`.
+    The receipt must be from a version of the worker that records both kits' image hashes. For an interrupted
+    wipe, also use `--wipe-data --confirm-wipe <serial> --from-recovery`.
+    The receipt authorizes rewriting its recorded incomplete partitions. It is for the interrupted operation
+    before any separate flash or restore has changed those partitions.
   - A rollback across a wipe is itself a wipe (see [4.4](#44-user-release-build-vs-userdebug-build)).
 - **Back to stock Android.** Use `Launch-RomV1Restore.py` over EDL with the `capture-rom-v1-install/` backup from the
   first install.
