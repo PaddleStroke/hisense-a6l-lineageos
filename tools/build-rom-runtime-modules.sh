@@ -14,7 +14,7 @@ D=$R/device/hisense/a6l/kernel
 K=${A6L_KERNEL_ROOT:-/home/a6l/kernel}
 LLVM_DIR=${A6L_KERNEL_LLVM_DIR:-/home/a6l/android/a6l-lineage24/prebuilts/clang/host/linux-x86/clang-r584948/bin}
 VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
-names="qcom_smbx edt-ft5x06 stk3338_a6l"
+names="qcom_smbx edt-ft5x06 stk3338_a6l a6l_sleepmeter"   # a6l_sleepmeter: sleep-current diagnostic (24 Nov 2026)
 case "${1:-}" in
     v67)
         objects=$K/out-a6l-phone-v67
@@ -45,6 +45,7 @@ trap 'rm -rf -- "$work"' EXIT
 cp "$base/drivers/power/supply/qcom_smbx.c" "$work/"
 cp "$base/drivers/input/touchscreen/edt-ft5x06.c" "$work/"
 cp "$D/stk3338/stk3338_a6l.c" "$work/"
+cp "$D/sleepmeter/a6l_sleepmeter.c" "$work/"
 for name in qcom_smbx-a6l-fcc-jeita qcom_smbx-a6l-hvdcp; do
     tr -d '\r' < "$D/power/smbx/$name.patch" |
         patch -s --no-backup-if-mismatch "$work/qcom_smbx.c"
@@ -53,7 +54,7 @@ for name in a6l-edt-ft5x06-ft8719-tddi a6l-edt-ft5x06-ft8719-charger-mode; do
     tr -d '\r' < "$D/$name.patch" |
         patch -s --no-backup-if-mismatch "$work/edt-ft5x06.c"
 done
-printf 'obj-m := qcom_smbx.o edt-ft5x06.o stk3338_a6l.o\n' > "$work/Kbuild"
+printf 'obj-m := qcom_smbx.o edt-ft5x06.o stk3338_a6l.o a6l_sleepmeter.o\n' > "$work/Kbuild"
 make -C "$objects" -j"${A6L_KERNEL_JOBS:-3}" M="$work" ARCH=arm64 LLVM="$LLVM_DIR/" W=1 modules
 if [ "$1" = installed ]; then
     # one M= directory per extra module, each with its own Kbuild (same flags as the installed VMA custom groups)

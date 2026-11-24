@@ -204,7 +204,9 @@ if [ "$A6L_KERNEL" = installed ]; then
     [ -e $P/lib/modules/$n ] || { echo "INSTALLED-SET missing $n"; bad=1; continue; }
     [ "$(sha256sum < $P/lib/modules/$n | cut -c1-64)" = "$sum" ] || { echo "INSTALLED-SET hash mismatch $n"; bad=1; }
   done < <(grep -v '^#' $INST_MAN)
-  for k in $P/lib/modules/*.ko; do grep -q "  $(basename $k)\$" $INST_MAN || { echo "INSTALLED-SET extra $(basename $k)"; bad=1; }; done
+  # a module that is not in the manifest is accepted only when the runtime build made it on purpose (a6l_sleepmeter)
+  for k in $P/lib/modules/*.ko; do grep -q "  $(basename $k)\$" $INST_MAN && continue
+    case " $(echo $RUNTIME_NAMES) " in *" $(basename $k) "*) echo "INSTALLED-SET added $(basename $k) (runtime build, not in the installed set)";; *) echo "INSTALLED-SET extra $(basename $k)"; bad=1;; esac; done
   [ $bad = 0 ] || { echo "staged modules differ from $(basename $INST_MAN)"; exit 1; }
   echo "INSTALLED-SET PASS: $(grep -vc '^#' $INST_MAN) modules, rebuilt on purpose: $(echo $RUNTIME_NAMES)"
 fi

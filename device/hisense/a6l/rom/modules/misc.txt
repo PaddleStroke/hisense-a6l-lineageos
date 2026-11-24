@@ -6,6 +6,9 @@ qcom-vadc-common.ko
 qcom-spmi-adc5.ko
 # fuel gauge (read-only telemetry for the health HAL; DT node from a6l-charger-v75)
 pmi8998_fg.ko
+# sleep-current diagnostic (24 Nov 2026, kernel/sleepmeter): read-only; publishes
+# /sys/class/power_supply/qcom-battery/a6l_sleep/{summary,history,report}. Remove the line to drop it.
+a6l_sleepmeter.ko
 # vibrator (misc2, 25 Sep 2026): the motor is on TLMM GPIO79 like stock timed-gpio (the PM660 haptics block is NOT wired to
 # it; stock has no qpnp-haptic driver). a6l_gpio_vib = LED class device "vibrator" (r5 review fix F49: what VibratorOL's
 # LedVibratorDevice drives; its FF name filter rejects our input device) + input FF device "a6l_gpio_vibrator" (a6l_vib
