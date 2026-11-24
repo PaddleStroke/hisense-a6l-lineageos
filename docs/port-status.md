@@ -18,6 +18,14 @@ Read from the spare (user build of 13 Oct, boot `ed338859`, vendor `4ddfbd57`) o
   the suspend for packets from the QMI WMS and Voice services only; the modem's network-state indications arrive
   several times a minute and must not wake it). Compiled against the installed kernel, 0 warnings, module ABI check
   passes for the whole installed set. **Not yet on the phone.**
+- **Test image staged, not flashed** (local `firmware/extracted/sleep-wake-20261124/`, README there has the session
+  steps). Selective rebuild of the installed vendor `4ddfbd57` -> `788e4ea1`: 1,516 files compared, only ten kernel
+  modules, the new `a6l_sleepmeter.ko` and its line in `etc/a6l/modules/misc.txt` differ. It carries the QRTR wake
+  fix, the meter (`/sys/class/power_supply/qcom-battery/a6l_sleep/{summary,history,report}`: battery current during
+  each suspend, and the devices, regulators and wakeup sources seen when entering suspend) and the rebuilt charger,
+  cpufreq OSM, IPA, MBHC, tmd3702, imx576, touch and stk3338 modules. Four keep-data kits (test, revert, and a boot
+  image `c5141074` = the installed boot without `pd_ignore_unused`, with its revert) passed stage verification in WSL
+  with the flashing tools of `main`. They still have to be copied to the laptop (it was off).
 - The framework's `ALLOW_DATA` retry loop is live on this build (1413 requests in 5.5 min of radio log); fixed in
   source on 20 Nov (`ce156e5`).
 
