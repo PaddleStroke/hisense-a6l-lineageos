@@ -1,0 +1,227 @@
+A6L: QRTR wakes the system for incoming calls and SMS (24 Nov 2026)
+
+Measured on the phone (captures/battery-20261124): an SMS or a call that
+arrived while the phone was suspended reached Android only at the next
+unrelated wakeup; 82 % of all wakeups were the e-ink minute tick. The QMI
+indication was already queued (delivered within milliseconds of the wake),
+so the modem link interrupt ran, but nothing ended the s2idle suspend.
+
+Only DATA packets from the QMI WMS (5) and Voice (9) services request a
+wakeup, through a timed wakeup source ("a6l-qrtr", wake_ms, default 1 s).
+Waking for every packet would keep the phone awake: the modem sends
+network-state indications several times a minute.
+
+Base: sdm660-mainline 7.2.3 net/qrtr/af_qrtr.c (a6l-baseline-7.2). qrtr.ko is
+rebuilt by tools/build-rom-runtime-modules.sh installed; its exports are
+unchanged. Module parameters: wake_ms (0 = off), wake_services, wake_events.
+
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2015, Sony Mobile Communications Inc.
+  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
+  */
++#include <linux/device.h>
+ #include <linux/module.h>
+ #include <linux/netlink.h>
+ #include <linux/qrtr.h>
+@@ -420,6 +421,118 @@
+ 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
+ }
+ 
++/*
++ * A6L: wake the system for incoming calls and SMS.
++ *
++ * The modem's rpmsg interrupt is IRQF_NO_SUSPEND: its handler runs while the
++ * system is in s2idle and queues the QMI indication on the socket, but nothing
++ * ends the suspend, so the frozen radio service only saw a call or an SMS at
++ * the next unrelated wakeup (in practice the e-ink minute tick: up to 60 s
++ * late, or never while that tick is off). Waking for every packet is not an
++ * option: the modem sends network-state indications several times a minute.
++ *
++ * So only DATA packets from the QMI services listed in wake_services (default
++ * WMS 5 and Voice 9) end the suspend, through a timed wakeup source that holds
++ * the system awake until the radio service has read the indication and taken
++ * its own wake lock. The remote ports of those services are learnt from the
++ * NEW_SERVER control packets that pass through qrtr_endpoint_post().
++ */
++#define A6L_WAKE_PORTS	16
++
++static unsigned int a6l_wake_ms = 1000;
++module_param_named(wake_ms, a6l_wake_ms, uint, 0644);
++MODULE_PARM_DESC(wake_ms, "A6L: ms to stay awake after a packet from a wake service (0 = never wake)");
++
++static unsigned int a6l_wake_services[8] = { 5, 9 };
++static unsigned int a6l_wake_services_n = 2;
++module_param_array_named(wake_services, a6l_wake_services, uint, &a6l_wake_services_n, 0444);
++MODULE_PARM_DESC(wake_services, "A6L: QMI service ids whose packets wake the system (default 5 = WMS, 9 = Voice)");
++
++static unsigned int a6l_wake_events;
++module_param_named(wake_events, a6l_wake_events, uint, 0444);
++MODULE_PARM_DESC(wake_events, "A6L: packets from a wake service seen so far");
++
++static struct wakeup_source *a6l_wake_ws;
++static DEFINE_SPINLOCK(a6l_wake_lock);
++static struct {
++	bool used;
++	u32 node;
++	u32 port;
++} a6l_wake_port[A6L_WAKE_PORTS];
++
++static bool a6l_wake_service(u32 service)
++{
++	unsigned int i;
++
++	for (i = 0; i < a6l_wake_services_n && i < ARRAY_SIZE(a6l_wake_services); i++)
++		if (a6l_wake_services[i] == service)
++			return true;
++	return false;
++}
++
++/* Remember (add) or forget the remote port of a service. A full table only loses the wake for the extra port. */
++static void a6l_wake_port_update(u32 node, u32 port, bool add)
++{
++	unsigned long flags;
++	int i, free = -1;
++
++	spin_lock_irqsave(&a6l_wake_lock, flags);
++	for (i = 0; i < A6L_WAKE_PORTS; i++) {
++		if (!a6l_wake_port[i].used) {
++			if (free < 0)
++				free = i;
++			continue;
++		}
++		if (a6l_wake_port[i].node == node && a6l_wake_port[i].port == port) {
++			a6l_wake_port[i].used = add;
++			free = -1;
++			add = false;
++			break;
++		}
++	}
++	if (add && free >= 0) {
++		a6l_wake_port[free].node = node;
++		a6l_wake_port[free].port = port;
++		a6l_wake_port[free].used = true;
++	}
++	spin_unlock_irqrestore(&a6l_wake_lock, flags);
++}
++
++/* The endpoint that reached @node is gone (modem restart): its ports mean nothing any more. */
++static void a6l_wake_node_gone(u32 node)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&a6l_wake_lock, flags);
++	for (i = 0; i < A6L_WAKE_PORTS; i++)
++		if (a6l_wake_port[i].node == node)
++			a6l_wake_port[i].used = false;
++	spin_unlock_irqrestore(&a6l_wake_lock, flags);
++}
++
++/* A DATA packet from (@node, @port) was queued on a local socket. */
++static void a6l_wake_on_data(u32 node, u32 port)
++{
++	unsigned int ms = READ_ONCE(a6l_wake_ms);
++	unsigned long flags;
++	bool wake = false;
++	int i;
++
++	spin_lock_irqsave(&a6l_wake_lock, flags);
++	for (i = 0; i < A6L_WAKE_PORTS; i++) {
++		if (a6l_wake_port[i].used && a6l_wake_port[i].node == node && a6l_wake_port[i].port == port) {
++			wake = true;
++			a6l_wake_events++;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&a6l_wake_lock, flags);
++
++	if (wake && ms && a6l_wake_ws)
++		pm_wakeup_ws_event(a6l_wake_ws, ms, true);
++}
++
+ /**
+  * qrtr_endpoint_post() - post incoming data
+  * @ep: endpoint handle
+@@ -437,10 +550,12 @@
+ 	struct qrtr_sock *ipc;
+ 	struct sk_buff *skb;
+ 	struct qrtr_cb *cb;
++	u32 src_node, src_port;
+ 	size_t size;
+ 	unsigned int ver;
+ 	size_t hdrlen;
+ 	int ret = 0;
++	u8 type;
+ 
+ 	if (len == 0 || len & 3)
+ 		return -EINVAL;
+@@ -527,11 +642,19 @@
+ 					       le32_to_cpu(pkt->server.instance));
+ 		if (ret)
+ 			goto err;
++
++		if (a6l_wake_service(le32_to_cpu(pkt->server.service)))
++			a6l_wake_port_update(le32_to_cpu(pkt->server.node),
++					     le32_to_cpu(pkt->server.port), true);
+ 	} else if (cb->type == QRTR_TYPE_DEL_SERVER) {
+ 		/* Remove QRTR device corresponding to service */
+ 		ret = ep->del_device(ep, le32_to_cpu(pkt->server.port));
+ 		if (ret)
+ 			goto err;
++
++		if (size >= sizeof(struct qrtr_ctrl_pkt))
++			a6l_wake_port_update(le32_to_cpu(pkt->server.node),
++					     le32_to_cpu(pkt->server.port), false);
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+@@ -541,12 +664,20 @@
+ 		if (!ipc)
+ 			goto err;
+ 
++		/* the receiver owns the skb (and its cb) once it is queued */
++		type = cb->type;
++		src_node = cb->src_node;
++		src_port = cb->src_port;
++
+ 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
+ 			qrtr_port_put(ipc);
+ 			goto err;
+ 		}
+ 
+ 		qrtr_port_put(ipc);
++
++		if (type == QRTR_TYPE_DATA)
++			a6l_wake_on_data(src_node, src_port);
+ 	}
+ 
+ 	return 0;
+@@ -649,6 +780,7 @@
+ 		if (*slot != node)
+ 			continue;
+ 		src.sq_node = iter.index;
++		a6l_wake_node_gone(iter.index);
+ 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_ATOMIC);
+ 		if (skb) {
+ 			pkt->cmd = cpu_to_le32(QRTR_TYPE_BYE);
+@@ -1323,6 +1455,9 @@
+ 	if (rc)
+ 		goto err_sock;
+ 
++	/* A6L: without it (allocation failure) the wake is simply not requested */
++	a6l_wake_ws = wakeup_source_register(NULL, "a6l-qrtr");
++
+ 	return 0;
+ 
+ err_sock:
+@@ -1335,6 +1470,8 @@
+ 
+ static void __exit qrtr_proto_fini(void)
+ {
++	wakeup_source_unregister(a6l_wake_ws);
++	a6l_wake_ws = NULL;
+ 	qrtr_ns_remove();
+ 	sock_unregister(qrtr_family.family);
+ 	proto_unregister(&qrtr_proto);

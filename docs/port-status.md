@@ -1,5 +1,26 @@
 # A6L port checklist
 
+## Sleep measurements on the spare — 24 Nov 2026
+
+Read from the spare (user build of 13 Oct, boot `ed338859`, vendor `4ddfbd57`) over adb; capture in
+`captures/battery-20261124/` (local only). Nothing was flashed.
+
+- **Sleep drain: about 134 mA average.** 99 % to 15 % in 23 h 46 min on battery (4.40 V to 3.56 V, about 3.5 %/h),
+  with the system suspended 94 % of that time (batterystats uptime 1 h 20 min, screen on under 6 min). The 12 Oct
+  measurement was 349 mA before the cpuidle fix, whose prediction was 30-55 mA. The CPUs do enter CPU power collapse
+  in s2idle (cpuidle counters), so the remainder is hardware left powered; not yet attributed. Candidates:
+  `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` on the kernel command line, the GPU runtime-PM hold,
+  no cluster/L2 power collapse, no RPM-assisted system sleep. A user build has no root to read the rails. **OPEN.**
+- **Calls and SMS do not wake the phone.** In the owner's test the SMS (and one call) reached Android within
+  milliseconds of the next wakeup, so the indication was already queued; 276 of 336 wakeups after a quiet period fell
+  on seconds 00-02 of a minute, the e-ink clock tick. An incoming call or SMS is therefore up to 60 s late, and not
+  delivered at all while that tick is off. Fix in source: `kernel/qrtr/a6l-qrtr-wake-voice-sms.patch` (qrtr.ko ends
+  the suspend for packets from the QMI WMS and Voice services only; the modem's network-state indications arrive
+  several times a minute and must not wake it). Compiled against the installed kernel, 0 warnings, module ABI check
+  passes for the whole installed set. **Not yet on the phone.**
+- The framework's `ALLOW_DATA` retry loop is live on this build (1413 requests in 5.5 min of radio log); fixed in
+  source on 20 Nov (`ce156e5`).
+
 ## Source review and OTA preparation — 20 Nov 2026
 
 **Nothing from this review has been built into an image or run on a phone. No release (OTA-capable) build exists.
