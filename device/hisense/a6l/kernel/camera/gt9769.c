@@ -235,7 +235,16 @@ static const struct of_device_id gt9769_of_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gt9769_of_table);
 
-static DEFINE_RUNTIME_DEV_PM_OPS(gt9769_pm_ops, gt9769_suspend, gt9769_resume, NULL);
+/*
+ * A6L (24 Nov 2026, sleep drain): the camera service keeps the lens sub-device open from boot, so the driver stayed
+ * runtime-active (a6l_sleepmeter report: "4-000c active usage=1") and, having no system sleep callbacks, kept the
+ * actuator and its supply powered through every suspend. Park and power it down across system suspend as well; the
+ * runtime state is restored at resume when a file handle is still open.
+ */
+static const struct dev_pm_ops gt9769_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	RUNTIME_PM_OPS(gt9769_suspend, gt9769_resume, NULL)
+};
 
 static struct i2c_driver gt9769_i2c_driver = {
 	.driver = {
