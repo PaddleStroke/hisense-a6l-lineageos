@@ -91,6 +91,12 @@ CMDLINE = ('console=ttyMSM0,115200n8 earlycon=a6lfb keep_bootcon androidboot.har
 # persist context=) into the first-stage ramdisk. Both unset = the r3 boot.img, byte-for-byte.
 if os.environ.get('A6L_SELINUX', 'permissive') == 'enforcing':
     CMDLINE = CMDLINE.replace(' androidboot.selinux=permissive', '')
+# sleep drain (24 Nov 2026): A6L_CMDLINE_DROP="arg1 arg2" removes boot arguments for an attended A/B boot image, e.g.
+# pd_ignore_unused (the A6L genpd sync-state patch keeps every bootloader-enabled power domain on while it is set,
+# docs/keep-boot-domains-20260915.md). Each argument must be present. Unset = the cmdline above, byte for byte.
+for _drop in os.environ.get('A6L_CMDLINE_DROP', '').split():
+    assert _drop in CMDLINE.split(' '), 'A6L_CMDLINE_DROP: %r is not on the cmdline' % _drop
+    CMDLINE = ' '.join(a for a in CMDLINE.split(' ') if a != _drop)
 FSTAB_NAME = 'fstab.qcom.fbe' if os.environ.get('A6L_FSTAB') == 'fbe' else 'fstab.qcom'
 # bug hunt round2 install-tools (29 Sep 2026): the FBE fstab (fileencryption=) with a kernel built without CONFIG_FS_ENCRYPTION
 # (the V67 Image: "# CONFIG_FS_ENCRYPTION is not set") gives an image that cannot set up /data encryption on its first boot
