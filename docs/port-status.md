@@ -1,5 +1,25 @@
 # A6L port checklist
 
+## Sleep/wake test session on the spare — 24 Nov 2026, evening
+
+State of the spare after the session: **boot `c5141074`** (the installed boot without `pd_ignore_unused`), **vendor
+`788e4ea1`** (test image), system and DTBO unchanged, data kept, stay-awake off. Session log and kits:
+local `firmware/extracted/sleep-wake-20261124/README.md`; captures on the laptop in
+`~/A6L-usb-20260915/sleep-wake-session-20261124/`.
+
+- **Calls and SMS wake the phone: verified.** With `qrtr.ko` patched, three SMS and a call each ended a real suspend
+  at a time off the minute boundary and reached Android about 1 s later (meter history matched against the radio log).
+- **cpufreq OSM module with the review changes: boots and scales** (minimum 633.6 / 1113.6 MHz, maximum unchanged).
+  No soak test yet.
+- **Sleep current measured with `a6l_sleepmeter`: about 100 mA**, and it does not come from the radios or the e-ink
+  clock: airplane mode about 93 mA, Wi-Fi and Bluetooth off about 96 mA, e-ink clock off about 95 mA.
+- The meter's report at suspend entry lists as active or pinned on: ipa, gpu + iommu, dwc3 + qusb2 phy, sdhci, an
+  i2c bus, and the gt9769 focus actuator (held open by the camera service; fixed in source, `60af695`).
+- The boot image without `pd_ignore_unused` boots normally. **Its sleep current has not been measured yet.**
+- Vendor v2 (`7564d0c2` = test image + gt9769 fix) is staged and verified on the laptop for either boot image; not
+  flashed.
+- Seen in passing: after a SIM is inserted the Dialer visual-voicemail job holds a partial wakelock for minutes.
+
 ## Sleep measurements on the spare — 24 Nov 2026
 
 Read from the spare (user build of 13 Oct, boot `ed338859`, vendor `4ddfbd57`) over adb; capture in
