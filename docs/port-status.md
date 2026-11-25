@@ -3,10 +3,11 @@
 ## Sleep-current hunt on the spare — 25 Nov 2026
 
 State of the spare: **boot `0bd33e3c`** (the installed boot without `clk_ignore_unused`, `pd_ignore_unused` and
-`regulator_ignore_unused`), **vendor `7564d0c2`** (test image + gt9769 suspend fix), system and DTBO unchanged, data
-kept, stay-awake off, no SIM (the owner keeps it in his phone between tests). Log, scripts and receipts: local
+`regulator_ignore_unused`), **vendor `64770965`** (test image + gt9769 suspend fix + the meter with the RPM sleep
+statistics, A/B test off), system and DTBO unchanged, data kept, stay-awake off, no SIM (the owner keeps it in the
+main phone between tests). Log, scripts and receipts: local
 `firmware/extracted/sleep-wake-20261124/README.md`; captures on the laptop in
-`~/A6L-usb-20260915/sleep-wake-session-20261124/` (`t4` to `t9`).
+`~/A6L-usb-20260915/sleep-wake-session-20261124/` (`t4` to `t15`).
 
 The sleep current is still **about 100 mA** and every change tried so far leaves it there:
 
@@ -17,6 +18,10 @@ The sleep current is still **about 100 mA** and every change tried so far leaves
 | Boot without `pd_ignore_unused` (2 h 30, 174 suspends) | 98.4 mA |
 | + gt9769 focus actuator powered down in suspend (9.4 h, 604 suspends) | 97.8 mA |
 | + boot without `clk_ignore_unused` and `regulator_ignore_unused` | about 100 mA |
+| e-ink supplies gpio42 + gpio56 low in suspend (meter A/B test) | 2 to 5 mA less |
+| front touch reset gpio66 / rear touch reset gpio65 low in suspend | no change |
+| TPS65185 WAKEUP gpio80 + VIN gpio2 + camera 2.8 V gpio51 low in suspend | no change |
+| LCD supply enable gpio74 low in suspend | about 4 mA less |
 
 - The phone boots and works without the three `*_ignore_unused` arguments (screen, touch, Wi-Fi, charging, cpufreq
   checked; camera, audio, e-ink and calls not yet re-tested on that boot).
@@ -29,12 +34,23 @@ The sleep current is still **about 100 mA** and every change tried so far leaves
   290k-830k rejections 100 s after boot), which leaves WFI only. Reverted. Together with the October result for the
   mainline IDs this means the firmware takes a cluster state only from the last CPU of the cluster: it needs
   last-CPU (OS-initiated style) entry in the kernel, not a DT change.
+- **The SoC never reaches a system low-power state, and the RPM says why** (meter file `a6l_sleep/rpm`, 30 min after
+  boot of which 25 min suspended, `t15-meter.txt`): system `vmin` count 0 and `vlow` count 0; master **APSS 0
+  shutdowns** (this kernel never tells the RPM it is down: no cluster / system sleep entry); master **ADSP 11
+  shutdowns, the last one 65 s after RPM start, awake ever since**; MPSS 1,726 shutdowns and asleep 89 % of the
+  time (the modem is fine); CDSP 0 (not started by the port); TZ 0. Two blockers: APSS and ADSP.
+- The LCD bias (PM660L LAB/IBB) is already off in suspend (enable bit clear, status off); of the LCD supplies only
+  gpio74 (stock `qcom,platform-lcd-vdd-en1`, absent from the port's DT) stays on.
+- The meter's A/B test (`ab_sets`, one pin group driven low per suspend in rotation with plain suspends) is how the
+  four GPIO rows above were measured. It is off unless the module is loaded with `ab_sets`.
 - This recovery has no `reboot`/`poweroff`; after a kit the phone is restarted with sync + `echo b >
   /proc/sysrq-trigger` over adb.
-- The owner reports that this spare arrived with water in the top of the box (earpiece dead since). He does not
+- The owner reports that this spare arrived with water in the top of the box (earpiece dead since) and does not
   remember abnormal standby drain on stock. A hardware leak is not excluded.
-- **OPEN.** Not yet tried: the floor measured in the recovery (root, charging disabled), a module-blacklist bisect,
-  system-level sleep with the RPM handshake.
+- **OPEN.** What keeps the ADSP awake after the first minute (audio clock votes, sensors, fastrpc; this kernel has no
+  smp2p `sleepstate` driver, which stock uses to tell the ADSP that the AP sleeps). APSS shutdown: last-CPU cluster
+  entry and system-level sleep with the RPM handshake. Small fixes found on the way: gpio74 and the e-ink supplies
+  off with their panels (about 4 mA and 2 to 5 mA).
 
 ## Sleep/wake test session on the spare — 24 Nov 2026, evening
 
