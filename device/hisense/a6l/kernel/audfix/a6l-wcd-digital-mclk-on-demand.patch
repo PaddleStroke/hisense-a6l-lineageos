@@ -1,0 +1,251 @@
+--- a/sound/soc/codecs/msm8916-wcd-digital.c
++++ b/sound/soc/codecs/msm8916-wcd-digital.c
+@@ -7,6 +7,9 @@
+ #include <linux/delay.h>
+ #include <linux/types.h>
+ #include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+@@ -226,7 +229,105 @@
+ 
+ struct msm8916_wcd_digital_priv {
+ 	struct clk *ahbclk, *mclk;
+-};
++	/* A6L: MCLK on demand (see a6l_dig_mclk_event) */
++	void __iomem *base;
++	struct mutex mclk_lock;
++	struct delayed_work mclk_off_work;
++	unsigned int mclk_users;	/* DAPM "MCLK" supply */
++	bool mclk_on;
++};
++
++/*
++ * A6L (25 Nov 2026, sleep-current hunt): MCLK on demand.
++ *
++ * On SDM660 this codec's MCLK is the ADSP clock LPASS_CLK_ID_INT_MCLK_0 (q6afecc). The driver used to enable it in
++ * probe and keep it for good, which is harmless on MSM8916 (a GCC clock) but on SDM660 is a permanent clock request
++ * on the ADSP: the RPM master statistics show the ADSP shutting down 11 times in its first minute and never again
++ * once the sound card is up, and with it the SoC never reaches a system low-power state.
++ *
++ * Stock gates this clock the same way (msm_dig_cdc: MCLK around every register access, and while a path is up):
++ *  - the DAPM supply "MCLK" holds the clock while a path that needs it is powered;
++ *  - the register accessors turn it on when it is off (the codec registers are clocked by it) and it is released
++ *    A6L_MCLK_IDLE_MS after the last access when no path holds it.
++ * a6l_mclk_always_on=1 (module parameter) restores the old behaviour.
++ */
++#define A6L_MCLK_IDLE_MS	500
++
++static bool a6l_mclk_always_on;
++module_param(a6l_mclk_always_on, bool, 0444);
++MODULE_PARM_DESC(a6l_mclk_always_on, "A6L: keep the codec MCLK (an ADSP clock on SDM660) enabled for good (default 0)");
++
++static int a6l_dig_mclk_on_locked(struct msm8916_wcd_digital_priv *priv)
++{
++	int ret;
++
++	if (priv->mclk_on)
++		return 0;
++	ret = clk_prepare_enable(priv->mclk);
++	if (!ret)
++		priv->mclk_on = true;
++	return ret;
++}
++
++static void a6l_dig_mclk_off_work(struct work_struct *work)
++{
++	struct msm8916_wcd_digital_priv *priv =
++		container_of(to_delayed_work(work), struct msm8916_wcd_digital_priv, mclk_off_work);
++
++	mutex_lock(&priv->mclk_lock);
++	if (priv->mclk_on && !priv->mclk_users && !a6l_mclk_always_on) {
++		clk_disable_unprepare(priv->mclk);
++		priv->mclk_on = false;
++	}
++	mutex_unlock(&priv->mclk_lock);
++}
++
++static void a6l_dig_mclk_idle(struct msm8916_wcd_digital_priv *priv)
++{
++	mod_delayed_work(system_wq, &priv->mclk_off_work, msecs_to_jiffies(A6L_MCLK_IDLE_MS));
++}
++
++static int a6l_dig_reg_read(void *context, unsigned int reg, unsigned int *val)
++{
++	struct msm8916_wcd_digital_priv *priv = context;
++	int ret;
++
++	mutex_lock(&priv->mclk_lock);
++	ret = a6l_dig_mclk_on_locked(priv);
++	if (!ret)
++		*val = readl(priv->base + reg);
++	mutex_unlock(&priv->mclk_lock);
++	if (!ret)
++		a6l_dig_mclk_idle(priv);
++	return ret;
++}
++
++static int a6l_dig_reg_write(void *context, unsigned int reg, unsigned int val)
++{
++	struct msm8916_wcd_digital_priv *priv = context;
++	int ret;
++
++	mutex_lock(&priv->mclk_lock);
++	ret = a6l_dig_mclk_on_locked(priv);
++	if (!ret)
++		writel(val, priv->base + reg);
++	mutex_unlock(&priv->mclk_lock);
++	if (!ret)
++		a6l_dig_mclk_idle(priv);
++	return ret;
++}
++
++/* devm action: registered before the regmap and the component, so it runs after both are gone */
++static void a6l_dig_mclk_release(void *data)
++{
++	struct msm8916_wcd_digital_priv *priv = data;
++
++	cancel_delayed_work_sync(&priv->mclk_off_work);
++	if (priv->mclk_on) {
++		clk_disable_unprepare(priv->mclk);
++		priv->mclk_on = false;
++	}
++}
+ 
+ static const unsigned long rx_gain_reg[] = {
+ 	LPASS_CDC_RX1_VOL_CTL_B2_CTL,
+@@ -718,6 +819,30 @@
+ static const struct snd_kcontrol_new iir2_inp1_mux =
+ 	SOC_DAPM_ENUM("IIR2 INP1 Mux", iir2_inp1_mux_enum);
+ 
++static int a6l_dig_mclk_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(component->dev);
++	int ret = 0;
++
++	mutex_lock(&priv->mclk_lock);
++	switch (event) {
++	case SND_SOC_DAPM_PRE_PMU:
++		ret = a6l_dig_mclk_on_locked(priv);
++		if (!ret)
++			priv->mclk_users++;
++		break;
++	case SND_SOC_DAPM_POST_PMD:
++		if (priv->mclk_users)
++			priv->mclk_users--;
++		break;
++	}
++	mutex_unlock(&priv->mclk_lock);
++	if (event == SND_SOC_DAPM_POST_PMD)
++		a6l_dig_mclk_idle(priv);
++	return ret;
++}
++
+ static const struct snd_soc_dapm_widget msm8916_wcd_digital_dapm_widgets[] = {
+ 	/*RX stuff */
+ 	SND_SOC_DAPM_AIF_IN("I2S RX1", NULL, 0, SND_SOC_NOPM, 0, 0),
+@@ -800,7 +925,8 @@
+ 	SND_SOC_DAPM_SUPPLY("TX_I2S_CLK", LPASS_CDC_CLK_TX_I2S_CTL, 4, 0,
+ 			    NULL, 0),
+ 
+-	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0, NULL, 0),
++	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0, a6l_dig_mclk_event,
++			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+ 	SND_SOC_DAPM_SUPPLY("PDM_CLK", LPASS_CDC_CLK_PDM_CTL, 0, 0, NULL, 0),
+ 	/* Connectivity Clock */
+ 	SND_SOC_DAPM_SUPPLY_S("CDC_CONN", -2, LPASS_CDC_CLK_OTHR_CTL, 2, 0,
+@@ -966,6 +1092,10 @@
+ 	{"I2S TX2", NULL, "TX_I2S_CLK"},
+ 
+ 	{"TX_I2S_CLK", NULL, "MCLK"},
++	/* A6L: every clock supply of the block needs MCLK */
++	{"PDM_CLK", NULL, "MCLK"},
++	{"DMIC_CLK", NULL, "MCLK"},
++	{"CDC_CONN", NULL, "MCLK"},
+ 	{"TX_I2S_CLK", NULL, "PDM_CLK"},
+ 
+ 	{"ADC1", NULL, "LPASS_PDM_TX"},
+@@ -1161,6 +1291,9 @@
+ 	.val_bits = 32,
+ 	.max_register = LPASS_CDC_TX2_DMIC_CTL,
+ 	.cache_type = REGCACHE_FLAT,
++	/* A6L: accessors that make sure MCLK runs (no bus: devm_regmap_init) */
++	.reg_read = a6l_dig_reg_read,
++	.reg_write = a6l_dig_reg_write,
+ };
+ 
+ static int msm8916_wcd_digital_probe(struct platform_device *pdev)
+@@ -1179,26 +1312,36 @@
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
+-	digital_map =
+-	    devm_regmap_init_mmio(&pdev->dev, base,
+-				  &msm8916_codec_regmap_config);
+-	if (IS_ERR(digital_map))
+-		return PTR_ERR(digital_map);
+-
+ 	ret = msm8916_wcd_digital_get_clks(pdev, priv);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* A6L: MCLK on demand; the release action runs after the regmap and the component are torn down */
++	priv->base = base;
++	mutex_init(&priv->mclk_lock);
++	INIT_DELAYED_WORK(&priv->mclk_off_work, a6l_dig_mclk_off_work);
++	ret = devm_add_action_or_reset(dev, a6l_dig_mclk_release, priv);
++	if (ret)
++		return ret;
++
++	digital_map = devm_regmap_init(dev, NULL, priv, &msm8916_codec_regmap_config);
++	if (IS_ERR(digital_map))
++		return PTR_ERR(digital_map);
++
+ 	ret = clk_prepare_enable(priv->ahbclk);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to enable ahbclk %d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	ret = clk_prepare_enable(priv->mclk);
+-	if (ret < 0) {
+-		dev_err(dev, "failed to enable mclk %d\n", ret);
+-		goto err_clk;
++	if (a6l_mclk_always_on) {
++		mutex_lock(&priv->mclk_lock);
++		ret = a6l_dig_mclk_on_locked(priv);
++		mutex_unlock(&priv->mclk_lock);
++		if (ret < 0) {
++			dev_err(dev, "failed to enable mclk %d\n", ret);
++			goto err_clk;
++		}
+ 	}
+ 
+ 	dev_set_drvdata(dev, priv);
+@@ -1207,12 +1350,10 @@
+ 				      msm8916_wcd_digital_dai,
+ 				      ARRAY_SIZE(msm8916_wcd_digital_dai));
+ 	if (ret)
+-		goto err_mclk;
++		goto err_clk;
+ 
+ 	return 0;
+ 
+-err_mclk:
+-	clk_disable_unprepare(priv->mclk);
+ err_clk:
+ 	clk_disable_unprepare(priv->ahbclk);
+ 	return ret;
+@@ -1222,7 +1363,7 @@
+ {
+ 	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(&pdev->dev);
+ 
+-	clk_disable_unprepare(priv->mclk);
++	/* A6L: MCLK is released by a6l_dig_mclk_release (devm) */
+ 	clk_disable_unprepare(priv->ahbclk);
+ }
+ 

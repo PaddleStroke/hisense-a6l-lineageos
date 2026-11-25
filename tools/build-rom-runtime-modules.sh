@@ -7,7 +7,8 @@
 # CRCs differ from out-a6l-rom-r5 (8326 changed), so r5 builds are refused by insmod there. This mode also rebuilds the
 # other modules whose tracked sources carry review fixes: tmd3702 (suspend), ipa2_lite (skb leak, resume state),
 # snd-soc-msm8916-analog (MBHC mic bias force), imx576_a6l (derived controls), a6l_cpufreq_osm (SEQ 32, row 0),
-# qrtr (system wakeup for incoming call and SMS indications).
+# qrtr (system wakeup for incoming call and SMS indications), snd-soc-msm8916-digital (MCLK on demand) and
+# snd-soc-sm8250 (back-end wakeup source, bit clock released at shutdown): ADSP clock requests, 25 Nov 2026.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 D=$R/device/hisense/a6l/kernel
@@ -32,7 +33,7 @@ case "${1:-}" in
         printf '%s  %s\n' a7029848d9b08082cc4f2f59546c1b30c4ef8cedec0fe15d1ab800f23002dba3 "$objects/vmlinux.symvers" \
             b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 "$objects/Module.symvers" |
             sha256sum -c --quiet - || { echo "installed-kernel objects differ from boot ed338859 (Image 884deae2)" >&2; exit 1; }
-        names="$names tmd3702 ipa2_lite snd-soc-msm8916-analog imx576_a6l a6l_cpufreq_osm qrtr gt9769"
+        names="$names tmd3702 ipa2_lite snd-soc-msm8916-analog imx576_a6l a6l_cpufreq_osm qrtr gt9769 snd-soc-msm8916-digital snd-soc-sm8250"
         ;;
     *) echo "usage: $0 v67|r5|installed <output directory>" >&2; exit 2 ;;
 esac
@@ -58,7 +59,7 @@ printf 'obj-m := qcom_smbx.o edt-ft5x06.o stk3338_a6l.o a6l_sleepmeter.o\n' > "$
 make -C "$objects" -j"${A6L_KERNEL_JOBS:-3}" M="$work" ARCH=arm64 LLVM="$LLVM_DIR/" W=1 modules
 if [ "$1" = installed ]; then
     # one M= directory per extra module, each with its own Kbuild (same flags as the installed VMA custom groups)
-    mkdir -p "$work/tmd" "$work/ipa" "$work/mbhc" "$work/cam" "$work/osm" "$work/qrtr"
+    mkdir -p "$work/tmd" "$work/ipa" "$work/mbhc" "$work/cam" "$work/osm" "$work/qrtr" "$work/dig" "$work/card/qdsp6"
     cp "$D/tmd3702/tmd3702.c" "$work/tmd/"
     printf 'obj-m := tmd3702.o\n' > "$work/tmd/Kbuild"
     cp "$D"/ipa/ipa2-lite/src/{Kbuild,ipa-hw.h,ipa-qmi.c,ipa.c,ipa.h} "$work/ipa/"
@@ -77,7 +78,17 @@ if [ "$1" = installed ]; then
     tr -d '\r' < "$D/qrtr/a6l-qrtr-wake-voice-sms.patch" |
         patch -s --no-backup-if-mismatch "$work/qrtr/af_qrtr.c"
     printf 'obj-m := qrtr.o\nqrtr-y := af_qrtr.o ns.o\n' > "$work/qrtr/Kbuild"
-    for m in tmd ipa mbhc cam osm qrtr; do
+    # ADSP clock requests (25 Nov 2026): the codec MCLK only while needed; the MI2S bit clock released at shutdown
+    cp "$base/sound/soc/codecs/msm8916-wcd-digital.c" "$work/dig/"
+    tr -d '\r' < "$D/audfix/a6l-wcd-digital-mclk-on-demand.patch" |
+        patch -s --no-backup-if-mismatch "$work/dig/msm8916-wcd-digital.c"
+    printf 'obj-m := snd-soc-msm8916-digital.o\nsnd-soc-msm8916-digital-y := msm8916-wcd-digital.o\n' > "$work/dig/Kbuild"
+    cp "$base"/sound/soc/qcom/{sm8250.c,common.h,sdw.h,usb_offload_utils.h} "$work/card/"
+    cp "$base/sound/soc/qcom/qdsp6/q6afe.h" "$work/card/qdsp6/"
+    tr -d '\r' < "$D/audfix/a6l-sm8250-be-wakelock-bclk-release.patch" |
+        patch -s --no-backup-if-mismatch "$work/card/sm8250.c"
+    printf 'obj-m := snd-soc-sm8250.o\nsnd-soc-sm8250-y := sm8250.o\n' > "$work/card/Kbuild"
+    for m in tmd ipa mbhc cam osm qrtr dig card; do
         extra=
         case $m in
             cam) extra="KBUILD_EXTRA_SYMBOLS=$VMA/custom/camfix2/Module.symvers" ;;   # v4l2-cci.ko (installed camfix2 group)

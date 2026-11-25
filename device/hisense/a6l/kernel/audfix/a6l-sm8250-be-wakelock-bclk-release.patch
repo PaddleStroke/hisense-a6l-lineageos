@@ -1,0 +1,153 @@
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -4,6 +4,8 @@
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/spinlock.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/pcm.h>
+@@ -26,8 +28,61 @@
+ 	bool usb_offload_jack_setup;
+ 	struct snd_soc_jack dp_jack;
+ 	bool jack_setup;
++	/* A6L: back ends started (startup .. shutdown) and the wakeup source held while any is > 0 */
++	spinlock_t a6l_be_lock;
++	unsigned int a6l_be_active;
++	struct wakeup_source *a6l_ws;
+ };
+ 
++/*
++ * A6L (8 Oct 2026, audio-silent-20261008 round 15): never let the system suspend while a DSP back end (AFE port) is
++ * started. On SDM660 a system suspend entered with a running AFE port (Android's own autosleep during the AudioFlinger
++ * silence tail / an orphaned HAL stream) leaves that port without its MI2S clock after resume (TFA9894 STATUS0 0x411c,
++ * MANSTATE 1 = waiting for the I2S source, pins already restored) and clobbers the LPASS LPI pads (gpio4-7 -> 0x2ca);
++ * only a new stream start (new AFE port start + clock set) recovers. Suspends with every port stopped are clean.
++ * The wakeup source makes Android's autosleep (wakeup_count protocol) wait until the last back end is shut down;
++ * AudioFlinger closes its output 3 s after the last sound, so idle sleep is not delayed in normal use.
++ * a6l_be_wakelock=0 (module parameter, runtime writable) disables it.
++ */
++static bool a6l_be_wakelock = true;
++
++/*
++ * A6L (25 Nov 2026, sleep-current hunt): the bit clock set in .startup was never released, so after the first sound
++ * on a link its MI2S clock stayed requested on the ADSP for good (sdm845.c releases it in .shutdown, this driver did
++ * not). It is now cleared when the back end shuts down; the AFE port is already stopped at that point.
++ * a6l_bclk_release=0 (module parameter, runtime writable) restores the old behaviour.
++ */
++static bool a6l_bclk_release = true;
++module_param(a6l_bclk_release, bool, 0644);
++MODULE_PARM_DESC(a6l_bclk_release, "A6L: release the MI2S bit clock when a DSP back end shuts down (default 1)");
++module_param(a6l_be_wakelock, bool, 0644);
++MODULE_PARM_DESC(a6l_be_wakelock, "A6L: hold a wakeup source while any DSP back end is started (default 1)");
++
++static void a6l_ws_unregister(void *ws)
++{
++	wakeup_source_unregister(ws);
++}
++
++static void a6l_be_get(struct sm8250_snd_data *data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&data->a6l_be_lock, flags);
++	if (data->a6l_be_active++ == 0 && data->a6l_ws && a6l_be_wakelock)
++		__pm_stay_awake(data->a6l_ws);
++	spin_unlock_irqrestore(&data->a6l_be_lock, flags);
++}
++
++static void a6l_be_put(struct sm8250_snd_data *data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&data->a6l_be_lock, flags);
++	if (data->a6l_be_active && --data->a6l_be_active == 0 && data->a6l_ws)
++		__pm_relax(data->a6l_ws);	/* also when a6l_be_wakelock was turned off meanwhile */
++	spin_unlock_irqrestore(&data->a6l_be_lock, flags);
++}
++
+ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+@@ -78,6 +133,7 @@
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	int ret;
+ 
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX:
+@@ -132,7 +188,45 @@
+ 		break;
+ 	}
+ 
+-	return qcom_snd_sdw_startup(substream);
++	ret = qcom_snd_sdw_startup(substream);
++	if (!ret)	/* soc-pcm calls .shutdown only for a link whose .startup succeeded */
++		a6l_be_get(snd_soc_card_get_drvdata(rtd->card));
++
++	return ret;
++}
++
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int clk = 0;
++
++	qcom_snd_sdw_shutdown(substream);
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++		clk = Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT;
++		break;
++	case SECONDARY_MI2S_RX:
++		clk = Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT;
++		break;
++	case TERTIARY_MI2S_RX:
++		clk = Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT;
++		break;
++	case QUINARY_MI2S_RX:
++		clk = Q6AFE_LPASS_CLK_ID_QUI_MI2S_IBIT;
++		break;
++	case LPI_MI2S_RX_0:
++		clk = Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT;
++		break;
++	case LPI_MI2S_TX_3:
++		clk = Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT;
++		break;
++	default:
++		break;
++	}
++	if (clk && a6l_bclk_release)
++		snd_soc_dai_set_sysclk(cpu_dai, clk, 0, SNDRV_PCM_STREAM_PLAYBACK);
++	a6l_be_put(snd_soc_card_get_drvdata(rtd->card));
+ }
+ 
+ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
+@@ -155,7 +249,7 @@
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };
+@@ -195,6 +289,15 @@
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
++	spin_lock_init(&data->a6l_be_lock);
++	data->a6l_ws = wakeup_source_register(dev, "a6l_audio_be");
++	if (!data->a6l_ws)
++		dev_warn(dev, "A6L: no wakeup source, suspend is not blocked while a back end runs\n");
++	else {
++		ret = devm_add_action_or_reset(dev, a6l_ws_unregister, data->a6l_ws);	/* typed wrapper: kCFI */
++		if (ret)
++			return ret;
++	}
+ 	ret = qcom_snd_parse_of(card);
+ 	if (ret)
+ 		return ret;
