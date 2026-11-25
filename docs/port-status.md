@@ -1,5 +1,41 @@
 # A6L port checklist
 
+## Sleep-current hunt on the spare — 25 Nov 2026
+
+State of the spare: **boot `0bd33e3c`** (the installed boot without `clk_ignore_unused`, `pd_ignore_unused` and
+`regulator_ignore_unused`), **vendor `7564d0c2`** (test image + gt9769 suspend fix), system and DTBO unchanged, data
+kept, stay-awake off, no SIM (the owner keeps it in his phone between tests). Log, scripts and receipts: local
+`firmware/extracted/sleep-wake-20261124/README.md`; captures on the laptop in
+`~/A6L-usb-20260915/sleep-wake-session-20261124/` (`t4` to `t9`).
+
+The sleep current is still **about 100 mA** and every change tried so far leaves it there:
+
+| Change | Sleep current (meter) |
+|---|---|
+| Baseline, 24 Nov | about 100 mA |
+| Airplane mode / Wi-Fi + Bluetooth off / e-ink clock off | 93 to 96 mA |
+| Boot without `pd_ignore_unused` (2 h 30, 174 suspends) | 98.4 mA |
+| + gt9769 focus actuator powered down in suspend (9.4 h, 604 suspends) | 97.8 mA |
+| + boot without `clk_ignore_unused` and `regulator_ignore_unused` | about 100 mA |
+
+- The phone boots and works without the three `*_ignore_unused` arguments (screen, touch, Wi-Fi, charging, cpufreq
+  checked; camera, audio, e-ink and calls not yet re-tested on that boot).
+- The rails the meter lists with `enables=0` are `qcom_spmi` read-backs of the PMIC hardware state, not rails held
+  by Linux; the list is identical with and without `regulator_ignore_unused` (46 of 67 enabled).
+- With the screen off but the system awake the battery current does not go below about 105 mA either, so the floor is
+  already there before suspend.
+- **L2 power collapse through the DT does not work.** A boot whose CPU power-collapse idle state uses PSCI
+  `0x41000043` (the stock composite ID, asked by every CPU) is rejected by the TZ on all eight CPUs (usage 0,
+  290k-830k rejections 100 s after boot), which leaves WFI only. Reverted. Together with the October result for the
+  mainline IDs this means the firmware takes a cluster state only from the last CPU of the cluster: it needs
+  last-CPU (OS-initiated style) entry in the kernel, not a DT change.
+- This recovery has no `reboot`/`poweroff`; after a kit the phone is restarted with sync + `echo b >
+  /proc/sysrq-trigger` over adb.
+- The owner reports that this spare arrived with water in the top of the box (earpiece dead since). He does not
+  remember abnormal standby drain on stock. A hardware leak is not excluded.
+- **OPEN.** Not yet tried: the floor measured in the recovery (root, charging disabled), a module-blacklist bisect,
+  system-level sleep with the RPM handshake.
+
 ## Sleep/wake test session on the spare — 24 Nov 2026, evening
 
 State of the spare after the session: **boot `c5141074`** (the installed boot without `pd_ignore_unused`), **vendor
