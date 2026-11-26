@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * A6L (26 Nov 2026): PSCI OS-initiated CPU topology, first step = L2 (cluster) power collapse.
+ *
+ * Kernel log of the spare: "psci: OSI mode supported." followed by "[Firmware Bug]: failed to set PC mode: -3". This
+ * TZ runs in OS-initiated mode and refuses platform-coordinated mode, so a cluster state is only accepted from the
+ * last CPU of the cluster. With the flat idle-state table of sdm630.dtsi every CPU asks on its own and every
+ * cluster state is rejected (5 Oct: millions of rejections; 25 Nov: 0x41000043 from every CPU, usage 0).
+ * The hierarchical topology lets cpuidle-psci-domain (genpd) do the last-CPU bookkeeping: each CPU keeps its own
+ * power collapse (0x40000003, works today); when the last CPU of a cluster goes down and the next wake-up is far
+ * enough, the request becomes the cluster's domain idle state.
+ *
+ * StateID encoding of the stock firmware (qcom,lpm-levels, msm-4.4):
+ *   is_reset << 30 | affinity_level << 24 | system_mode << 8 | l2_mode << 4 | cpu_mode
+ *   0x41000043 = level 1, L2 power collapse (4), CPU power collapse (3).
+ * Not included: the system level (0x42000343). It makes the RPM take the SoC down and needs the MPM wake-up
+ * programming first (no MPM driver in this kernel), or a wake-up can be lost.
+ *
+ * cpu-idle-states keeps two entries per CPU so that the state numbers do not move: state1 = retention (rejected by
+ * the TZ, disabled by init.a6l.cpuidle.rc), state2 = CPU power collapse, now also the trigger for the cluster.
+ * Logical cpu0-3 = cpu@100-103 (perf cluster), cpu4-7 = cpu@0-3 (pwr cluster). The CPUs' existing "perf" power
+ * domain (CPR-hardened, a6l_cpufreq_osm attaches it by name) stays, second in the list.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/psci} {
+	a6l_cpu_pd0: power-domain-cpu0 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_perf_cluster_pd>;
+	};
+
+	a6l_cpu_pd1: power-domain-cpu1 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_perf_cluster_pd>;
+	};
+
+	a6l_cpu_pd2: power-domain-cpu2 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_perf_cluster_pd>;
+	};
+
+	a6l_cpu_pd3: power-domain-cpu3 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_perf_cluster_pd>;
+	};
+
+	a6l_cpu_pd4: power-domain-cpu4 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_pwr_cluster_pd>;
+	};
+
+	a6l_cpu_pd5: power-domain-cpu5 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_pwr_cluster_pd>;
+	};
+
+	a6l_cpu_pd6: power-domain-cpu6 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_pwr_cluster_pd>;
+	};
+
+	a6l_cpu_pd7: power-domain-cpu7 {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_pwr_cluster_pd>;
+	};
+
+	a6l_perf_cluster_pd: power-domain-cluster-perf {
+		#power-domain-cells = <0>;
+		domain-idle-states = <&a6l_perf_cluster_pc>;
+	};
+
+	a6l_pwr_cluster_pd: power-domain-cluster-pwr {
+		#power-domain-cells = <0>;
+		domain-idle-states = <&a6l_pwr_cluster_pc>;
+	};
+};
+
+&{/cpus} {
+	domain-idle-states {
+		a6l_perf_cluster_pc: cluster-sleep-perf-pc {
+			compatible = "domain-idle-state";
+			idle-state-name = "perf-cluster-power-collapse";
+			arm,psci-suspend-param = <0x41000043>;
+			entry-latency-us = <545>;
+			exit-latency-us = <1609>;
+			min-residency-us = <9987>;
+		};
+
+		a6l_pwr_cluster_pc: cluster-sleep-pwr-pc {
+			compatible = "domain-idle-state";
+			idle-state-name = "pwr-cluster-power-collapse";
+			arm,psci-suspend-param = <0x41000043>;
+			entry-latency-us = <515>;
+			exit-latency-us = <1900>;
+			min-residency-us = <9987>;
+		};
+	};
+};
+
+&cpu0 {
+	power-domains = <&a6l_cpu_pd0>, <&apc_cprh 1>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&perf_cpu_sleep_0 &perf_cpu_sleep_1>;
+};
+
+&cpu1 {
+	power-domains = <&a6l_cpu_pd1>, <&apc_cprh 1>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&perf_cpu_sleep_0 &perf_cpu_sleep_1>;
+};
+
+&cpu2 {
+	power-domains = <&a6l_cpu_pd2>, <&apc_cprh 1>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&perf_cpu_sleep_0 &perf_cpu_sleep_1>;
+};
+
+&cpu3 {
+	power-domains = <&a6l_cpu_pd3>, <&apc_cprh 1>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&perf_cpu_sleep_0 &perf_cpu_sleep_1>;
+};
+
+&cpu4 {
+	power-domains = <&a6l_cpu_pd4>, <&apc_cprh 0>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&pwr_cpu_sleep_0 &pwr_cpu_sleep_1>;
+};
+
+&cpu5 {
+	power-domains = <&a6l_cpu_pd5>, <&apc_cprh 0>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&pwr_cpu_sleep_0 &pwr_cpu_sleep_1>;
+};
+
+&cpu6 {
+	power-domains = <&a6l_cpu_pd6>, <&apc_cprh 0>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&pwr_cpu_sleep_0 &pwr_cpu_sleep_1>;
+};
+
+&cpu7 {
+	power-domains = <&a6l_cpu_pd7>, <&apc_cprh 0>;
+	power-domain-names = "psci", "perf";
+	cpu-idle-states = <&pwr_cpu_sleep_0 &pwr_cpu_sleep_1>;
+};
