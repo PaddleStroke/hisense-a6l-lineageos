@@ -37,8 +37,21 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
   since October); `dwc3-qcom-legacy: HS-PHY not in L2` at every suspend with the cable out, and the qusb2 PHY's
   runtime usage count grows by one per suspend (never runtime-suspended); the e-ink clock wakes the phone every
   minute for about 2 s.
-- **OPEN.** Flash and test `v12-combined` (cluster power collapse, sound). Then system sleep; the USB 2 PHY count
-  leak; the MDSS clock; crash-log survival; what the camera failure was.
+- **26 Nov afternoon: `v12-combined` flashed, two failures and one hang.** State of the spare: boot `6b1e6a71`,
+  vendor `5eb5b895`.
+  - No cpufreq on that boot: the overlay put the PSCI domain first in each CPU's `power-domains`, and
+    `a6l_cpufreq_osm` reads entry 0 to wait for the CPR driver. Fixed in the overlay (`469a82a`, "perf" first).
+  - The LPI pad re-assert does not bring the sound back: 21 pads are rewritten at the back-end start and the
+    amplifier still starts without its I2S clock. The cause on boots without the `*_ignore_unused` arguments is not
+    the pads alone; nothing in the DT holds the LPI rails or a clock for the LPI pin controller.
+  - The phone hung about 7 min after boot (black screen, SoC still powered, no log) until the owner forced a
+    restart. Cause unknown; it ran 10 min without hanging after that restart. A loop on the laptop now keeps a
+    copy of the kernel log every 3 s.
+  - Staged, not flashed: `v14-combined`, boot `cb7ccda2` = the installed command line again (the three
+    arguments gained nothing on the sleep current and cost the sound) + the corrected overlay; vendor unchanged.
+- **OPEN.** Flash and test `v14-combined` (cpufreq, sound, hang or not, sleep current). Then system sleep; the
+  USB 2 PHY count leak; the MDSS clock; crash-log survival; what the LPI block needs without the
+  `*_ignore_unused` arguments; what the camera failure was.
 
 ## Sleep-current hunt on the spare — 25 Nov 2026
 
