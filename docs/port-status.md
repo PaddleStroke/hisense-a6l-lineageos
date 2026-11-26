@@ -1,5 +1,45 @@
 # A6L port checklist
 
+## Sleep-current hunt on the spare — 26 Nov 2026
+
+State of the spare: **boot `0bd33e3c`**, **vendor `a5dbc5e9`** (v9: the meter with the restart recorder and the
+kernel-log file, loaded with `klog=1`, and the sound-clock fix), system and DTBO unchanged, data kept, no SIM,
+stay-awake 15 set by the owner for the session (to turn off at the end). Captures `t16` to `t32` on the laptop.
+
+- **The ADSP sleeps now, and the sleep current is unchanged.** The internal codec master clock
+  (`msm8916-wcd-digital`, enabled at probe forever) and the MI2S bit clocks (`sm8250.c`, set at stream start and
+  never cleared) kept the ADSP awake; both are now released when no sound is in use (`kernel/audfix/`, commit
+  `f2f7cc9`). Over a 2 h 43 unplugged run the RPM counts 6,871 ADSP shutdowns with its XO vote off 95 % of the
+  time (before: 11 shutdowns, awake ever since the first minute). The meter still reads **98.5 mA** average (173
+  suspends, 96 % of the run suspended) and the battery went 84 % to 73 %. A night at 1.6 %/h between the two was
+  the gauge near full (100 % to 84 %), not a gain.
+- **What is left is the application processor:** APSS 0 shutdowns, system `vmin` 0, `vlow` 0 after 10,360 s.
+- **This TZ runs PSCI in OS-initiated mode** ("OSI mode supported", platform-coordinated refused with -3), which is
+  why the composite ID asked by every CPU was rejected on the 25th. Overlay
+  `kernel/a6l-psci-osi-domains.dtso` (commit `95b4629`) describes the hierarchical topology (one PSCI domain per
+  CPU under one per cluster, cluster state `0x41000043`). Built into boot `6b1e6a71`. **Not flashed yet.** System
+  sleep (`0x42000343`) will also need the MPM wake-up controller (`CONFIG_QCOM_MPM` is not set) and the RPM sleep
+  votes.
+- **No sound on the boot without `pd_ignore_unused`** (speaker, since 24 Nov 18:37; found on the 26th): the LPI
+  pads gpio4-7 no longer hold what the pin controller programmed while the ADSP is down, so the amplifier starts
+  without its I2S clock. Fix: the sound card re-asserts the LPI pads at every DSP back-end start (commit
+  `2558d4b`), in vendor `5eb5b895`. **Not flashed yet.**
+- One kit carries both: **`v12-combined`** (boot `6b1e6a71` + vendor `5eb5b895`), with its revert; verified on the
+  laptop, `flash-v12.sh` ready.
+- **Spontaneous restart, 26 Nov 08:31** (idle in the Play Store, about 1 s after the laptop's Wi-Fi came back):
+  abrupt, no log, cause unknown. The meter now records what it can (commit `2cd505b`): PM660 / PM660L power-on
+  and power-off reason registers at boot, a marker in reserved memory, the ramoops records, the kernel log.
+  **A crash log still does not survive:** a warm reset set on the PM660 alone ends in a PMIC fault sequence
+  (GP_FAULT0 / FAULT_N) and a power cycle. Both PMICs must be configured as downstream does.
+- Camera: failed on one boot ("CameraCaptureSession configuration timed out"), worked after the next restart.
+  Unexplained.
+- Seen in the kernel log of the run, not yet acted on: `mdss_ahb_clk status stuck at 'on'` at most suspends (known
+  since October); `dwc3-qcom-legacy: HS-PHY not in L2` at every suspend with the cable out, and the qusb2 PHY's
+  runtime usage count grows by one per suspend (never runtime-suspended); the e-ink clock wakes the phone every
+  minute for about 2 s.
+- **OPEN.** Flash and test `v12-combined` (cluster power collapse, sound). Then system sleep; the USB 2 PHY count
+  leak; the MDSS clock; crash-log survival; what the camera failure was.
+
 ## Sleep-current hunt on the spare — 25 Nov 2026
 
 State of the spare: **boot `0bd33e3c`** (the installed boot without `clk_ignore_unused`, `pd_ignore_unused` and
