@@ -2,6 +2,11 @@
 # proven with this q6voice stack on 24 Sep with CVD legacy = cvd_mode=0) + TFA9894 speaker (audio3: patched LPI pinctrl +
 # snd-soc-tfa98xx with the stub-codec fallback, before the machine driver). a6l-modules.sh swaps q6routing.ko for
 # q6routing-upstream.ko when persist.vendor.a6l.audio.q6routing=upstream (fallback = the 24 Sep call stack).
+# 26 Nov 2026: the two parameters below (a6l_mclk_always_on=1, a6l_bclk_release=0) keep the ADSP sound clocks
+# requested as before 25 Nov. With the on-demand clocks (f2f7cc9) the ADSP sleeps, the LPASS LPI pin block then reads
+# its reset values and does not keep writes, and the TFA9894 starts without its I2S clock: no sound at all (spare,
+# vendor a5dbc5e9 and 5eb5b895). Tested on the spare with vendor 7492b603: sound back. The measured sleep current is
+# the same with the ADSP asleep or awake (98.5 mA against about 100). Drop them only once the LPI block survives ADSP sleep.
 qmi_helpers.ko
 qcom_pdr_msg.ko
 qcom_pd_mapper.ko
@@ -25,7 +30,7 @@ q6asm-dai.ko
 pinctrl-lpass-lpi.ko
 pinctrl-sdm660-lpass-lpi.ko
 snd-soc-msm8916-analog.ko
-snd-soc-msm8916-digital.ko
+snd-soc-msm8916-digital.ko a6l_mclk_always_on=1
 snd-soc-qcom-common.ko
 snd-rawmidi.ko
 snd-usbmidi-lib.ko
@@ -44,4 +49,4 @@ q6cvp.ko
 q6voice.ko cvd_mode=0
 q6voice-dai.ko
 snd-soc-tfa98xx.ko
-snd-soc-sm8250.ko
+snd-soc-sm8250.ko a6l_bclk_release=0
