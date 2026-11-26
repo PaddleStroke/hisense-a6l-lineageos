@@ -1,20 +1,24 @@
 --- a/sound/soc/qcom/sm8250.c
 +++ b/sound/soc/qcom/sm8250.c
-@@ -4,6 +4,8 @@
+@@ -3,7 +3,11 @@
+ 
  #include <dt-bindings/sound/qcom,q6afe.h>
  #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
  #include <linux/platform_device.h>
 +#include <linux/pm_wakeup.h>
 +#include <linux/spinlock.h>
  #include <sound/soc.h>
  #include <sound/soc-dapm.h>
  #include <sound/pcm.h>
-@@ -26,8 +28,61 @@
+@@ -26,8 +30,96 @@
  	bool usb_offload_jack_setup;
  	struct snd_soc_jack dp_jack;
  	bool jack_setup;
 +	/* A6L: back ends started (startup .. shutdown) and the wakeup source held while any is > 0 */
 +	spinlock_t a6l_be_lock;
++	struct device *a6l_lpi;		/* LPASS LPI pin controller, for the pad re-assert at back-end start */
 +	unsigned int a6l_be_active;
 +	struct wakeup_source *a6l_ws;
  };
@@ -42,6 +46,40 @@
 +MODULE_PARM_DESC(a6l_bclk_release, "A6L: release the MI2S bit clock when a DSP back end shuts down (default 1)");
 +module_param(a6l_be_wakelock, bool, 0644);
 +MODULE_PARM_DESC(a6l_be_wakelock, "A6L: hold a wakeup source while any DSP back end is started (default 1)");
++
++/*
++ * A6L (26 Nov 2026): the LPASS LPI pads (TERT MI2S to the TFA9894 on gpio4-7, the PDM pins of the internal codec) are
++ * programmed once by the pin controller, and the LPI block does not keep them: without pd_ignore_unused, and now that
++ * the ADSP is allowed to sleep, they read back unprogrammed (gpio4 CFG 0x005 at the amplifier's probe instead of
++ * 0x0d0) and the amplifier starts without its bit clock (A6L_TFA_NOCLK at every start). Stock selects the pad state
++ * again at every MI2S start (msm_cdc_pinctrl). Here: once the bit clock is requested (the ADSP is awake from then
++ * on), the pin controller rewrites whatever lost its programmed value (lpi_pinctrl_resume, the 8 Oct shadow).
++ * a6l_lpi_reassert=0 (module parameter, runtime writable) turns it off.
++ */
++static bool a6l_lpi_reassert = true;
++module_param(a6l_lpi_reassert, bool, 0644);
++MODULE_PARM_DESC(a6l_lpi_reassert, "A6L: rewrite the LPASS LPI pads at every DSP back-end start (default 1)");
++
++/* exported by pinctrl-lpass-lpi (A6L, 8 Oct 2026); resolved at run time, no hard module dependency */
++int lpi_pinctrl_resume(struct device *dev);
++
++static void a6l_lpi_pads(struct sm8250_snd_data *data)
++{
++	int (*restore)(struct device *dev);
++
++	if (!a6l_lpi_reassert || !data->a6l_lpi)
++		return;
++	restore = symbol_get(lpi_pinctrl_resume);
++	if (!restore)
++		return;
++	restore(data->a6l_lpi);
++	symbol_put(lpi_pinctrl_resume);
++}
++
++static void a6l_lpi_put(void *dev)
++{
++	put_device(dev);
++}
 +
 +static void a6l_ws_unregister(void *ws)
 +{
@@ -71,7 +109,7 @@
  static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
  {
  	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
-@@ -78,6 +133,7 @@
+@@ -78,6 +170,7 @@
  	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
  	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
  	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
@@ -79,11 +117,12 @@
  
  	switch (cpu_dai->id) {
  	case PRIMARY_MI2S_RX:
-@@ -132,7 +188,45 @@
+@@ -132,7 +225,46 @@
  		break;
  	}
  
 -	return qcom_snd_sdw_startup(substream);
++	a6l_lpi_pads(snd_soc_card_get_drvdata(rtd->card));	/* after the clock request: the ADSP is awake */
 +	ret = qcom_snd_sdw_startup(substream);
 +	if (!ret)	/* soc-pcm calls .shutdown only for a link whose .startup succeeded */
 +		a6l_be_get(snd_soc_card_get_drvdata(rtd->card));
@@ -126,7 +165,7 @@
  }
  
  static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
-@@ -155,7 +249,7 @@
+@@ -155,7 +287,7 @@
  
  static const struct snd_soc_ops sm8250_be_ops = {
  	.startup = sm8250_snd_startup,
@@ -135,7 +174,7 @@
  	.hw_free = sm8250_snd_hw_free,
  	.prepare = sm8250_snd_prepare,
  };
-@@ -195,6 +289,15 @@
+@@ -195,6 +327,27 @@
  	card->dev = dev;
  	dev_set_drvdata(dev, card);
  	snd_soc_card_set_drvdata(card, data);
@@ -147,6 +186,18 @@
 +		ret = devm_add_action_or_reset(dev, a6l_ws_unregister, data->a6l_ws);	/* typed wrapper: kCFI */
 +		if (ret)
 +			return ret;
++	}
++	{
++		struct device_node *np = of_find_compatible_node(NULL, NULL, "qcom,sdm660-lpass-lpi-pinctrl");
++		struct platform_device *lpi = np ? of_find_device_by_node(np) : NULL;
++
++		of_node_put(np);
++		if (lpi) {
++			data->a6l_lpi = &lpi->dev;
++			ret = devm_add_action_or_reset(dev, a6l_lpi_put, data->a6l_lpi);
++			if (ret)
++				return ret;
++		}
 +	}
  	ret = qcom_snd_parse_of(card);
  	if (ret)
