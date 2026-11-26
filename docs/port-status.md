@@ -63,7 +63,11 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
   each; it cannot be read from adb). No hang in 4 h 38. RPM still shows APSS shutdowns 0 and system vmin/vlow 0.
   Seen in passing: the ADSP entered sleep 2.76 million times on this boot (6,871 on the previous run),
   unexplained; the shallow CPU idle state (`cpu-sleep-*-0`) is rejected every time on every CPU.
-- **OPEN.** `v15-combined` for the sound. Then system sleep (MPM, RPM sleep votes), where the remaining ~75 mA
+- **`v15-combined` flashed 18:34** (state of the spare: boot `cb7ccda2`, vendor `7492b603`). The amplifier has
+  its I2S clock again (`A6L_TFA_OK (playing)`, LPI pads `0d0` at probe), so the sound-clock fix of the 25th
+  (`f2f7cc9`) was what killed the sound. The ADSP stays awake again. Audible check by the owner pending.
+- **OPEN.** The owner's sound check on `v15-combined`. Then system sleep (MPM, RPM sleep votes), where the
+  remaining ~75 mA
   is expected; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the MDSS clock;
   crash-log survival; what the camera failure was; the cause of the one hang on `v12-combined`.
 
