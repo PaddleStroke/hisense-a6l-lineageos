@@ -9,6 +9,8 @@
 # snd-soc-msm8916-analog (MBHC mic bias force), imx576_a6l (derived controls), a6l_cpufreq_osm (SEQ 32, row 0),
 # qrtr (system wakeup for incoming call and SMS indications), snd-soc-msm8916-digital (MCLK on demand) and
 # snd-soc-sm8250 (back-end wakeup source, bit clock released at shutdown): ADSP clock requests, 25 Nov 2026.
+# And irq-qcom-mpm (26 Nov 2026): the upstream MPM wake-up controller, in the tree but CONFIG_QCOM_MPM is not set in
+# the installed kernel; built as a module with kernel-log lines added (kernel/mpm/a6l-mpm-wake-log.patch).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 D=$R/device/hisense/a6l/kernel
@@ -33,7 +35,7 @@ case "${1:-}" in
         printf '%s  %s\n' a7029848d9b08082cc4f2f59546c1b30c4ef8cedec0fe15d1ab800f23002dba3 "$objects/vmlinux.symvers" \
             b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 "$objects/Module.symvers" |
             sha256sum -c --quiet - || { echo "installed-kernel objects differ from boot ed338859 (Image 884deae2)" >&2; exit 1; }
-        names="$names tmd3702 ipa2_lite snd-soc-msm8916-analog imx576_a6l a6l_cpufreq_osm qrtr gt9769 snd-soc-msm8916-digital snd-soc-sm8250"
+        names="$names tmd3702 ipa2_lite snd-soc-msm8916-analog imx576_a6l a6l_cpufreq_osm qrtr gt9769 snd-soc-msm8916-digital snd-soc-sm8250 irq-qcom-mpm"
         ;;
     *) echo "usage: $0 v67|r5|installed <output directory>" >&2; exit 2 ;;
 esac
@@ -59,7 +61,12 @@ printf 'obj-m := qcom_smbx.o edt-ft5x06.o stk3338_a6l.o a6l_sleepmeter.o\n' > "$
 make -C "$objects" -j"${A6L_KERNEL_JOBS:-3}" M="$work" ARCH=arm64 LLVM="$LLVM_DIR/" W=1 modules
 if [ "$1" = installed ]; then
     # one M= directory per extra module, each with its own Kbuild (same flags as the installed VMA custom groups)
-    mkdir -p "$work/tmd" "$work/ipa" "$work/mbhc" "$work/cam" "$work/osm" "$work/qrtr" "$work/dig" "$work/card/qdsp6"
+    mkdir -p "$work/tmd" "$work/ipa" "$work/mbhc" "$work/cam" "$work/osm" "$work/qrtr" "$work/dig" "$work/card/qdsp6" "$work/mpm"
+    # MPM wake-up controller for RPM-assisted system sleep (26 Nov 2026): upstream driver + log lines
+    cp "$base/drivers/irqchip/irq-qcom-mpm.c" "$work/mpm/"
+    tr -d '\r' < "$D/mpm/a6l-mpm-wake-log.patch" |
+        patch -s --no-backup-if-mismatch "$work/mpm/irq-qcom-mpm.c"
+    printf 'obj-m := irq-qcom-mpm.o\n' > "$work/mpm/Kbuild"
     cp "$D/tmd3702/tmd3702.c" "$work/tmd/"
     printf 'obj-m := tmd3702.o\n' > "$work/tmd/Kbuild"
     cp "$D"/ipa/ipa2-lite/src/{Kbuild,ipa-hw.h,ipa-qmi.c,ipa.c,ipa.h} "$work/ipa/"
@@ -88,7 +95,7 @@ if [ "$1" = installed ]; then
     tr -d '\r' < "$D/audfix/a6l-sm8250-be-wakelock-bclk-release.patch" |
         patch -s --no-backup-if-mismatch "$work/card/sm8250.c"
     printf 'obj-m := snd-soc-sm8250.o\nsnd-soc-sm8250-y := sm8250.o\n' > "$work/card/Kbuild"
-    for m in tmd ipa mbhc cam osm qrtr dig card; do
+    for m in tmd ipa mbhc cam osm qrtr dig card mpm; do
         extra=
         case $m in
             cam) extra="KBUILD_EXTRA_SYMBOLS=$VMA/custom/camfix2/Module.symvers" ;;   # v4l2-cci.ko (installed camfix2 group)

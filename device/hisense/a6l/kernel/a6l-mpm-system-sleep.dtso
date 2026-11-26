@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * A6L (26 Nov 2026): RPM-assisted system sleep, first step. Applied AFTER a6l-psci-osi-domains.dtso.
+ *
+ * With the cluster power collapse of the OSI overlay the spare sleeps at 78.6 mA (98.5 before), and the RPM
+ * statistics still show "APSS shutdowns 0, system vmin 0, vlow 0": the application processor never tells the RPM
+ * that it is down, so the RPM never lowers the SoC rails or stops the crystal. Stock does it with one more level
+ * above the two clusters (qcom,lpm-levels "system-pc", psci-mode 3 at shift 8, qcom,notify-rpm):
+ *   0x42000343 = is_reset | affinity level 2 | system 3 | L2 4 | CPU 3, asked by the last CPU of the SoC.
+ * Once the SoC is down only the MPM (always-on wake-up controller, programmed by the RPM from the "vMPM" words in
+ * the RPM message RAM) can wake it, so the wake-up interrupts must be known to it first.
+ *
+ * This overlay adds:
+ *  - the MPM (upstream driver irq-qcom-mpm, binding qcom,mpm), values from the stock DT node qcom,mpm@7781b8:
+ *    vMPM at offset 0x1b8 of the RPM message RAM, RPM notification = APCS IPC bit 1 (0x17911008), wake-up interrupt
+ *    SPI 171, 96 pins;
+ *  - the PMIC bus interrupt through MPM pin 87 (stock qcom,gic-map <87 358> = SPI 326): power key, RTC alarm,
+ *    charger and USB plug wake the phone. "interrupts-extended" wins over the "interrupts" of sdm630.dtsi;
+ *  - a system power domain above the two cluster domains, itself a subdomain of the MPM domain (the MPM driver
+ *    hands the vMPM to the RPM when that domain powers off), with the state 0x42000343.
+ *
+ * Deliberately NOT in this first step:
+ *  - "wakeup-parent" on the TLMM. In the installed kernel the MPM driver is a vendor module (CONFIG_QCOM_MPM is not
+ *    set), and fw_devlink would make the TLMM, and with it the eMMC that holds the module, wait for it. So GPIO
+ *    wake-up sources (hall sensor, e-ink key, volume up) do not wake the phone from system sleep with this overlay.
+ *    To add once the driver is built into the kernel (pinctrl-sdm660 already has the MPM pin map).
+ *  - the other stock GIC pins (2 -> SPI 184, 52 -> 243, 61 -> 177, 79/81 -> 347, 80/82 -> 348, 91 -> 487).
+ *  - system sleep from idle. The upstream MPM driver does not program the MPM wake-up timer, so a timer could not
+ *    end such a sleep. The one-hour min-residency keeps the cpuidle governor away from the state; system suspend
+ *    (s2idle) always takes the deepest state and is woken by the PMIC (RTC alarm, power key).
+ *
+ * Numbers instead of dt-bindings macros (no preprocessor): GIC_SPI = 0, IRQ_TYPE_EDGE_RISING = 1,
+ * IRQ_TYPE_LEVEL_HIGH = 4.
+ */
+/dts-v1/;
+/plugin/;
+
+&rpm_msg_ram {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0 0x00778000 0x7000>;
+
+	a6l_apss_mpm: sram@1b8 {
+		reg = <0x1b8 0x48>;
+	};
+};
+
+&{/} {
+	a6l_mpm: interrupt-controller-mpm {
+		compatible = "qcom,mpm";
+		qcom,rpm-msg-ram = <&a6l_apss_mpm>;
+		interrupt-parent = <&intc>;
+		interrupts = <0 171 1>;
+		mboxes = <&apcs_glb 1>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#power-domain-cells = <0>;
+		qcom,mpm-pin-count = <96>;
+		qcom,mpm-pin-map = <87 326>;	/* PMIC arbiter (SPMI) periph_irq */
+	};
+};
+
+&spmi_bus {
+	interrupts-extended = <&a6l_mpm 87 4>;
+};
+
+&{/psci} {
+	a6l_system_pd: power-domain-system {
+		#power-domain-cells = <0>;
+		power-domains = <&a6l_mpm>;
+		domain-idle-states = <&a6l_system_pc>;
+	};
+};
+
+&a6l_perf_cluster_pd {
+	power-domains = <&a6l_system_pd>;
+};
+
+&a6l_pwr_cluster_pd {
+	power-domains = <&a6l_system_pd>;
+};
+
+&{/cpus/domain-idle-states} {
+	a6l_system_pc: system-sleep-pc {
+		compatible = "domain-idle-state";
+		idle-state-name = "system-power-collapse";
+		arm,psci-suspend-param = <0x42000343>;
+		entry-latency-us = <2000>;
+		exit-latency-us = <4506>;
+		min-residency-us = <3600000000>;
+	};
+};

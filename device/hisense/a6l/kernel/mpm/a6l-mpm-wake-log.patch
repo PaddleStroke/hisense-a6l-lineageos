@@ -1,0 +1,63 @@
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -261,6 +261,13 @@
+ 	.translate	= irq_domain_translate_twocell,
+ };
+ 
++/*
++ * A6L (26 Nov 2026, sleep-current hunt): kernel-log lines only. One line per RPM wake-up interrupt: which MPM pins
++ * were pending when the SoC came back, and how many times the vMPM was handed to the RPM (domain power-offs).
++ * No functional change to the upstream driver.
++ */
++static unsigned long a6l_mpm_power_offs;
++
+ /* Triggered by RPM when system resumes from deep sleep */
+ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
+ {
+@@ -268,12 +275,17 @@
+ 	unsigned long enable, pending;
+ 	irqreturn_t ret = IRQ_NONE;
+ 	unsigned long flags;
++	u32 a6l_en[3] = { 0 }, a6l_st[3] = { 0 };
+ 	int i, j;
+ 
+ 	for (i = 0; i < priv->reg_stride; i++) {
+ 		raw_spin_lock_irqsave(&priv->lock, flags);
+ 		enable = qcom_mpm_read(priv, MPM_REG_ENABLE, i);
+ 		pending = qcom_mpm_read(priv, MPM_REG_STATUS, i);
++		if (i < ARRAY_SIZE(a6l_en)) {
++			a6l_en[i] = enable;
++			a6l_st[i] = pending;
++		}
+ 		pending &= enable;
+ 		raw_spin_unlock_irqrestore(&priv->lock, flags);
+ 
+@@ -289,6 +301,10 @@
+ 		}
+ 	}
+ 
++	pr_info_ratelimited("A6L_MPM wake: status %08x %08x %08x enable %08x %08x %08x power-offs %lu\n",
++			    a6l_st[0], a6l_st[1], a6l_st[2], a6l_en[0], a6l_en[1], a6l_en[2],
++			    a6l_mpm_power_offs);
++
+ 	return ret;
+ }
+ 
+@@ -307,6 +323,7 @@
+ 		return ret;
+ 
+ 	mbox_client_txdone(priv->mbox_chan, 0);
++	a6l_mpm_power_offs++;
+ 
+ 	return 0;
+ }
+@@ -469,6 +486,9 @@
+ 		goto remove_domain;
+ 	}
+ 
++	dev_info(dev, "A6L_MPM: %d pins, %d mapped to the GIC, wake-up irq %d\n",
++		 (int)pin_cnt, (int)priv->map_cnt, irq);
++
+ 	return 0;
+ 
+ remove_domain:
