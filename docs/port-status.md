@@ -49,9 +49,17 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
     copy of the kernel log every 3 s.
   - Staged, not flashed: `v14-combined`, boot `cb7ccda2` = the installed command line again (the three
     arguments gained nothing on the sleep current and cost the sound) + the corrected overlay; vendor unchanged.
-- **OPEN.** Flash and test `v14-combined` (cpufreq, sound, hang or not, sleep current). Then system sleep; the
-  USB 2 PHY count leak; the MDSS clock; crash-log survival; what the LPI block needs without the
-  `*_ignore_unused` arguments; what the camera failure was.
+  - `v14-combined` flashed 13:37 (state of the spare: boot `cb7ccda2`, vendor `5eb5b895`): cpufreq works on both
+    clusters with the OSI topology. Logical CPU numbering, for the record: cpu0 = `cpu@0` (boot CPU, pwr
+    cluster), cpu1-4 = `cpu@100-103` (perf), cpu5-7 = `cpu@1-3`; policies are `policy0` and `policy1`.
+  - **The sound is still dead with the three arguments back, so they were not the cause.** What fits: the
+    sound-clock fix of the 25th (`f2f7cc9`). Before it the codec held the ADSP MCLK from probe, so the ADSP and
+    the LPI pin block were up when the amplifier probed and afterwards; now the ADSP sleeps and the LPI block
+    reads its reset values and does not keep writes. Staged to test it, not flashed: `v15-combined`, vendor
+    `7492b603` = the same modules loaded with `a6l_mclk_always_on=1` and `a6l_bclk_release=0`.
+- **OPEN.** Sleep current on `v14-combined` (cluster power collapse); hang or not; then `v15-combined` for the
+  sound. Then system sleep; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the
+  MDSS clock; crash-log survival; what the camera failure was.
 
 ## Sleep-current hunt on the spare — 25 Nov 2026
 
