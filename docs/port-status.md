@@ -67,7 +67,15 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
   its I2S clock again (`A6L_TFA_OK (playing)`, LPI pads `0d0` at probe), so the sound-clock fix of the 25th
   (`f2f7cc9`) was what killed the sound. The ADSP stays awake again. The owner confirmed that the sound works.
   `rom/modules/audio.txt` now carries the two parameters (`14462a9`), so a built ROM behaves like this image.
-- **OPEN.** System sleep (MPM, RPM sleep votes), where the remaining ~75 mA is expected; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the MDSS clock;
+- **System sleep, first step prepared (not flashed): `v16-combined`**, boot `15185e1f` + vendor `d5922d55`
+  (`ec93b93`). The 7.2 tree already has the MPM driver (`irq-qcom-mpm`, not enabled in the installed kernel) and
+  the SDM660 MPM pin map. The image adds the driver as a vendor module (first module loaded), the `qcom,mpm` node
+  with the stock values, the PMIC bus interrupt through MPM pin 87, and a system power domain above the two
+  clusters with the stock state `0x42000343`, used by system suspend only. Limits: GPIO wake-up sources (hall
+  sensor, e-ink key, volume-up) need the driver built into the kernel; modem/Wi-Fi wake untested; the ADSP is
+  awake again and may keep the RPM from vmin. Sleep current on `v15-combined` not measured.
+- **OPEN.** Flash and judge `v16-combined` (RPM `APSS shutdowns`, vmin, the meter, wake by power key and alarm).
+  Then: MPM built into the kernel + TLMM `wakeup-parent`; RPM sleep votes; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the MDSS clock;
   crash-log survival; what the camera failure was; the cause of the one hang on `v12-combined`.
 
 ## Sleep-current hunt on the spare — 25 Nov 2026
