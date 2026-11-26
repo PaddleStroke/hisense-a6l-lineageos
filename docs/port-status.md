@@ -57,9 +57,15 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
     the LPI pin block were up when the amplifier probed and afterwards; now the ADSP sleeps and the LPI block
     reads its reset values and does not keep writes. Staged to test it, not flashed: `v15-combined`, vendor
     `7492b603` = the same modules loaded with `a6l_mclk_always_on=1` and `a6l_bclk_release=0`.
-- **OPEN.** Sleep current on `v14-combined` (cluster power collapse); hang or not; then `v15-combined` for the
-  sound. Then system sleep; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the
-  MDSS clock; crash-log survival; what the camera failure was.
+- **26 Nov evening: first sleep current on `v14-combined`.** Unplugged 2 h 37 min, screen off: 178 suspends,
+  92.5 % of the time suspended, **78.6 mA average while suspended** (98.5 mA on the previous image), about 89 mA
+  over the whole run; the gauge lost 6–7 %. The cluster power-down is the likely source of the 20 mA (one run
+  each; it cannot be read from adb). No hang in 4 h 38. RPM still shows APSS shutdowns 0 and system vmin/vlow 0.
+  Seen in passing: the ADSP entered sleep 2.76 million times on this boot (6,871 on the previous run),
+  unexplained; the shallow CPU idle state (`cpu-sleep-*-0`) is rejected every time on every CPU.
+- **OPEN.** `v15-combined` for the sound. Then system sleep (MPM, RPM sleep votes), where the remaining ~75 mA
+  is expected; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the MDSS clock;
+  crash-log survival; what the camera failure was; the cause of the one hang on `v12-combined`.
 
 ## Sleep-current hunt on the spare — 25 Nov 2026
 
