@@ -34,6 +34,18 @@
  * (vmin / xosd) and, per master (APSS = this kernel, MPSS = modem, ADSP, CDSP, TZ), how often it told the RPM it was
  * shut down. A master whose count never moves is the one keeping the SoC up.
  *
+ * Restart recorder (26 Nov 2026): the spare restarted by itself and nothing said why. ramoops is configured, but the
+ * reset this kernel does (PS_HOLD hard reset) loses the DDR content, so no crash log ever survived. Added:
+ *   a6l_sleep/pon         the PM660 / PM660L PON blocks as read at module load (power-on, power-off and reset reason
+ *                         registers of the previous stop), raw
+ *   a6l_sleep/restart     did memory survive the last restart (a marker in the unused tail of the last ramoops record
+ *                         zone, refreshed every minute: also the time the previous boot was last alive), and which
+ *                         ramoops crash records hold data
+ *   a6l_sleep/pstore_raw  those record zones, raw (compressed dumps: decode on the PC)
+ *   a6l_sleep/kmsg        the tail of the kernel log, only when loaded with klog=1 (diagnostic images)
+ * On a kernel panic the PMIC is switched to a warm reset (panic_warm, default on) so that the dump ramoops writes
+ * survives; `adb reboot a6lwarm` does the same warm reset on purpose, to test it attended.
+ *
  * Usage: toggle one thing (airplane mode, Wi-Fi, the e-ink clock, a boot image without pd_ignore_unused, ...), let
  * the phone sleep for a minute, wake it and read `history`.
  */
@@ -44,8 +56,11 @@
 #include <linux/gpio/driver.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
+#include <linux/kmsg_dump.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/panic_notifier.h>
+#include <linux/reboot.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -104,6 +119,34 @@ MODULE_PARM_DESC(rpm_master_phys, "first RPM master statistics record (stock qco
 static unsigned long rpm_master_step = 0x1000;
 module_param(rpm_master_step, ulong, 0444);
 MODULE_PARM_DESC(rpm_master_step, "distance between two master records (APSS, MPSS, ADSP, CDSP, TZ)");
+
+static char *pon_pmic = "800f000.spmi:pmic@0:";
+module_param(pon_pmic, charp, 0444);
+MODULE_PARM_DESC(pon_pmic, "name prefix of a platform device under the PMIC that owns PS_HOLD (pm660)");
+
+static char *pon2_pmic = "800f000.spmi:pmic@2:";
+module_param(pon2_pmic, charp, 0444);
+MODULE_PARM_DESC(pon2_pmic, "the same for the second PMIC (pm660l); its PON block is only read");
+
+static bool panic_warm = true;
+module_param(panic_warm, bool, 0644);
+MODULE_PARM_DESC(panic_warm, "on a kernel panic ask the PMIC for a warm reset, so memory (ramoops) survives");
+
+static bool klog;
+module_param(klog, bool, 0444);
+MODULE_PARM_DESC(klog, "publish the tail of the kernel log in a6l_sleep/kmsg (diagnostic images only)");
+
+static unsigned long oops_phys = 0xb0180000;
+module_param(oops_phys, ulong, 0444);
+MODULE_PARM_DESC(oops_phys, "start of the ramoops area (recorder_mem), 0 = not mapped");
+
+static unsigned long oops_records = 0x1c0000;
+module_param(oops_records, ulong, 0444);
+MODULE_PARM_DESC(oops_records, "bytes of ramoops dump record zones at the start of the area");
+
+static unsigned long oops_record = 0x20000;
+module_param(oops_record, ulong, 0444);
+MODULE_PARM_DESC(oops_record, "size of one ramoops dump record zone");
 
 #define SM_AB_SETS	6
 #define SM_AB_PINS	6
@@ -703,6 +746,260 @@ static struct platform_driver sm_driver = {
 
 static struct platform_device *sm_pdev;
 
+/* ---------------- restart recorder: why did the phone restart, and what did the kernel say? ---------------- */
+
+#define SM_PON_BASE		0x800
+#define SM_PON_PS_HOLD_RST_CTL	(SM_PON_BASE + 0x5a)
+#define SM_PON_PS_HOLD_RST_CTL2	(SM_PON_BASE + 0x5b)
+#define SM_PON_PS_HOLD_ENABLE	BIT(7)
+#define SM_PON_TYPE_MASK	0x0f
+#define SM_PON_TYPE_WARM_RESET	1
+#define SM_MARK_MAGIC		0x364c3641	/* "A6L6" */
+#define SM_MARK_PERIOD		(60 * HZ)
+#define SM_KLOG_SIZE		(1024 * 1024)	/* the whole log buffer: probe errors and the PSCI lines are at its start */
+
+struct sm_mark {		/* kept in the unused tail of the last ramoops record zone */
+	u32 magic;
+	u32 boots;		/* consecutive boots that found the previous marker */
+	s64 wall;		/* UTC seconds, refreshed every minute and at every suspend */
+	u32 warm_requested;	/* 1 = this kernel asked the PMIC for a warm reset (panic or "a6lwarm") */
+	u32 check;		/* magic ^ boots ^ low and high halves of wall ^ warm_requested */
+};
+
+struct sm_pmic_find {
+	const char *prefix;
+	struct regmap *map;
+};
+
+static struct regmap *sm_pon, *sm_pon2;
+static u8 sm_pon_boot[2][256];
+static bool sm_pon_have[2];
+static void __iomem *sm_oops;
+static struct sm_mark sm_mark_prev, sm_mark_now;
+static bool sm_mark_prev_ok;
+static char *sm_klog;
+static size_t sm_klog_len;
+
+static int sm_pmic_named(struct device *dev, void *data)
+{
+	struct sm_pmic_find *f = data;
+
+	if (!dev->parent || strncmp(dev_name(dev), f->prefix, strlen(f->prefix)))
+		return 0;
+	f->map = dev_get_regmap(dev->parent, NULL);
+	return f->map != NULL;
+}
+
+static struct regmap *sm_find_pmic(const char *prefix)
+{
+	struct sm_pmic_find f = { .prefix = prefix };
+
+	if (prefix && *prefix)
+		bus_for_each_dev(&platform_bus_type, NULL, &f, sm_pmic_named);
+	return f.map;
+}
+
+static u32 sm_mark_check(const struct sm_mark *m)
+{
+	return m->magic ^ m->boots ^ (u32)m->wall ^ (u32)((u64)m->wall >> 32) ^ m->warm_requested;
+}
+
+static void sm_mark_write(void)
+{
+	if (!sm_oops)
+		return;
+	sm_mark_now.wall = ktime_get_real_seconds();
+	sm_mark_now.check = sm_mark_check(&sm_mark_now);
+	memcpy_toio(sm_oops + oops_records - sizeof(sm_mark_now), &sm_mark_now, sizeof(sm_mark_now));
+}
+
+static void sm_mark_tick(struct work_struct *work);
+static DECLARE_DEFERRABLE_WORK(sm_mark_work, sm_mark_tick);
+
+static void sm_mark_tick(struct work_struct *work)
+{
+	sm_mark_write();
+	schedule_delayed_work(&sm_mark_work, SM_MARK_PERIOD);
+}
+
+/*
+ * Ask the PMIC for a warm reset at the next PS_HOLD drop, the pm8941-pwrkey sequence. The regmap is fast_io (a
+ * spinlock) and the SPMI arbiter polls, so this also runs from the panic notifier.
+ */
+static void sm_pon_warm(void)
+{
+	if (!sm_pon)
+		return;
+	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, 0);
+	udelay(500);	/* three sleep-clock cycles between the writes */
+	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL, SM_PON_TYPE_MASK, SM_PON_TYPE_WARM_RESET);
+	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, SM_PON_PS_HOLD_ENABLE);
+	sm_mark_now.warm_requested = 1;
+	sm_mark_write();
+}
+
+static int sm_panic(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	if (READ_ONCE(panic_warm))
+		sm_pon_warm();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sm_panic_nb = { .notifier_call = sm_panic };
+
+/* `adb reboot a6lwarm`: an attended test of the same warm reset. Runs after pm8941-pwrkey has set a hard reset. */
+static int sm_reboot(struct notifier_block *nb, unsigned long code, void *cmd)
+{
+	if (code == SYS_RESTART && cmd && !strcmp(cmd, "a6lwarm"))
+		sm_pon_warm();
+	else
+		sm_mark_write();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sm_reboot_nb = { .notifier_call = sm_reboot, .priority = -100 };
+
+static void sm_pon_snapshot(struct regmap *map, unsigned int k)
+{
+	unsigned int row, v, i;
+
+	if (!map)
+		return;
+	for (row = 0; row < 16; row++)
+		for (i = 0; i < 16; i++)
+			sm_pon_boot[k][row * 16 + i] = regmap_read(map, SM_PON_BASE + row * 16 + i, &v) ? 0xee : v;
+	sm_pon_have[k] = true;
+}
+
+static void sm_rec_init(void)
+{
+	sm_pon = sm_find_pmic(pon_pmic);
+	sm_pon2 = sm_find_pmic(pon2_pmic);
+	sm_pon_snapshot(sm_pon, 0);
+	sm_pon_snapshot(sm_pon2, 1);
+	if (oops_phys && oops_records >= 0x1000)
+		sm_oops = ioremap_wc(oops_phys, oops_records);
+	if (sm_oops) {
+		memcpy_fromio(&sm_mark_prev, sm_oops + oops_records - sizeof(sm_mark_prev), sizeof(sm_mark_prev));
+		sm_mark_prev_ok = sm_mark_prev.magic == SM_MARK_MAGIC && sm_mark_prev.check == sm_mark_check(&sm_mark_prev);
+		sm_mark_now.magic = SM_MARK_MAGIC;
+		sm_mark_now.boots = sm_mark_prev_ok ? sm_mark_prev.boots + 1 : 0;
+		sm_mark_write();
+		schedule_delayed_work(&sm_mark_work, SM_MARK_PERIOD);
+	}
+	atomic_notifier_chain_register(&panic_notifier_list, &sm_panic_nb);
+	register_reboot_notifier(&sm_reboot_nb);
+}
+
+static void sm_rec_exit(void)
+{
+	unregister_reboot_notifier(&sm_reboot_nb);
+	atomic_notifier_chain_unregister(&panic_notifier_list, &sm_panic_nb);
+	cancel_delayed_work_sync(&sm_mark_work);
+	if (sm_oops)
+		iounmap(sm_oops);
+	sm_oops = NULL;
+	kvfree(sm_klog);
+	sm_klog = NULL;
+}
+
+static ssize_t sm_pon_rows(char *buf, ssize_t n, const char *name, unsigned int k, struct regmap *map)
+{
+	unsigned int row, i, a = 0, b = 0;
+
+	if (!sm_pon_have[k])
+		return n + sysfs_emit_at(buf, n, "%s: no regmap\n", name);
+	regmap_read(map, SM_PON_PS_HOLD_RST_CTL, &a);
+	regmap_read(map, SM_PON_PS_HOLD_RST_CTL2, &b);
+	n += sysfs_emit_at(buf, n, "%s PON block 0x800-0x8ff as read at module load (ee = read error); now ps_hold_rst_ctl=0x%02x ctl2=0x%02x\n",
+			   name, a, b);
+	for (row = 0; row < 16; row++) {
+		n += sysfs_emit_at(buf, n, " %03x:", SM_PON_BASE + row * 16);
+		for (i = 0; i < 16; i++)
+			n += sysfs_emit_at(buf, n, " %02x", sm_pon_boot[k][row * 16 + i]);
+		n += sysfs_emit_at(buf, n, "\n");
+	}
+	return n;
+}
+
+static ssize_t pon_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	ssize_t n = 0;
+
+	n = sm_pon_rows(buf, n, "pm660", 0, sm_pon);
+	n = sm_pon_rows(buf, n, "pm660l", 1, sm_pon2);
+	return n;
+}
+static DEVICE_ATTR_RO(pon);
+
+static ssize_t restart_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	unsigned int z, used = 0;
+	ssize_t n;
+	u32 h[3];
+
+	if (!sm_oops)
+		return sysfs_emit(buf, "no ramoops area mapped\n");
+	if (sm_mark_prev_ok)
+		n = sysfs_emit(buf, "memory kept across the last restart: yes (previous boot last alive at utc %lld, %u boots chained, warm reset requested: %u)\n",
+			       sm_mark_prev.wall, sm_mark_prev.boots, sm_mark_prev.warm_requested);
+	else
+		n = sysfs_emit(buf, "memory kept across the last restart: no (marker 0x%08x)\n", sm_mark_prev.magic);
+	n += sysfs_emit_at(buf, n, "this boot: marker boots=%u panic_warm=%d pon regmap=%s\n", sm_mark_now.boots, panic_warm,
+			   sm_pon ? "yes" : "no");
+	for (z = 0; (z + 1) * oops_record <= oops_records && oops_record >= 0x1000; z++) {
+		memcpy_fromio(h, sm_oops + z * oops_record, sizeof(h));
+		if (h[0] != 0x43474244) {
+			n += sysfs_emit_at(buf, n, "record %u: no ramoops header (0x%08x)\n", z, h[0]);
+		} else if (h[2]) {
+			n += sysfs_emit_at(buf, n, "record %u: %u bytes (start %u)\n", z, h[2], h[1]);
+			used++;
+		}
+	}
+	n += sysfs_emit_at(buf, n, "%u crash record(s) of %u in memory; read them with pstore_raw\n", used, z);
+	return n;
+}
+static DEVICE_ATTR_RO(restart);
+
+static ssize_t pstore_raw_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
+			       loff_t off, size_t count)
+{
+	if (!sm_oops || off < 0 || off >= oops_records)
+		return 0;
+	count = min_t(size_t, count, oops_records - off);
+	memcpy_fromio(buf, sm_oops + off, count);
+	return count;
+}
+static const BIN_ATTR_RO(pstore_raw, 0);
+
+/* The tail of the kernel log, snapshot taken when the file is read from its start. Only with klog=1. */
+static ssize_t kmsg_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
+			 loff_t off, size_t count)
+{
+	static const char offmsg[] = "kernel log not published: load a6l_sleepmeter with klog=1\n";
+	struct kmsg_dump_iter iter;
+	ssize_t n;
+
+	if (!klog)
+		return memory_read_from_buffer(buf, count, &off, offmsg, sizeof(offmsg) - 1);
+	mutex_lock(&sm_lock);
+	if (!sm_klog)
+		sm_klog = kvmalloc(SM_KLOG_SIZE, GFP_KERNEL);
+	if (!sm_klog) {
+		mutex_unlock(&sm_lock);
+		return -ENOMEM;
+	}
+	if (!off) {
+		sm_klog_len = 0;
+		kmsg_dump_rewind(&iter);
+		kmsg_dump_get_buffer(&iter, true, sm_klog, SM_KLOG_SIZE, &sm_klog_len);
+	}
+	n = memory_read_from_buffer(buf, count, &off, sm_klog, sm_klog_len);
+	mutex_unlock(&sm_lock);
+	return n;
+}
+static const BIN_ATTR_RO(kmsg, 0);
+
 /* ---------------- files ---------------- */
 
 static ssize_t summary_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -775,8 +1072,9 @@ static ssize_t rpm_show(struct device *dev, struct device_attribute *attr, char 
 }
 static DEVICE_ATTR_RO(rpm);
 
-static struct attribute *sm_attrs[] = { &dev_attr_summary.attr, &dev_attr_history.attr, &dev_attr_rpm.attr, NULL };
-static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, NULL };
+static struct attribute *sm_attrs[] = { &dev_attr_summary.attr, &dev_attr_history.attr, &dev_attr_rpm.attr,
+					&dev_attr_pon.attr, &dev_attr_restart.attr, NULL };
+static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, &bin_attr_pstore_raw, &bin_attr_kmsg, NULL };
 static const struct attribute_group sm_group = {
 	.name = "a6l_sleep",
 	.attrs = sm_attrs,
@@ -824,6 +1122,7 @@ static int __init sm_init(void)
 		return PTR_ERR(sm_pdev);
 	}
 	sm_ab_parse();
+	sm_rec_init();
 	register_pm_notifier(&sm_pm_nb);
 	schedule_delayed_work(&sm_attach_work, HZ);
 	return 0;
@@ -834,6 +1133,7 @@ static void __exit sm_exit(void)
 {
 	cancel_delayed_work_sync(&sm_attach_work);
 	unregister_pm_notifier(&sm_pm_nb);
+	sm_rec_exit();
 	platform_device_unregister(sm_pdev);
 	platform_driver_unregister(&sm_driver);
 	mutex_lock(&sm_lock);
