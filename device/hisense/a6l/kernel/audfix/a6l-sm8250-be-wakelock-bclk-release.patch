@@ -12,7 +12,7 @@
  #include <sound/soc.h>
  #include <sound/soc-dapm.h>
  #include <sound/pcm.h>
-@@ -26,8 +30,96 @@
+@@ -26,8 +30,149 @@
  	bool usb_offload_jack_setup;
  	struct snd_soc_jack dp_jack;
  	bool jack_setup;
@@ -20,6 +20,7 @@
 +	spinlock_t a6l_be_lock;
 +	struct device *a6l_lpi;		/* LPASS LPI pin controller, for the pad re-assert at back-end start */
 +	unsigned int a6l_be_active;
++	unsigned int a6l_mclk_holds;	/* back ends that hold the codec MCLK */
 +	struct wakeup_source *a6l_ws;
  };
  
@@ -76,6 +77,49 @@
 +	symbol_put(lpi_pinctrl_resume);
 +}
 +
++/*
++ * A6L (27 Nov 2026): hold the internal codec's MCLK (the ADSP clock LPASS_CLK_ID_INT_MCLK_0) from the start to the
++ * shutdown of every DSP back end. With the clocks on demand (25 Nov) nothing held it while the TFA9894 played: the
++ * ADSP could power the LPASS core down between the pad rewrite above and the port start, and there was no sound. With
++ * the hold, the state while anything plays or records is the one of the always-on clock; with every back end shut
++ * down the ADSP can sleep. a6l_mclk_hold=0 (module parameter, runtime writable) turns it off.
++ */
++static bool a6l_mclk_hold = true;
++module_param(a6l_mclk_hold, bool, 0644);
++MODULE_PARM_DESC(a6l_mclk_hold, "A6L: hold the codec MCLK while any DSP back end is started (default 1)");
++
++/* exported by snd-soc-msm8916-digital (A6L, 27 Nov 2026); resolved at run time, no hard module dependency */
++int a6l_wcd_digital_mclk_hold(void);
++void a6l_wcd_digital_mclk_release(void);
++
++static bool a6l_mclk_get(void)
++{
++	int (*hold)(void);
++	int ret;
++
++	if (!a6l_mclk_hold)
++		return false;
++	hold = symbol_get(a6l_wcd_digital_mclk_hold);
++	if (!hold)
++		return false;
++	ret = hold();
++	symbol_put(a6l_wcd_digital_mclk_hold);
++	if (ret)
++		pr_warn_ratelimited("A6L: codec MCLK not held for this back end (%d)\n", ret);
++	return !ret;
++}
++
++static void a6l_mclk_put(void)
++{
++	void (*release)(void);
++
++	release = symbol_get(a6l_wcd_digital_mclk_release);
++	if (!release)
++		return;
++	release();
++	symbol_put(a6l_wcd_digital_mclk_release);
++}
++
 +static void a6l_lpi_put(void *dev)
 +{
 +	put_device(dev);
@@ -86,38 +130,48 @@
 +	wakeup_source_unregister(ws);
 +}
 +
-+static void a6l_be_get(struct sm8250_snd_data *data)
++static void a6l_be_get(struct sm8250_snd_data *data, bool mclk)
 +{
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&data->a6l_be_lock, flags);
++	if (mclk)
++		data->a6l_mclk_holds++;
 +	if (data->a6l_be_active++ == 0 && data->a6l_ws && a6l_be_wakelock)
 +		__pm_stay_awake(data->a6l_ws);
 +	spin_unlock_irqrestore(&data->a6l_be_lock, flags);
 +}
 +
-+static void a6l_be_put(struct sm8250_snd_data *data)
++/* returns true when this back end held the codec MCLK (the caller releases it, outside the lock) */
++static bool a6l_be_put(struct sm8250_snd_data *data)
 +{
 +	unsigned long flags;
++	bool mclk = false;
 +
 +	spin_lock_irqsave(&data->a6l_be_lock, flags);
++	if (data->a6l_mclk_holds) {
++		data->a6l_mclk_holds--;
++		mclk = true;
++	}
 +	if (data->a6l_be_active && --data->a6l_be_active == 0 && data->a6l_ws)
 +		__pm_relax(data->a6l_ws);	/* also when a6l_be_wakelock was turned off meanwhile */
 +	spin_unlock_irqrestore(&data->a6l_be_lock, flags);
++	return mclk;
 +}
 +
  static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
  {
  	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
-@@ -78,6 +170,7 @@
+@@ -78,6 +223,8 @@
  	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
  	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
  	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	bool mclk = a6l_mclk_get();	/* before the bit clock and the pads: the ADSP stays up from here */
 +	int ret;
  
  	switch (cpu_dai->id) {
  	case PRIMARY_MI2S_RX:
-@@ -132,7 +225,46 @@
+@@ -132,7 +279,49 @@
  		break;
  	}
  
@@ -125,7 +179,9 @@
 +	a6l_lpi_pads(snd_soc_card_get_drvdata(rtd->card));	/* after the clock request: the ADSP is awake */
 +	ret = qcom_snd_sdw_startup(substream);
 +	if (!ret)	/* soc-pcm calls .shutdown only for a link whose .startup succeeded */
-+		a6l_be_get(snd_soc_card_get_drvdata(rtd->card));
++		a6l_be_get(snd_soc_card_get_drvdata(rtd->card), mclk);
++	else if (mclk)
++		a6l_mclk_put();
 +
 +	return ret;
 +}
@@ -161,11 +217,12 @@
 +	}
 +	if (clk && a6l_bclk_release)
 +		snd_soc_dai_set_sysclk(cpu_dai, clk, 0, SNDRV_PCM_STREAM_PLAYBACK);
-+	a6l_be_put(snd_soc_card_get_drvdata(rtd->card));
++	if (a6l_be_put(snd_soc_card_get_drvdata(rtd->card)))
++		a6l_mclk_put();		/* after the bit clock: the codec releases MCLK 500 ms later */
  }
  
  static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
-@@ -155,7 +287,7 @@
+@@ -155,7 +344,7 @@
  
  static const struct snd_soc_ops sm8250_be_ops = {
  	.startup = sm8250_snd_startup,
@@ -174,7 +231,7 @@
  	.hw_free = sm8250_snd_hw_free,
  	.prepare = sm8250_snd_prepare,
  };
-@@ -195,6 +327,27 @@
+@@ -195,6 +384,27 @@
  	card->dev = dev;
  	dev_set_drvdata(dev, card);
  	snd_soc_card_set_drvdata(card, data);

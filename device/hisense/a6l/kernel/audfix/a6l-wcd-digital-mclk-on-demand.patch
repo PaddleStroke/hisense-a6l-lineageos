@@ -1,6 +1,10 @@
 --- a/sound/soc/codecs/msm8916-wcd-digital.c
 +++ b/sound/soc/codecs/msm8916-wcd-digital.c
-@@ -7,6 +7,9 @@
+@@ -4,9 +4,13 @@
+ #include <linux/module.h>
+ #include <linux/err.h>
+ #include <linux/kernel.h>
++#include <linux/bitops.h>
  #include <linux/delay.h>
  #include <linux/types.h>
  #include <linux/clk.h>
@@ -10,8 +14,12 @@
  #include <linux/of.h>
  #include <linux/platform_device.h>
  #include <linux/regmap.h>
-@@ -226,7 +229,105 @@
+@@ -224,9 +228,214 @@
+ 	struct soc_bytes_ext bytes_ext;
+ };
  
++#define A6L_DIG_NREGS	(LPASS_CDC_TX2_DMIC_CTL / 4 + 1)
++
  struct msm8916_wcd_digital_priv {
  	struct clk *ahbclk, *mclk;
 -};
@@ -19,8 +27,15 @@
 +	void __iomem *base;
 +	struct mutex mclk_lock;
 +	struct delayed_work mclk_off_work;
-+	unsigned int mclk_users;	/* DAPM "MCLK" supply */
++	unsigned int mclk_users;	/* DAPM "MCLK" supply, sound-card holds, boot hold */
 +	bool mclk_on;
++	/* A6L (27 Nov 2026): see a6l_wcd_digital_mclk_hold */
++	struct delayed_work boot_hold_work;
++	bool boot_hold;
++	bool mclk_was_off;
++	unsigned int replays, last_lost;
++	u32 shadow[A6L_DIG_NREGS];	/* last value written to each register */
++	DECLARE_BITMAP(shadow_set, A6L_DIG_NREGS);
 +};
 +
 +/*
@@ -43,16 +58,50 @@
 +module_param(a6l_mclk_always_on, bool, 0444);
 +MODULE_PARM_DESC(a6l_mclk_always_on, "A6L: keep the codec MCLK (an ADSP clock on SDM660) enabled for good (default 0)");
 +
++/*
++ * A6L (27 Nov 2026): the on-demand clock silenced the speaker and was switched off by parameter on 26 Nov. With the
++ * ADSP allowed to sleep, the LPASS LPI pin block reads its reset values and does not keep what is written to it, and
++ * the TFA9894, which does not go through this codec (so nothing held MCLK while it played), started without its I2S
++ * clock. Three additions make the on-demand clock usable:
++ *  - the sound card holds MCLK from the start to the shutdown of every DSP back end (a6l_wcd_digital_mclk_hold and
++ *    _release, called from sm8250.c): while anything plays or records, the ADSP and the LPASS core are in the state
++ *    they were in with the clock always on;
++ *  - MCLK is held for a6l_mclk_boot_hold_s seconds after probe, so that the drivers which program or read the LPI
++ *    pads at probe (pin controller, TFA9894 pad check) find the block powered, as they did before;
++ *  - this block sits in the LPASS core as well: every register written is remembered, and written back if it reads
++ *    differently when MCLK comes back after a release (A6L_MCLK line).
++ */
++static unsigned int a6l_mclk_boot_hold_s = 90;
++module_param(a6l_mclk_boot_hold_s, uint, 0444);
++MODULE_PARM_DESC(a6l_mclk_boot_hold_s, "A6L: seconds the codec MCLK is held after probe (default 90, 0 = not held)");
++
 +static int a6l_dig_mclk_on_locked(struct msm8916_wcd_digital_priv *priv)
 +{
++	unsigned int i, n = 0, lost = 0;
 +	int ret;
 +
 +	if (priv->mclk_on)
 +		return 0;
 +	ret = clk_prepare_enable(priv->mclk);
-+	if (!ret)
-+		priv->mclk_on = true;
-+	return ret;
++	if (ret)
++		return ret;
++	priv->mclk_on = true;
++	if (!priv->mclk_was_off)
++		return 0;
++	priv->mclk_was_off = false;
++	for_each_set_bit(i, priv->shadow_set, A6L_DIG_NREGS) {
++		n++;
++		if (readl(priv->base + i * 4) != priv->shadow[i]) {
++			writel(priv->shadow[i], priv->base + i * 4);
++			lost++;
++		}
++	}
++	if (priv->replays < 4 || lost != priv->last_lost)
++		pr_info("A6L_MCLK back on (%u): %u of %u codec registers had lost their value%s\n", priv->replays, lost, n,
++			lost ? ", written back" : "");
++	priv->last_lost = lost;
++	priv->replays++;
++	return 0;
 +}
 +
 +static void a6l_dig_mclk_off_work(struct work_struct *work)
@@ -64,6 +113,7 @@
 +	if (priv->mclk_on && !priv->mclk_users && !a6l_mclk_always_on) {
 +		clk_disable_unprepare(priv->mclk);
 +		priv->mclk_on = false;
++		priv->mclk_was_off = true;
 +	}
 +	mutex_unlock(&priv->mclk_lock);
 +}
@@ -95,8 +145,13 @@
 +
 +	mutex_lock(&priv->mclk_lock);
 +	ret = a6l_dig_mclk_on_locked(priv);
-+	if (!ret)
++	if (!ret) {
 +		writel(val, priv->base + reg);
++		if (reg / 4 < A6L_DIG_NREGS) {
++			priv->shadow[reg / 4] = val;
++			__set_bit(reg / 4, priv->shadow_set);
++		}
++	}
 +	mutex_unlock(&priv->mclk_lock);
 +	if (!ret)
 +		a6l_dig_mclk_idle(priv);
@@ -108,16 +163,74 @@
 +{
 +	struct msm8916_wcd_digital_priv *priv = data;
 +
++	cancel_delayed_work_sync(&priv->boot_hold_work);
 +	cancel_delayed_work_sync(&priv->mclk_off_work);
 +	if (priv->mclk_on) {
 +		clk_disable_unprepare(priv->mclk);
 +		priv->mclk_on = false;
 +	}
 +}
++
++/* the one codec instance, for the sound card's holds */
++static DEFINE_MUTEX(a6l_dig_one_lock);
++static struct msm8916_wcd_digital_priv *a6l_dig_one;
++
++int a6l_wcd_digital_mclk_hold(void);
++int a6l_wcd_digital_mclk_hold(void)
++{
++	struct msm8916_wcd_digital_priv *priv;
++	int ret = -ENODEV;
++
++	mutex_lock(&a6l_dig_one_lock);
++	priv = a6l_dig_one;
++	if (priv) {
++		mutex_lock(&priv->mclk_lock);
++		ret = a6l_dig_mclk_on_locked(priv);
++		if (!ret)
++			priv->mclk_users++;
++		mutex_unlock(&priv->mclk_lock);
++	}
++	mutex_unlock(&a6l_dig_one_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(a6l_wcd_digital_mclk_hold);
++
++void a6l_wcd_digital_mclk_release(void);
++void a6l_wcd_digital_mclk_release(void)
++{
++	struct msm8916_wcd_digital_priv *priv;
++
++	mutex_lock(&a6l_dig_one_lock);
++	priv = a6l_dig_one;
++	if (priv) {
++		mutex_lock(&priv->mclk_lock);
++		if (priv->mclk_users)
++			priv->mclk_users--;
++		mutex_unlock(&priv->mclk_lock);
++		a6l_dig_mclk_idle(priv);
++	}
++	mutex_unlock(&a6l_dig_one_lock);
++}
++EXPORT_SYMBOL_GPL(a6l_wcd_digital_mclk_release);
++
++static void a6l_dig_boot_hold_work(struct work_struct *work)
++{
++	struct msm8916_wcd_digital_priv *priv =
++		container_of(to_delayed_work(work), struct msm8916_wcd_digital_priv, boot_hold_work);
++
++	mutex_lock(&priv->mclk_lock);
++	if (priv->boot_hold) {
++		priv->boot_hold = false;
++		if (priv->mclk_users)
++			priv->mclk_users--;
++	}
++	mutex_unlock(&priv->mclk_lock);
++	a6l_dig_mclk_idle(priv);
++}
  
  static const unsigned long rx_gain_reg[] = {
  	LPASS_CDC_RX1_VOL_CTL_B2_CTL,
-@@ -718,6 +819,30 @@
+@@ -718,6 +927,30 @@
  static const struct snd_kcontrol_new iir2_inp1_mux =
  	SOC_DAPM_ENUM("IIR2 INP1 Mux", iir2_inp1_mux_enum);
  
@@ -148,7 +261,7 @@
  static const struct snd_soc_dapm_widget msm8916_wcd_digital_dapm_widgets[] = {
  	/*RX stuff */
  	SND_SOC_DAPM_AIF_IN("I2S RX1", NULL, 0, SND_SOC_NOPM, 0, 0),
-@@ -800,7 +925,8 @@
+@@ -800,7 +1033,8 @@
  	SND_SOC_DAPM_SUPPLY("TX_I2S_CLK", LPASS_CDC_CLK_TX_I2S_CTL, 4, 0,
  			    NULL, 0),
  
@@ -158,7 +271,7 @@
  	SND_SOC_DAPM_SUPPLY("PDM_CLK", LPASS_CDC_CLK_PDM_CTL, 0, 0, NULL, 0),
  	/* Connectivity Clock */
  	SND_SOC_DAPM_SUPPLY_S("CDC_CONN", -2, LPASS_CDC_CLK_OTHR_CTL, 2, 0,
-@@ -966,6 +1092,10 @@
+@@ -966,6 +1200,10 @@
  	{"I2S TX2", NULL, "TX_I2S_CLK"},
  
  	{"TX_I2S_CLK", NULL, "MCLK"},
@@ -169,7 +282,7 @@
  	{"TX_I2S_CLK", NULL, "PDM_CLK"},
  
  	{"ADC1", NULL, "LPASS_PDM_TX"},
-@@ -1161,6 +1291,9 @@
+@@ -1161,6 +1399,9 @@
  	.val_bits = 32,
  	.max_register = LPASS_CDC_TX2_DMIC_CTL,
  	.cache_type = REGCACHE_FLAT,
@@ -179,7 +292,7 @@
  };
  
  static int msm8916_wcd_digital_probe(struct platform_device *pdev)
-@@ -1179,26 +1312,36 @@
+@@ -1179,26 +1420,50 @@
  	if (IS_ERR(base))
  		return PTR_ERR(base);
  
@@ -197,6 +310,7 @@
 +	priv->base = base;
 +	mutex_init(&priv->mclk_lock);
 +	INIT_DELAYED_WORK(&priv->mclk_off_work, a6l_dig_mclk_off_work);
++	INIT_DELAYED_WORK(&priv->boot_hold_work, a6l_dig_boot_hold_work);
 +	ret = devm_add_action_or_reset(dev, a6l_dig_mclk_release, priv);
 +	if (ret)
 +		return ret;
@@ -223,15 +337,33 @@
 +			dev_err(dev, "failed to enable mclk %d\n", ret);
 +			goto err_clk;
 +		}
++	} else if (a6l_mclk_boot_hold_s) {
++		mutex_lock(&priv->mclk_lock);
++		ret = a6l_dig_mclk_on_locked(priv);
++		if (!ret) {
++			priv->mclk_users++;
++			priv->boot_hold = true;
++		}
++		mutex_unlock(&priv->mclk_lock);
++		if (ret < 0) {
++			dev_err(dev, "failed to enable mclk %d\n", ret);
++			goto err_clk;
++		}
++		schedule_delayed_work(&priv->boot_hold_work, msecs_to_jiffies(a6l_mclk_boot_hold_s * 1000));
  	}
  
  	dev_set_drvdata(dev, priv);
-@@ -1207,12 +1350,10 @@
+@@ -1207,12 +1472,15 @@
  				      msm8916_wcd_digital_dai,
  				      ARRAY_SIZE(msm8916_wcd_digital_dai));
  	if (ret)
 -		goto err_mclk;
 +		goto err_clk;
++
++	mutex_lock(&a6l_dig_one_lock);
++	a6l_dig_one = priv;
++	mutex_unlock(&a6l_dig_one_lock);
++	dev_info(dev, "A6L_MCLK on demand: boot hold %u s, always on %d\n", a6l_mclk_boot_hold_s, a6l_mclk_always_on);
  
  	return 0;
  
@@ -240,11 +372,15 @@
  err_clk:
  	clk_disable_unprepare(priv->ahbclk);
  	return ret;
-@@ -1222,7 +1363,7 @@
+@@ -1222,7 +1490,11 @@
  {
  	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(&pdev->dev);
  
 -	clk_disable_unprepare(priv->mclk);
++	mutex_lock(&a6l_dig_one_lock);
++	if (a6l_dig_one == priv)
++		a6l_dig_one = NULL;
++	mutex_unlock(&a6l_dig_one_lock);
 +	/* A6L: MCLK is released by a6l_dig_mclk_release (devm) */
  	clk_disable_unprepare(priv->ahbclk);
  }
