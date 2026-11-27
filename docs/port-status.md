@@ -152,8 +152,28 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     status stuck at 'on'` at each suspend (112); qusb2 PHY usage count 113; LPI pads gpio4-7 rewritten after each
     resume, and the first playback after boot starts without its I2S clock for 0.7 s (pads read `2ca`), as on v17
     and v18.
-- **OPEN.** (1) The ADSP has to sleep when no sound is in use, without losing the sound (see 26 Nov: with the
-  on-demand clocks the amplifier had no I2S clock). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **`v20-combined` built and staged, NOT flashed** (commit `6c5870f`). Vendor only: vendor `123a9fc9` = `3d6bc7c1`
+  with `snd-soc-msm8916-digital.ko` (`e2e8ffa4`), `snd-soc-sm8250.ko` (`c3f4fb08`) and `etc/a6l/modules/audio.txt`
+  (the two parameters of 26 Nov removed); boot stays `903db5a0`. Goal: the ADSP asleep whenever no sound is in use.
+  - Reading of the 26 Nov failure (not proven): the speaker amplifier does not go through the internal codec, so
+    with the on-demand clock nothing held MCLK while it played; the ADSP could power the LPASS core down between
+    the pad rewrite at the back-end start and the port start, and the amplifier's own pad check was off because it
+    had read reset values at probe.
+  - Sound card: holds the codec MCLK from the start to the shutdown of every DSP back end, taken before the bit
+    clock and the pad rewrite (`a6l_mclk_hold`, default 1). While anything plays or records the clocks are as on
+    v15 to v19.
+  - Codec: MCLK held 90 s after probe (`a6l_mclk_boot_hold_s`), so the pin controller and the amplifier's pad check
+    see the LPI block powered at probe as before; codec registers written back if they read differently when MCLK
+    returns (`A6L_MCLK back on: N of M codec registers had lost their value`).
+  - Built against the installed kernel: 0 warnings, module ABI pass, no new module dependency (`symbol_get`).
+    Kits `v20-combined` and `v20-combined-revert` (back to vendor `3d6bc7c1`) verified on the laptop,
+    `flash-v20.sh`, `flash-v20-revert.sh`. Removed: `v18-combined-revert` on both machines.
+  - To check after the flash, before any sleep run: sound from the speaker straight after boot, then again after
+    3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
+    a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
+    cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
+- **OPEN.** (1) Flash and judge `v20-combined`: the sound first, then an unplugged run (ADSP shutdowns, system
+  vlow/vmin, the meter). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
