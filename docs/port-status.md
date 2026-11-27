@@ -2,8 +2,8 @@
 
 ## System sleep on the spare — 27 Nov 2026
 
-State of the spare: **boot `cb7ccda2`**, **vendor `7492b603`** (the v15 state: cluster power-down, sound working),
-back there after a failed flash and a revert through the recovery. Stay-awake 15 still set by the owner.
+State of the spare: **boot `bf93b7d1`** (`v17-combined`), **vendor `7492b603`**, after a failed flash
+(`v16-combined`) and a revert through the recovery earlier in the morning. Stay-awake 15 still set by the owner.
 
 - **`v16-combined` (MPM driver as a vendor module) boot-looped.** Flashed 08:21; the screen showed
   `CPUidle PSCI: failed to create CPU PM domains ret=-517` over and over and USB never came up. The owner forced
@@ -35,7 +35,13 @@ back there after a failed flash and a revert through the recovery. Stay-awake 15
   freeze) hands the vMPM over once (`a6l_power_offs` 0 -> 1) and resumes. QEMU has no OS-initiated PSCI mode, so
   the system domain is a stand-in there (`test/a6l_test_pd.c`); the PSCI domain code path is the one that boots
   on the phone today.
-- **`v17-combined` staged, NOT flashed.** Boot `bf93b7d1` (kernel `88d01eae`, DTB `3794e469`; command line and
+- **`v17-combined` flashed 09:32 and it boots.** `A6L_MPM: 96 pins, 1 mapped to the GIC, wake-up irq 15, notified by
+  its power domain` at 0.84 s; PMIC arbiter at 1.28 s as before, power key, RTC, backlight, charger and ADC
+  present, PMIC interrupts counted (they now go through MPM pin 87: the boot-time stray WLED interrupt dump names
+  `qcom_mpm_chip` where it named `gic_chip`); PSCI domains at 0.07 s in OSI mode, CPU idle states in use, cpufreq
+  on both clusters, amplifier and headset jack present; the same three clk-rcg2 warnings as on the v15 boot and
+  nothing new. No suspend yet on this boot (plugged, stay-awake): system sleep itself is still untested.
+- **The image.** Boot `bf93b7d1` (kernel `88d01eae`, DTB `3794e469`; command line and
   ramdisk as `cb7ccda2`), vendor unchanged (`7492b603`). Kits `v17-combined` and `v17-combined-revert` verified on
   the laptop, `flash-v17.sh` and `flash-v17-revert.sh` (from the recovery) there. The failed attempt's kits, vendor
   image and boot image are removed (WSL and laptop).
@@ -44,9 +50,8 @@ back there after a failed flash and a revert through the recovery. Stay-awake 15
   with it passes, to add once this boots and sleeps. Modem and Wi-Fi wake through system sleep untested. The ADSP is
   awake (sound fix), which may keep the RPM from vmin even when the APSS shuts down. The first entry into
   `0x42000343` has never been run on the hardware: if the SoC does not come back, a forced restart is needed.
-- **OPEN.** Flash and judge `v17-combined` (probe line `A6L_MPM ... notified by its power domain`, PMIC present,
-  then an unplugged run: RPM `APSS shutdowns`, vmin, the meter, wake by power key and alarm). Sleep current of the
-  v15 state still unmeasured.
+- **OPEN.** Judge `v17-combined` asleep: an unplugged run, then RPM `APSS shutdowns`, vmin, the meter, the
+  `A6L_MPM wake` lines, wake by power key and alarm. Sleep current of the v15 state was never measured.
 
 ## Sleep-current hunt on the spare — 26 Nov 2026
 
