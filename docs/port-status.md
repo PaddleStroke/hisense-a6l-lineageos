@@ -2,7 +2,7 @@
 
 ## System sleep on the spare — 27 Nov 2026
 
-State of the spare: **boot `bf93b7d1`** (`v17-combined`), **vendor `7492b603`**, after a failed flash
+State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor `7492b603`**, after a failed flash
 (`v16-combined`) and a revert through the recovery earlier in the morning. Stay-awake 15 still set by the owner.
 
 - **`v16-combined` (MPM driver as a vendor module) boot-looped.** Flashed 08:21; the screen showed
@@ -68,13 +68,18 @@ State of the spare: **boot `bf93b7d1`** (`v17-combined`), **vendor `7492b603`**,
   (`A6L_RPMCC: RPM clocks requested in the sleep set at suspend: ...`) names what is still requested. Not provable
   off the phone (QEMU has no RPM). Consumers that do hold a both-sets clock and will show in that line if they
   still hold it at suspend: `ipa_clk` (ipa2-lite, pinned on), `xo` (multimedia clock controller, second DSI PHY).
-- **`v18-combined` staged, NOT flashed.** Boot `7bf19e79` = `bf93b7d1` + that clock-driver change (kernel Image
+- **`v18-combined` flashed 11:25 and it boots.** The TLMM now probes behind the MPM and its users are all there
+  (hall sensor and side keys at 1.21 s, both touch panels, light sensor, SD card detect, amplifier; the LCD touch
+  interrupt counts); the PMIC arbiter comes at 0.96 s. No new warning against the v17 boot. At 121.8 s:
+  `A6L_RPMCC: sleep-set hand-off vote dropped for 6 unused RPM clocks: rf_clk1 div_clk1 ce1_clk ln_bb_clk1
+  ln_bb_clk2 ln_bb_clk3`. No suspend yet on this boot: the effect on the crystal is not measured.
+- **The image.** Boot `7bf19e79` = `bf93b7d1` + that clock-driver change (kernel Image
   `586169fc`, 8 objects rebuilt, export CRCs unchanged) + `wakeup-parent` on the TLMM (DTB `e8d81c06`). QEMU cases
   `builtin` and `builtin-wakeup` pass on that kernel, with a key on a GPIO that has no MPM pin. Kits
   `v18-combined` and `v18-combined-revert` (back to the v17 boot) verified on the laptop, `flash-v18.sh` and
   `flash-v18-revert.sh` there. If the crystal is released for the first time, the wake-up will depend on the MPM
   for the first time too (its interrupt has never fired so far).
-- **OPEN.** (1) Flash and judge `v18-combined`: `A6L_RPMCC` lines, APSS `xo_count`, vmin, the meter, wake by power
+- **OPEN.** (1) Judge `v18-combined` asleep (unplugged run): `A6L_RPMCC` lines, APSS `xo_count`, vmin, the meter, wake by power
   key, alarm and hall sensor; then the consumers that still hold a both-sets RPM clock at suspend (`ipa_clk`,
   `xo`) and the bus clocks the interconnect driver votes. (2) Let the ADSP sleep again without losing the LPI pin
   block (the sound fix keeps it awake). (3) Regulator sleep-set votes (`qcom_smd-regulator` sends the active set
