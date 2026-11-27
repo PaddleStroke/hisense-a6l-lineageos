@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * A6L (26 Nov 2026): RPM-assisted system sleep, first step. Applied AFTER a6l-psci-osi-domains.dtso.
+ * A6L (26-27 Nov 2026): RPM-assisted system sleep. Applied AFTER a6l-psci-osi-domains.dtso.
  *
  * With the cluster power collapse of the OSI overlay the spare sleeps at 78.6 mA (98.5 before), and the RPM
  * statistics still show "APSS shutdowns 0, system vmin 0, vlow 0": the application processor never tells the RPM
@@ -19,12 +19,17 @@
  *  - a system power domain above the two cluster domains, itself a subdomain of the MPM domain (the MPM driver
  *    hands the vMPM to the RPM when that domain powers off), with the state 0x42000343.
  *
- * Deliberately NOT in this first step:
- *  - "wakeup-parent" on the TLMM. In the installed kernel the MPM driver is a vendor module (CONFIG_QCOM_MPM is not
- *    set), and fw_devlink would make the TLMM, and with it the eMMC that holds the module, wait for it. So GPIO
- *    wake-up sources (hall sensor, e-ink key, volume up) do not wake the phone from system sleep with this overlay.
- *    To add once the driver is built into the kernel (pinctrl-sdm660 already has the MPM pin map).
- *  - the other stock GIC pins (2 -> SPI 184, 52 -> 243, 61 -> 177, 79/81 -> 347, 80/82 -> 348, 91 -> 487).
+ *  - "wakeup-parent" on the TLMM: GPIO interrupts that have an MPM pin (sdm660_mpm_map in pinctrl-sdm660, same
+ *    pairs as the stock qcom,gpio-map) are enabled in the MPM too, so the hall sensor (gpio 75, pin 34), the keys
+ *    and the touch panels' interrupt lines can wake the SoC.
+ *
+ * NEEDS THE MPM DRIVER BUILT INTO THE KERNEL (CONFIG_QCOM_MPM=y). The PMIC bus, the TLMM and the CPU power domains
+ * all wait for it (fw_devlink). The 26 Nov attempt with the driver as a vendor module (v16-combined) boot-looped on
+ * the spare with "CPUidle PSCI: failed to create CPU PM domains ret=-517": the module was never reached.
+ *
+ * Deliberately NOT in this step:
+ *  - the other stock GIC pins (2 -> SPI 184, 52 -> 243, 61 -> 177, 79/81 -> 347, 80/82 -> 348, 91 -> 487): no
+ *    consumer is routed through them yet (the USB plug wakes through the PMIC charger).
  *  - system sleep from idle. The upstream MPM driver does not program the MPM wake-up timer, so a timer could not
  *    end such a sleep. The one-hour min-residency keeps the cpuidle governor away from the state; system suspend
  *    (s2idle) always takes the deepest state and is woken by the PMIC (RTC alarm, power key).
@@ -62,6 +67,10 @@
 
 &spmi_bus {
 	interrupts-extended = <&a6l_mpm 87 4>;
+};
+
+&tlmm {
+	wakeup-parent = <&a6l_mpm>;
 };
 
 &{/psci} {

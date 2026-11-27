@@ -73,6 +73,15 @@ if A6L_KERNEL == 'installed':
     KERNEL_SHA = '884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc'
     SDHCI = _vma / 'modules/sdhci-msm.ko'
     SDHCI_SHA = 'f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8'
+    # sleep 27 Nov 2026: A6L_INSTALLED_KERNEL_VARIANT=mpm = the same objects relinked with CONFIG_QCOM_MPM=y (the MPM
+    # wake-up controller built in, for RPM-assisted system sleep; firmware/extracted/sleep-wake-20261124/build-kernel-mpm.sh).
+    # Same release string and export CRCs (vmlinux.symvers identical), so the first-stage sdhci-msm.ko and every vendor
+    # module stay valid; .config differs by that one option (the FBE check below reads the installed one).
+    if os.environ.get('A6L_INSTALLED_KERNEL_VARIANT', '') == 'mpm':
+        KIMAGE = Path(os.environ.get('A6L_MPM_KERNEL_IMAGE', '/home/a6l/sleep-wake-20261124/kernel-mpm/result/Image'))
+        KERNEL_SHA = 'a3e25001808c3b7b497a97f25d7879bb2128f50b71ed7a74627d8fb80b71137c'
+    else:
+        assert os.environ.get('A6L_INSTALLED_KERNEL_VARIANT', '') == '', 'unknown A6L_INSTALLED_KERNEL_VARIANT'
 KCONFIG = KERNEL / ('.config' if A6L_KERNEL == 'installed' else 'config')
 V74_IMG = '24ede49b0f34b10f216617cb007c757e495fa2df1b6cd1ddd0afd63f9819da62'
 V75_DTB = Path(os.environ['A6L_V75_DTB'])
