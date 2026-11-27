@@ -122,8 +122,17 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Risk to watch at the first sleep: with the crystal released the wake-up depends on the MPM for the first time,
     and the RPM has to bring bus clocks and crystal back before Linux resumes. A phone that does not wake needs a
     forced restart (Power 15 s) and the revert.
-- **OPEN.** (1) Flash and judge `v19-combined`: `A6L_SLEEPSET` lines, APSS `xo_count`, vlow/vmin, the meter, wake by
-  power key, alarm, hall sensor and side keys, mobile data after resume (IPA clock). (2) Whatever the report then
+- **`v19-combined` flashed on the spare at 14:27, boots** (boot and vendor read back identical; data kept).
+  First boot (`t52-kmsg-v19-first-boot.txt`, compared with the v18 first boot `t49`): no new kernel message of
+  warning level or above; the only WARNING is the known `mdp_clk_src: rcg didn't update its configuration`. LCD on
+  (DSI-1 enabled), e-ink bridge and panel probe and the rails cycle (the multimedia clock controller and the second
+  DSI PHY now run from `xo_board`), touch, hall sensor and side keys registered. `ipa2_lite` probes, the modem
+  attaches `rmnet_ipa0`. Wi-Fi connected. MPM: 96 pins, interrupt 14, count 0. `A6L_RPMCC` at 121.8 s: the six
+  unused RPM clocks dropped, as on v18. No suspend yet (stay-awake 15, plugged), so no `A6L_SLEEPSET` line and
+  nothing known about the crystal. The spare has **no SIM** (`gsm.sim.state` ABSENT): mobile data after a resume
+  cannot be checked on it, only that the IPA clock comes back without an `A6L_IPA resume` error.
+- **OPEN.** (1) Judge `v19-combined` in an unplugged run: `A6L_SLEEPSET` lines, APSS `xo_count`, vlow/vmin, the meter, wake by
+  power key, alarm, hall sensor and side keys, IPA clock after resume. (2) Whatever the report then
   names (RPM power-domain levels are the next candidates for vlow/vmin). (3) Let the ADSP sleep again without
   losing the LPI pin block (the sound fix keeps it awake). (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
