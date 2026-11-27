@@ -30,10 +30,12 @@
  *
  * NEEDS THE MPM DRIVER BUILT INTO THE KERNEL (CONFIG_QCOM_MPM=y) with that patch.
  *
+ *  - "wakeup-parent" on the TLMM (since v18, after v17 booted and slept): GPIO interrupts that have an MPM pin
+ *    (sdm660_mpm_map in pinctrl-sdm660, the pairs of the stock qcom,gpio-map) are enabled in the MPM too: hall
+ *    sensor gpio 75 = pin 34, keys, touch. The TLMM (arch_initcall) now waits for the MPM (device_initcall) and
+ *    probes with everything behind it at late_initcall.
+ *
  * Deliberately NOT in this step:
- *  - "wakeup-parent" on the TLMM (GPIO wake-up sources through the MPM: hall sensor gpio 75 = pin 34, keys, touch).
- *    The TLMM and everything behind it would then wait for the MPM until late_initcall; to add once this boots
- *    and sleeps. Until then those GPIOs do not wake the phone from system sleep; the power key (PMIC) does.
  *  - the other stock GIC pins (2 -> SPI 184, 52 -> 243, 61 -> 177, 79/81 -> 347, 80/82 -> 348, 91 -> 487): no
  *    consumer is routed through them yet (the USB plug wakes through the PMIC charger).
  *  - system sleep from idle. The MPM driver does not program the MPM wake-up timer, so a timer could not end such
@@ -74,6 +76,10 @@
 
 &spmi_bus {
 	interrupts-extended = <&a6l_mpm 87 4>;
+};
+
+&tlmm {
+	wakeup-parent = <&a6l_mpm>;
 };
 
 &{/psci} {

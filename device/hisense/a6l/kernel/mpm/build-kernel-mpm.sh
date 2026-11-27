@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A6L (27 Nov 2026): the installed kernel (Image 884deae2) relinked with CONFIG_QCOM_MPM=y: the MPM wake-up controller
-# built in, with a6l-mpm-wake-log.patch and a6l-mpm-system-pd-consumer.patch (same directory). The result is the Image
+# built in, with a6l-mpm-wake-log.patch and a6l-mpm-system-pd-consumer.patch (same directory), and the RPM clock driver
+# rebuilt with ../rpmcc/a6l-rpmcc-sleep-handoff.patch. The result is the Image
 # that tools/Prepare-RomV2Boot.py takes with A6L_INSTALLED_KERNEL_VARIANT=mpm (its hash is pinned there; the link is
 # not byte-reproducible, so a rebuild needs that pin updated and test/qemu-mpm-test.py run again).
 #
@@ -30,6 +31,10 @@ cmp $BASE/drivers/irqchip/irq-qcom-mpm.c $SRC/drivers/irqchip/irq-qcom-mpm.c
 tr -d '\r' < $R/device/hisense/a6l/kernel/mpm/a6l-mpm-wake-log.patch | patch -s --no-backup-if-mismatch $SRC/drivers/irqchip/irq-qcom-mpm.c
 tr -d '\r' < $R/device/hisense/a6l/kernel/mpm/a6l-mpm-system-pd-consumer.patch | patch -s --no-backup-if-mismatch $SRC/drivers/irqchip/irq-qcom-mpm.c
 grep -c -E 'A6L_MPM|a6l_mpm_pd_notifier' $SRC/drivers/irqchip/irq-qcom-mpm.c | sed 's/^/A6L lines in the driver source: /'
+# RPM clock driver: sleep-set hand-off votes of unused clocks dropped, sleep-set log line at suspend (27 Nov 2026).
+# clk-smd-rpm.c is not one of the files the 14 Oct source overlays touched, so its object can be rebuilt from the tree.
+tr -d '\r' < $R/device/hisense/a6l/kernel/rpmcc/a6l-rpmcc-sleep-handoff.patch | patch -s --no-backup-if-mismatch $SRC/drivers/clk/qcom/clk-smd-rpm.c
+grep -c 'A6L_RPMCC' $SRC/drivers/clk/qcom/clk-smd-rpm.c | sed 's/^/A6L_RPMCC lines in the clock driver source: /'
 export LOCALVERSION=+ KBUILD_BUILD_USER=a6l KBUILD_BUILD_HOST=a6l-build KBUILD_BUILD_TIMESTAMP='2026-09-30 00:00:00 UTC' KBUILD_BUILD_VERSION=3
 export PATH=$LLVM_DIR:$PATH   # the 14 Oct build called "clang" through PATH with LLVM=1; any other spelling recompiles the tree
 mk() { make -C $SRC O=$OUT ARCH=arm64 LLVM=1 "$@"; }

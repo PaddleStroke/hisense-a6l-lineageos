@@ -67,6 +67,8 @@ COMMON = '''
 	hall-sensor { compatible = "gpio-keys"; label = "hall";
 		event-hall { label = "Hall Effect Sensor"; gpios = <&tlmm 75 1>; linux,input-type = <5>; linux,code = <0>;
 			wakeup-source; debounce-interval = <15>; }; };
+	side-keys { compatible = "gpio-keys"; label = "side keys";      /* gpio 20 has no MPM pin: the hierarchy ends at the TLMM */
+		key-a { label = "key on a GPIO without MPM pin"; gpios = <&tlmm 20 1>; linux,code = <115>; debounce-interval = <15>; }; };
 };
 '''
 # upstream shape: MPM = power-domain provider, parent of the PSCI system domain. Child order as on the phone (overlay-added
@@ -143,7 +145,8 @@ for name in sys.argv[1:] or ('builtin', 'builtin-wakeup'):
     if not c['expect_fail']:
         res['passed'] = (rc == 0 and res['done'] and not bad and 'A6L_MPM: 96 pins' in text and 'notified by its power domain' in text
                          and 'PMIC arbiter version' in text and val.get('power_offs_before') == '0' and val.get('power_offs_after') == '1'
-                         and val.get('suspend_success') == '1' and val.get('suspend_fail') == '0' and val.get('deferred_after') == '0')
+                         and val.get('suspend_success') == '1' and val.get('suspend_fail') == '0' and val.get('deferred_after') == '0'
+                         and 'input: hall as' in text and 'input: side keys as' in text)
     out[name] = res
     print('=' * 30, name, res)
     for line in text.splitlines():
