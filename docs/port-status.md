@@ -79,11 +79,55 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   `v18-combined` and `v18-combined-revert` (back to the v17 boot) verified on the laptop, `flash-v18.sh` and
   `flash-v18-revert.sh` there. If the crystal is released for the first time, the wake-up will depend on the MPM
   for the first time too (its interrupt has never fired so far).
-- **OPEN.** (1) Judge `v18-combined` asleep (unplugged run): `A6L_RPMCC` lines, APSS `xo_count`, vmin, the meter, wake by power
-  key, alarm and hall sensor; then the consumers that still hold a both-sets RPM clock at suspend (`ipa_clk`,
-  `xo`) and the bus clocks the interconnect driver votes. (2) Let the ADSP sleep again without losing the LPI pin
-  block (the sound fix keeps it awake). (3) Regulator sleep-set votes (`qcom_smd-regulator` sends the active set
-  only; many rails read back enabled with no Linux consumer). Sleep current of the v15 state was never measured.
+- **Run t50 on `v18-combined` (unplugged 11:56–12:47): crystal still never released.** 60 suspends counted,
+  2956 s asleep, no restart, **69.8 mA** (66.9–75.7; 72.4 on v17). RPM: `APSS shutdowns=81`, `xo_count=0`, vmin 0,
+  vlow 0 (`client_votes=0x87858785`), ADSP awake, MPSS asleep. Woken by the RTC alarm (59 interrupts, one per minute:
+  the e-ink clock redraws and the e-paper rails go on and off each time) and by the power key (6); MPM interrupt 0;
+  hall sensor, volume-up and e-ink key interrupts 0 (not known whether they were tried). At the first suspend:
+  `A6L_RPMCC: RPM clocks requested in the sleep set at suspend: bi_tcxo rf_clk1_pin ipa_clk ln_bb_clk3_pin
+  ln_bb_clk1_pin ln_bb_clk2_pin`. So two clocks hold the crystal (the `_pin` buffers follow a pin and are held on
+  stock too). After the cable came back the phone suspended every 2 s for a while (screen off, e-ink redraw between
+  two suspends), once with `alarmtimer: PM: failed to suspend: error -16`.
+- **Who holds them (source reading; the user build has no root and no debugfs).**
+  (a) `bi_tcxo`: the multimedia clock controller takes its `xo` input from the RPM clock, and `mmcc-sdm660.c` has
+  a CRITICAL clock on it (`video_core_clk_src`, prepared at registration, reset parent = crystal): requested in
+  both sets for ever. The second DSI PHY has the same reference; `gcc`, `gpucc` and the first DSI PHY use the fixed
+  `xo_board`. (b) `ipa_clk`: `ipa2-lite` gets it with `devm_clk_get_enabled()` and runtime PM only lowers the rate.
+  (c) Not in that line because it does not go through the clock framework: the RPM interconnect driver. An
+  untagged bandwidth request counts for the active AND the sleep set, `qnoc-sdm660` has no `sync_state` (the
+  boot-time maximum of every bus node is never released), and the RPM clock driver hands the five bus clocks off
+  at maximum in both sets while `icc-rpm` only writes a rate that differs from its cache (0): every bus clock was
+  requested at maximum in the sleep set.
+  (d) Seen on the way: `rpmpd_power_off()` clears the enable in the active set only (the sleep-set level stays),
+  and before `sync_state` every level is clamped to the maximum in both sets. Not changed, now reported.
+- **`v19-combined` built and staged, NOT flashed** (commit `093d903`).
+  Boot `903db5a0` = kernel Image `662f91f1` (11 objects rebuilt, export CRCs unchanged) + DTB `87a7ef9a`; vendor
+  `3d6bc7c1` = `7492b603` with `ipa2_lite.ko` replaced.
+  - `kernel/a6l-sleep-xo-consumers.dtso`: multimedia clock controller and second DSI PHY on `xo_board`. The crystal
+    stays on whenever the application processor runs (cpufreq holds the active-only RPM clock).
+  - `ipa2-lite`: core clock released in `suspend_noirq`, taken back in `resume_noirq` (parameter
+    `sleep_clk_off`, default 1).
+  - `kernel/rpmcc/a6l-icc-rpm-sleep-set.patch`: untagged requests go to the active set only; the sleep-set bus rate
+    (0) is written at the first set. The active set is untouched (still at the boot maximum: lowering it without
+    proper consumer votes would slow the memory bus).
+  - `A6L_SLEEPSET` report at suspend, printed when it changes (replaces the `A6L_RPMCC ... at suspend` line):
+    RPM clocks requested in the sleep set with what keeps each prepared (`a6l-clk-holders.patch`, `clk.c`), bus
+    sleep-set rates and nodes holding a request (`icc-rpm.c`), RPM power-domain levels with the last sleep-set
+    level sent and the `sync_state` flag (`a6l-rpmpd-report.patch`).
+  - `build-kernel-mpm.sh` first rebuilds `clk.o`, `icc-rpm.o` and `rpmpd.o` unchanged and requires them
+    byte-identical to the installed objects (they are): rebuilding these core files loses no 14 Oct overlay.
+  - QEMU cases `builtin` and `builtin-wakeup` pass on `662f91f1` (they cover boot, MPM and suspend; the RPM
+    drivers do not probe there). Kits `v19-combined` and `v19-combined-revert` (back to the v18 state) verified on
+    the laptop, `flash-v19.sh`, `flash-v19-revert.sh`. Removed: v17 kits, v15 revert kit, `boot-mpm2`.
+  - Risk to watch at the first sleep: with the crystal released the wake-up depends on the MPM for the first time,
+    and the RPM has to bring bus clocks and crystal back before Linux resumes. A phone that does not wake needs a
+    forced restart (Power 15 s) and the revert.
+- **OPEN.** (1) Flash and judge `v19-combined`: `A6L_SLEEPSET` lines, APSS `xo_count`, vlow/vmin, the meter, wake by
+  power key, alarm, hall sensor and side keys, mobile data after resume (IPA clock). (2) Whatever the report then
+  names (RPM power-domain levels are the next candidates for vlow/vmin). (3) Let the ADSP sleep again without
+  losing the LPI pin block (the sound fix keeps it awake). (4) Regulator sleep-set votes (`qcom_smd-regulator`
+  sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
+  the 2 s suspend loop while plugged with the screen off. Sleep current of the v15 state was never measured.
 
 ## Sleep-current hunt on the spare — 26 Nov 2026
 
