@@ -55,6 +55,14 @@ static uint icc_mem_peak_kbps = 640000;
 module_param(icc_mem_peak_kbps, uint, 0444);
 static uint icc_cfg_kbps = 80000;
 module_param(icc_cfg_kbps, uint, 0444);
+/*
+ * A6L (27 Nov 2026, sleep current): release the RPM IPA clock across system suspend (the stock driver does: its
+ * clock vote is gone whenever the phone sleeps). The probe keeps the clock prepared for the life of the driver and
+ * runtime PM only lowers its rate, so the request stayed in the RPM sleep set and, with it, the 19.2 MHz crystal
+ * (RPM statistics: 81 shutdowns of the application processor, none with the crystal released). 0 = keep the clock.
+ */
+static bool sleep_clk_off = true;
+module_param(sleep_clk_off, bool, 0644);
 
 /*
  * A6L ipa2fix (24 Sep 2026): the first MODE=load reset the phone with no log. Every hardware phase of the
@@ -177,6 +185,7 @@ struct ipa {
 	void __iomem *mmio;
 	struct ipa_dma_obj system_hdr;
 	struct icc_path *icc_mem, *icc_cfg;
+	bool a6l_clk_off;	/* core clock released by ipa_system_suspend_noirq() */
 };
 
 struct ipa_ndev {
@@ -1634,6 +1643,44 @@ static int ipa_system_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * A6L (27 Nov 2026): the core clock is dropped in the noirq phase and taken back in it. There the IPA interrupts are
+ * masked (they are not wake-up sources) and stay masked until every resume_noirq callback has run, the pipes were
+ * closed by ipa_system_suspend() and user space is frozen, so nothing of this driver touches a register in between.
+ * The RPM link works in that phase (the RPM power domains are switched from it too). The modem holds its own vote
+ * on the same clock when it uses the hardware, as on stock.
+ */
+static int ipa_system_suspend_noirq(struct device *dev)
+{
+	struct ipa *ipa = dev_get_drvdata(dev);
+
+	if (!sleep_clk_off || ipa->a6l_clk_off)
+		return 0;
+
+	clk_disable_unprepare(ipa->clk);
+	ipa->a6l_clk_off = true;
+
+	return 0;
+}
+
+static int ipa_system_resume_noirq(struct device *dev)
+{
+	struct ipa *ipa = dev_get_drvdata(dev);
+	int ret;
+
+	if (!ipa->a6l_clk_off)
+		return 0;
+
+	ret = clk_prepare_enable(ipa->clk);
+	if (ret) {
+		dev_err(dev, "A6L_IPA resume: core clock not re-enabled (%d), no mobile data until a restart\n", ret);
+		return ret;
+	}
+	ipa->a6l_clk_off = false;
+
+	return 0;
+}
+
 /* A6L: register snapshot for the attended test (cat /sys/bus/platform/devices/14780000.ipa/a6l_diag).
  * data2: runtime-PM safe (resume + reference, refuse otherwise) and AP pipes only by default (diag_pipes). */
 static ssize_t a6l_diag_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1722,6 +1769,7 @@ static const struct of_device_id ipa_match[] = {
 static const struct dev_pm_ops ipa_pm = {
 	SET_RUNTIME_PM_OPS(ipa_runtime_suspend, ipa_runtime_resume, NULL)
 	SET_SYSTEM_SLEEP_PM_OPS(ipa_system_suspend, ipa_system_resume)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(ipa_system_suspend_noirq, ipa_system_resume_noirq)
 };
 
 static struct platform_driver ipa2_lite_driver = {

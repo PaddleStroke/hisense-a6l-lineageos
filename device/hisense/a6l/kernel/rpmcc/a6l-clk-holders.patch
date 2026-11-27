@@ -1,0 +1,66 @@
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -244,6 +244,63 @@
+ 	mutex_unlock(&prepare_lock);
+ }
+ 
++/*
++ * A6L (27 Nov 2026, sleep current): name what keeps a clock prepared, for the A6L_SLEEPSET report of the RPM clock
++ * driver (clk-smd-rpm.c). A user build has no debugfs, so clk_summary cannot be read on the phone.
++ *
++ * Walks the clocks below @hw and writes, for each one that is prepared by something else than its own children
++ * (a consumer, or the framework for a critical clock): " name(xN[ critical]: consumer consumer ...)", N being the
++ * number of such prepares, and the consumers being every device that holds a handle on that clock ("device/name").
++ * Returns the number of characters written.
++ */
++static int a6l_clk_holders_walk(struct clk_core *c, char *buf, size_t len, int used, int depth)
++{
++	struct clk_core *child;
++	struct clk *user;
++	unsigned int below = 0;
++	int shown = 0;
++
++	hlist_for_each_entry(child, &c->children, child_node)
++		if (child->prepare_count)
++			below++;
++
++	if (c->prepare_count > below) {
++		used += scnprintf(buf + used, len - used, " %s(x%u%s:", c->name, c->prepare_count - below,
++				  c->flags & CLK_IS_CRITICAL ? " critical" : "");
++		hlist_for_each_entry(user, &c->clks, clks_node) {
++			if (++shown > 6) {
++				used += scnprintf(buf + used, len - used, " ...");
++				break;
++			}
++			used += scnprintf(buf + used, len - used, " %s%s%s", user->dev_id ?: "-",
++					  user->con_id ? "/" : "", user->con_id ?: "");
++		}
++		used += scnprintf(buf + used, len - used, ")");
++	}
++
++	if (depth < 12)
++		hlist_for_each_entry(child, &c->children, child_node)
++			if (child->prepare_count)
++				used = a6l_clk_holders_walk(child, buf, len, used, depth + 1);
++
++	return used;
++}
++
++int a6l_clk_report_holders(struct clk_hw *hw, char *buf, size_t len);
++int a6l_clk_report_holders(struct clk_hw *hw, char *buf, size_t len)
++{
++	int used;
++
++	if (!len)
++		return 0;
++	buf[0] = '\0';
++	clk_prepare_lock();
++	used = a6l_clk_holders_walk(hw->core, buf, len, 0, 0);
++	clk_prepare_unlock();
++
++	return used;
++}
++
+ static unsigned long clk_enable_lock(void)
+ 	__acquires(enable_lock)
+ {

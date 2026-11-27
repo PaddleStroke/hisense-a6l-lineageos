@@ -1,0 +1,89 @@
+--- a/drivers/pmdomain/qcom/rpmpd.c
++++ b/drivers/pmdomain/qcom/rpmpd.c
+@@ -60,6 +60,7 @@
+ 	unsigned int max_state;
+ 	__le32 key;
+ 	bool state_synced;
++	int a6l_sleep;		/* A6L: last level sent in the sleep set, -1 = none */
+ };
+ 
+ struct rpmpd_desc {
+@@ -983,8 +984,14 @@
+ 		.value = cpu_to_le32(corner),
+ 	};
+ 
+-	return qcom_rpm_smd_write(rpmpd_smd_rpm, state, pd->res_type, pd->res_id,
+-				  &req, sizeof(req));
++	int ret;
++
++	ret = qcom_rpm_smd_write(rpmpd_smd_rpm, state, pd->res_type, pd->res_id,
++				 &req, sizeof(req));
++	if (!ret && state == QCOM_SMD_RPM_SLEEP_STATE)
++		pd->a6l_sleep = corner;
++
++	return ret;
+ }
+ 
+ static void to_active_sleep(struct rpmpd *pd, unsigned int corner,
+@@ -1082,6 +1089,45 @@
+ 	return rpmpd_aggregate_corner(pd);
+ }
+ 
++/*
++ * A6L (27 Nov 2026, sleep current): the power-domain part of the A6L_SLEEPSET report (drivers/clk/qcom/clk-smd-rpm.c).
++ * For every RPM power domain that is on or has a level requested: on/off, the level, the last level sent in the
++ * sleep set ("-" = none; note that powering a domain off only clears its enable in the active set, the sleep-set
++ * level stays), and whether sync_state has happened (before it every request is clamped to the highest level, in
++ * both sets). Returns the number of characters written.
++ */
++static const struct rpmpd_desc *a6l_rpmpd_desc;
++
++int a6l_rpmpd_report(char *buf, size_t len);
++int a6l_rpmpd_report(char *buf, size_t len)
++{
++	const struct rpmpd_desc *desc = a6l_rpmpd_desc;
++	int used = 0;
++	size_t i;
++
++	if (!len)
++		return 0;
++	buf[0] = '\0';
++
++	guard(mutex)(&rpmpd_lock);
++
++	for (i = 0; desc && i < desc->num_pds; i++) {
++		struct rpmpd *pd = desc->rpmpds[i];
++
++		if (!pd || (!pd->enabled && !pd->corner && pd->a6l_sleep <= 0))
++			continue;
++		used += scnprintf(buf + used, len - used, " %s(%s level %u sleep ", pd->pd.name,
++				  pd->enabled ? "on" : "off", pd->corner);
++		if (pd->a6l_sleep < 0)
++			used += scnprintf(buf + used, len - used, "-");
++		else
++			used += scnprintf(buf + used, len - used, "%d", pd->a6l_sleep);
++		used += scnprintf(buf + used, len - used, "%s)", pd->state_synced ? "" : " NOT-SYNCED");
++	}
++
++	return used;
++}
++
+ static int rpmpd_probe(struct platform_device *pdev)
+ {
+ 	int i;
+@@ -1102,6 +1148,7 @@
+ 
+ 	rpmpds = desc->rpmpds;
+ 	num = desc->num_pds;
++	a6l_rpmpd_desc = desc;
+ 
+ 	data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+@@ -1122,6 +1169,7 @@
+ 		}
+ 
+ 		rpmpds[i]->max_state = desc->max_state;
++		rpmpds[i]->a6l_sleep = -1;
+ 		rpmpds[i]->pd.power_off = rpmpd_power_off;
+ 		rpmpds[i]->pd.power_on = rpmpd_power_on;
+ 		rpmpds[i]->pd.set_performance_state = rpmpd_set_performance;

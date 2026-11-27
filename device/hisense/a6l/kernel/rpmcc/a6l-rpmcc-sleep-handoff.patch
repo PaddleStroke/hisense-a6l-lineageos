@@ -37,7 +37,7 @@
  }
  
  static void to_active_sleep(struct clk_smd_rpm *r, unsigned long rate,
-@@ -1337,6 +1346,85 @@
+@@ -1337,6 +1346,103 @@
  	platform_device_unregister(icc_pdev);
  }
  
@@ -53,8 +53,13 @@
 + * Two minutes after the probe the SLEEP-set hand-off vote is dropped for the clocks no consumer holds. The active
 + * set is not touched, so nothing changes while Linux runs; a consumer that prepares such a clock later sends both
 + * sets as usual. Pin-controlled buffers are left alone (their external chip asks for the clock by a pin, also while
-+ * the phone sleeps). And one log line at suspend names the RPM clocks still requested in the sleep set, when that
-+ * list changes, so the next holder can be found from the kernel log of a user build.
++ * the phone sleeps).
++ *
++ * And at suspend one report, A6L_SLEEPSET, printed when its text changes, says what the application processor still
++ * asks the RPM for while it sleeps, so that the next holder can be found from the kernel log of a user build:
++ *   clocks:        the RPM clocks requested in the sleep set, each with what keeps it prepared (clk.c);
++ *   bus:           the sleep-set rate of every bus clock and the bus nodes that hold a bandwidth request (icc-rpm.c);
++ *   power domains: the RPM power domains in use and the last level sent in the sleep set (rpmpd.c).
 + */
 +static const struct rpm_smd_clk_desc *a6l_rpmcc_desc;
 +
@@ -89,28 +94,41 @@
 +}
 +static DECLARE_DELAYED_WORK(a6l_rpmcc_work, a6l_rpmcc_drop_sleep_handoff);
 +
++/* the other parts of the report: drivers/clk/clk.c, drivers/interconnect/qcom/icc-rpm.c, drivers/pmdomain/qcom/rpmpd.c */
++int a6l_clk_report_holders(struct clk_hw *hw, char *buf, size_t len);
++int a6l_icc_rpm_report(char *buf, size_t len);
++int a6l_rpmpd_report(char *buf, size_t len);
++
 +static int a6l_rpmcc_suspend_noirq(struct device *dev)
 +{
 +	const struct rpm_smd_clk_desc *desc = a6l_rpmcc_desc;
-+	static u32 last_sig = ~0U;
-+	char names[320] = "";
-+	size_t i, used = 0;
-+	u32 sig = 0;
++	static char rep[1800], last[1800];
++	size_t i;
++	int used, off;
 +
++	used = scnprintf(rep, sizeof(rep), "clocks:");
 +	for (i = 0; desc && i < desc->num_clks; i++) {
 +		struct clk_smd_rpm *r = desc->clks[i];
 +
 +		if (!r || r->active_only || !r->a6l_sleep)
 +			continue;
-+		sig = sig * 31 + i + 1;
-+		used += scnprintf(names + used, sizeof(names) - used, " %s",
++		used += scnprintf(rep + used, sizeof(rep) - used, " %s",
 +				  clk_hw_get_name(&r->hw));
++		if (r->rpm_key == QCOM_RPM_KEY_PIN_CTRL_CLK_BUFFER_ENABLE_KEY)
++			continue;
++		used += scnprintf(rep + used, sizeof(rep) - used, " <-");
++		used += a6l_clk_report_holders(&r->hw, rep + used, sizeof(rep) - used);
++		used += scnprintf(rep + used, sizeof(rep) - used, ";");
 +	}
++	used += scnprintf(rep + used, sizeof(rep) - used, " | bus:");
++	used += a6l_icc_rpm_report(rep + used, sizeof(rep) - used);
++	used += scnprintf(rep + used, sizeof(rep) - used, " | power domains:");
++	used += a6l_rpmpd_report(rep + used, sizeof(rep) - used);
 +
-+	if (sig != last_sig) {
-+		last_sig = sig;
-+		pr_info("A6L_RPMCC: RPM clocks requested in the sleep set at suspend:%s\n",
-+			used ? names : " none");
++	if (strcmp(rep, last)) {
++		strscpy(last, rep, sizeof(last));
++		for (off = 0; off < used; off += 700)
++			pr_info("A6L_SLEEPSET %d: %.700s\n", off / 700, rep + off);
 +	}
 +
 +	return 0;
@@ -123,7 +141,7 @@
  static int rpm_smd_clk_probe(struct platform_device *pdev)
  {
  	int ret;
-@@ -1371,6 +1459,7 @@
+@@ -1371,6 +1477,7 @@
  		ret = clk_smd_rpm_handoff(rpm_smd_clks[i]);
  		if (ret)
  			goto err;
@@ -131,7 +149,7 @@
  	}
  
  	for (i = 0; i < desc->num_icc_clks; i++) {
-@@ -1415,6 +1504,9 @@
+@@ -1415,6 +1522,9 @@
  			goto err;
  	}
  
@@ -141,7 +159,7 @@
  	return 0;
  err:
  	dev_err(&pdev->dev, "Error registering SMD clock driver (%d)\n", ret);
-@@ -1425,6 +1517,7 @@
+@@ -1425,6 +1535,7 @@
  	.driver = {
  		.name = "qcom-clk-smd-rpm",
  		.of_match_table = rpm_smd_clk_match_table,

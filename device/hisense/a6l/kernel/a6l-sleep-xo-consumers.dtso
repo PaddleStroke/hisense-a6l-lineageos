@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * A6L (27 Nov 2026): the 19.2 MHz crystal must not stay requested while the phone sleeps. Applied AFTER
+ * a6l-mpm-system-sleep.dtso.
+ *
+ * Since v17 the application processor tells the RPM when it is shut down (81 shutdowns in the 49-minute run t50),
+ * and the RPM has never released the crystal on one of them (xo_count 0). The RPM clock driver names the clocks it
+ * still requests in the sleep set at suspend: "bi_tcxo ipa_clk" (and pin-controlled buffers). bi_tcxo is the crystal
+ * itself, requested in the active AND the sleep set for as long as any Linux clock below it is prepared.
+ *
+ * Who keeps it prepared: the multimedia clock controller takes its "xo" input from the RPM clock (<&rpmcc 0>), and
+ * mmcc-sdm660.c has a CRITICAL clock on that input (video_core_clk_src, prepared at registration and never
+ * released; its reset parent is the crystal). So the crystal was requested in the sleep set from the moment the
+ * controller probed, whatever the drivers did at suspend.
+ *
+ * This overlay gives the multimedia clock controller the fixed "xo_board" clock as its crystal input, as the global
+ * clock controller, the GPU clock controller and the first DSI PHY already have, and does the same for the second
+ * DSI PHY (the e-ink panel), whose reference was <&rpmcc 0> as well.
+ *
+ * Nothing changes while Linux runs: xo_board is a 19.2 MHz fixed clock describing the same crystal, and the crystal
+ * is kept on in the ACTIVE set by the CPU clock driver (cpufreq "xo" = the active-only RPM clock), i.e. whenever the
+ * application processor runs. What is lost is only the request "keep the crystal on while the application processor
+ * is shut down", which nothing in the multimedia block needs: the displays are off in suspend.
+ * To remember when system sleep is also entered from idle (not done: the system state has a one-hour minimum
+ * residency): a display that stays on while every CPU idles will then need its own request for the crystal.
+ *
+ * The other cells are the ones of the base DTB (checked by the build): <&gcc 60> GCC_MMSS_GPLL0_CLK, <&gcc 61>
+ * GCC_MMSS_GPLL0_DIV_CLK, <&mmcc 96> MDSS_AHB_CLK.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&mmcc {
+	clocks = <&xo_board>, <&sleep_clk>, <&gcc 60>, <&gcc 61>,
+		 <&mdss_dsi0_phy 1>, <&mdss_dsi0_phy 0>, <&mdss_dsi1_phy 1>, <&mdss_dsi1_phy 0>,
+		 <0>, <0>;
+};
+
+&mdss_dsi1_phy {
+	clocks = <&mmcc 96>, <&xo_board>;
+};

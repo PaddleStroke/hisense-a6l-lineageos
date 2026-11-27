@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A6L (27 Nov 2026): the installed kernel (Image 884deae2) relinked with CONFIG_QCOM_MPM=y: the MPM wake-up controller
-# built in, with a6l-mpm-wake-log.patch and a6l-mpm-system-pd-consumer.patch (same directory), and the RPM clock driver
-# rebuilt with ../rpmcc/a6l-rpmcc-sleep-handoff.patch. The result is the Image
+# built in, with a6l-mpm-wake-log.patch and a6l-mpm-system-pd-consumer.patch (same directory), and the RPM clock driver,
+# the clock core, the RPM interconnect driver and the RPM power-domain driver rebuilt with the four patches of
+# ../rpmcc (sleep-set hand-off, sleep-set report, bus requests in the active set only). The result is the Image
 # that tools/Prepare-RomV2Boot.py takes with A6L_INSTALLED_KERNEL_VARIANT=mpm (its hash is pinned there; the link is
 # not byte-reproducible, so a rebuild needs that pin updated and test/qemu-mpm-test.py run again).
 #
@@ -25,6 +26,9 @@ if [ "${1:-}" != inside ]; then
   exec 9< /home/a6l/pm-retention-work/kernel-source-exclusive.lock; flock -n 9 || { echo "kernel source is locked by another build"; exit 1; }
   exec unshare -m --propagation private bash "$0" inside
 fi
+# the installed objects of the three core files patched below, kept aside for the "same source" check
+SLEEPSET_OBJS="drivers/clk/clk.o drivers/interconnect/qcom/icc-rpm.o drivers/pmdomain/qcom/rpmpd.o"
+mkdir -p $W/result/orig; for o in $SLEEPSET_OBJS; do cp $OUT/$o $W/result/orig/$(basename $o); done
 mount -t overlay overlay -o lowerdir=$OUT,upperdir=$W/out-upper,workdir=$W/out-work $OUT
 mount -t overlay overlay -o lowerdir=$SRC,upperdir=$W/src-upper,workdir=$W/src-work $SRC
 cmp $BASE/drivers/irqchip/irq-qcom-mpm.c $SRC/drivers/irqchip/irq-qcom-mpm.c
@@ -34,10 +38,26 @@ grep -c -E 'A6L_MPM|a6l_mpm_pd_notifier' $SRC/drivers/irqchip/irq-qcom-mpm.c | s
 # RPM clock driver: sleep-set hand-off votes of unused clocks dropped, sleep-set log line at suspend (27 Nov 2026).
 # clk-smd-rpm.c is not one of the files the 14 Oct source overlays touched, so its object can be rebuilt from the tree.
 tr -d '\r' < $R/device/hisense/a6l/kernel/rpmcc/a6l-rpmcc-sleep-handoff.patch | patch -s --no-backup-if-mismatch $SRC/drivers/clk/qcom/clk-smd-rpm.c
-grep -c 'A6L_RPMCC' $SRC/drivers/clk/qcom/clk-smd-rpm.c | sed 's/^/A6L_RPMCC lines in the clock driver source: /'
+grep -c -E 'A6L_RPMCC|A6L_SLEEPSET' $SRC/drivers/clk/qcom/clk-smd-rpm.c | sed 's/^/A6L_RPMCC and A6L_SLEEPSET lines in the clock driver source: /'
 export LOCALVERSION=+ KBUILD_BUILD_USER=a6l KBUILD_BUILD_HOST=a6l-build KBUILD_BUILD_TIMESTAMP='2026-09-30 00:00:00 UTC' KBUILD_BUILD_VERSION=3
 export PATH=$LLVM_DIR:$PATH   # the 14 Oct build called "clang" through PATH with LLVM=1; any other spelling recompiles the tree
 mk() { make -C $SRC O=$OUT ARCH=arm64 LLVM=1 "$@"; }
+# Sleep-set report and bus sleep-set fix (27 Nov 2026, v19): ../rpmcc/a6l-clk-holders.patch (clk.c),
+# a6l-icc-rpm-sleep-set.patch (icc-rpm.c) and a6l-rpmpd-report.patch (rpmpd.c). These are core files: before they are
+# patched, each is recompiled UNCHANGED and its object must come out byte-identical to the installed one. That proves
+# the installed object was built from the source at rest (and not from one of the 14 Oct source overlays), so that
+# rebuilding it loses nothing.
+for o in $SLEEPSET_OBJS; do touch $SRC/${o%.o}.c; done
+mk $SLEEPSET_OBJS > $W/result/same-source.log 2>&1 || { tail -20 $W/result/same-source.log; echo "unchanged rebuild failed"; exit 1; }
+for o in $SLEEPSET_OBJS; do
+  cmp $OUT/$o $W/result/orig/$(basename $o) || { echo "$o: the installed object does not come from the source at rest"; exit 1; }
+  [ -f $W/out-upper/$o ] || { echo "$o was not rebuilt by the same-source check"; exit 1; }
+done
+echo "same-source check: clk.o, icc-rpm.o and rpmpd.o rebuilt unchanged are byte-identical to the installed objects"
+for q in a6l-clk-holders.patch:drivers/clk/clk.c a6l-icc-rpm-sleep-set.patch:drivers/interconnect/qcom/icc-rpm.c a6l-rpmpd-report.patch:drivers/pmdomain/qcom/rpmpd.c; do
+  tr -d '\r' < $R/device/hisense/a6l/kernel/rpmcc/${q%%:*} | patch -s --no-backup-if-mismatch $SRC/${q##*:}
+done
+grep -c 'a6l_' $SRC/drivers/clk/clk.c $SRC/drivers/interconnect/qcom/icc-rpm.c $SRC/drivers/pmdomain/qcom/rpmpd.c | sed "s|$SRC/||"
 cp $OUT/.config $W/result/config.before; cp $OUT/include/config/kernel.release $W/result/kernel.release.before
 cp $OUT/vmlinux.symvers $W/result/vmlinux.symvers.before; cp $OUT/include/generated/utsversion.h $W/result/utsversion.before
 $SRC/scripts/config --file $OUT/.config -e QCOM_MPM
