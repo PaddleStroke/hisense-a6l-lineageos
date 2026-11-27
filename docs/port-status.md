@@ -131,10 +131,31 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   unused RPM clocks dropped, as on v18. No suspend yet (stay-awake 15, plugged), so no `A6L_SLEEPSET` line and
   nothing known about the crystal. The spare has **no SIM** (`gsm.sim.state` ABSENT): mobile data after a resume
   cannot be checked on it, only that the IPA clock comes back without an `A6L_IPA resume` error.
-- **OPEN.** (1) Judge `v19-combined` in an unplugged run: `A6L_SLEEPSET` lines, APSS `xo_count`, vlow/vmin, the meter, wake by
-  power key, alarm, hall sensor and side keys, IPA clock after resume. (2) Whatever the report then
-  names (RPM power-domain levels are the next candidates for vlow/vmin). (3) Let the ADSP sleep again without
-  losing the LPI pin block (the sound fix keeps it awake). (4) Regulator sleep-set votes (`qcom_smd-regulator`
+- **Run t53 on `v19-combined` (unplugged 14:36 to 16:03): 34.7 mA asleep, half of v18.** 107 suspends counted,
+  5,129 s suspended, average **34.7 mA** (31.7 to 44.4; v18 69.8, v17 72.4). No restart, the owner reports that it
+  woke correctly.
+  - RPM: APSS shutdowns 115, `xo_count` 115, `xo_total` 5,142 s (19.2 MHz ticks): **the application processor no
+    longer requests the crystal while it is down.** System `vlow` 0 and `vmin` 0 all the same: the SoC as a whole
+    still never enters a deep sleep state, so the crystal itself is still running. The gain comes from the bus
+    clocks (sleep rate 0 on all five), the IPA clock and the multimedia clock controller.
+  - `A6L_SLEEPSET` (one line, never changed): clocks `rf_clk1_pin ln_bb_clk1/2/3_pin` only (buffers that follow a
+    pin), every bus `sleep 0 kHz`, power domains `cx(on level 0 sleep 0)`, synced. Nothing left to release in what
+    Linux requests from the RPM through clocks, buses and power domains.
+  - Other RPM masters: MPSS asleep (5,510 shutdowns), **ADSP awake** (12 shutdowns, all in the first minute: the
+    sound parameters `a6l_mclk_always_on=1` / `a6l_bclk_release=0`), **CDSP never started** (remoteproc disabled in
+    the DT, no firmware in the port) and shown by the RPM with `active_cores=0x1` on every run. An awake master
+    keeps the system out of vlow/vmin; whether a master that was never started also does is not known.
+  - Wake-ups: RTC alarm 110 (once a minute, e-ink clock), power key 8. Hall sensor, volume-up and e-ink key
+    interrupts 0 (not known whether they were tried). `qcom_mpm` interrupt 0: the wake reaches the GIC without it.
+    No `A6L_IPA resume` error.
+  - Unchanged: 2 s suspend loop after the cable came back (`alarmtimer ... error -16` 6 times); `mdss_ahb_clk
+    status stuck at 'on'` at each suspend (112); qusb2 PHY usage count 113; LPI pads gpio4-7 rewritten after each
+    resume, and the first playback after boot starts without its I2S clock for 0.7 s (pads read `2ca`), as on v17
+    and v18.
+- **OPEN.** (1) The ADSP has to sleep when no sound is in use, without losing the sound (see 26 Nov: with the
+  on-demand clocks the amplifier had no I2S clock). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+  it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
+  volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
   the 2 s suspend loop while plugged with the screen off. Sleep current of the v15 state was never measured.
 
