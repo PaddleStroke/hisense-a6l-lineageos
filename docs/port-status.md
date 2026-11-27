@@ -58,11 +58,27 @@ State of the spare: **boot `bf93b7d1`** (`v17-combined`), **vendor `7492b603`**,
   fired and there is no `A6L_MPM wake` line: the SoC never went low enough to need the MPM, the wake-ups came
   through the GIC. So the path works end to end (PSCI `0x42000343` accepted, hand-over, resume), and what keeps the
   current up is now on the RPM side: the APSS still holds its XO request while shut down, and the ADSP is awake.
-- **OPEN.** (1) Who keeps the APSS XO request in the sleep set (RPM clock hand-off votes kept by
-  `clk_ignore_unused`, or a consumer of the non-active-only `xo` clock). (2) Let the ADSP sleep again without
-  losing the LPI pin block (the sound fix keeps it awake). (3) Regulator sleep-set votes (`qcom_smd-regulator`
-  sends the active set only). (4) TLMM `wakeup-parent` (passes in QEMU). Sleep current of the v15 state was never
-  measured.
+- **Why the crystal is never released: hand-off votes of the RPM clock driver.** `clk-smd-rpm` requests every RPM
+  clock at probe in the active AND the sleep set. A clock that a consumer prepares later gets proper votes; a clock
+  nobody ever prepares keeps both for ever (the clock framework cannot drop them: no `.is_prepared`, prepare count
+  0; `clk_ignore_unused` is not the reason). In the installed DT nobody uses `rf_clk1`, `ln_bb_clk1/2/3`,
+  `div_clk1` (crystal buffers), `ce1`, `cnoc_periph`: all requested in the sleep set since boot.
+  `kernel/rpmcc/a6l-rpmcc-sleep-handoff.patch`: two minutes after probe the sleep-set vote of the RPM clocks no
+  consumer holds is dropped (active set untouched, pin-controlled buffers left alone), and one log line at suspend
+  (`A6L_RPMCC: RPM clocks requested in the sleep set at suspend: ...`) names what is still requested. Not provable
+  off the phone (QEMU has no RPM). Consumers that do hold a both-sets clock and will show in that line if they
+  still hold it at suspend: `ipa_clk` (ipa2-lite, pinned on), `xo` (multimedia clock controller, second DSI PHY).
+- **`v18-combined` staged, NOT flashed.** Boot `7bf19e79` = `bf93b7d1` + that clock-driver change (kernel Image
+  `586169fc`, 8 objects rebuilt, export CRCs unchanged) + `wakeup-parent` on the TLMM (DTB `e8d81c06`). QEMU cases
+  `builtin` and `builtin-wakeup` pass on that kernel, with a key on a GPIO that has no MPM pin. Kits
+  `v18-combined` and `v18-combined-revert` (back to the v17 boot) verified on the laptop, `flash-v18.sh` and
+  `flash-v18-revert.sh` there. If the crystal is released for the first time, the wake-up will depend on the MPM
+  for the first time too (its interrupt has never fired so far).
+- **OPEN.** (1) Flash and judge `v18-combined`: `A6L_RPMCC` lines, APSS `xo_count`, vmin, the meter, wake by power
+  key, alarm and hall sensor; then the consumers that still hold a both-sets RPM clock at suspend (`ipa_clk`,
+  `xo`) and the bus clocks the interconnect driver votes. (2) Let the ADSP sleep again without losing the LPI pin
+  block (the sound fix keeps it awake). (3) Regulator sleep-set votes (`qcom_smd-regulator` sends the active set
+  only; many rails read back enabled with no Linux consumer). Sleep current of the v15 state was never measured.
 
 ## Sleep-current hunt on the spare — 26 Nov 2026
 
