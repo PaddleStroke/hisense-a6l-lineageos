@@ -22,8 +22,8 @@
  *
  * WHY NOT THE UPSTREAM SHAPE (MPM = parent power domain of the PSCI domains). Tried on 26 Nov with the driver as a
  * vendor module (v16-combined): boot loop on the spare, "CPUidle PSCI: failed to create CPU PM domains ret=-517".
- * Reproduced in QEMU on 27 Nov (firmware/extracted/sleep-wake-20261124/qemu-mpm-test.py), also with the driver built
- * in: the PSCI domain driver probes at core_initcall, long before the MPM can; its clean-up after -EPROBE_DEFER
+ * Reproduced in QEMU on 27 Nov (kernel/mpm/test/qemu-mpm-test.py, cases "module" and "builtin-parent"), also with the
+ * driver built in: the PSCI domain driver probes at core_initcall, long before the MPM can; its clean-up after -EPROBE_DEFER
  * frees domains that are still referenced (the system domain is the first child of /psci here, so the unlinking
  * stops at once), and cpuidle-psci cannot be deferred at all. In this shape nothing waits for the MPM except the
  * PMIC bus, which probes after it in the same initcall level, as it does today.

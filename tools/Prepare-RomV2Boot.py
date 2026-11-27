@@ -75,7 +75,7 @@ if A6L_KERNEL == 'installed':
     SDHCI_SHA = 'f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8'
     # sleep 27 Nov 2026: A6L_INSTALLED_KERNEL_VARIANT=mpm = the same objects relinked with CONFIG_QCOM_MPM=y (the MPM
     # wake-up controller built in, with kernel/mpm/a6l-mpm-wake-log.patch and a6l-mpm-system-pd-consumer.patch, for
-    # RPM-assisted system sleep; firmware/extracted/sleep-wake-20261124/build-kernel-mpm.sh, QEMU test qemu-mpm-test.py).
+    # RPM-assisted system sleep; device/hisense/a6l/kernel/mpm/build-kernel-mpm.sh, QEMU test mpm/test/qemu-mpm-test.py).
     # Same release string and export CRCs (vmlinux.symvers identical), so the first-stage sdhci-msm.ko and every vendor
     # module stay valid; .config differs by that one option (the FBE check below reads the installed one).
     if os.environ.get('A6L_INSTALLED_KERNEL_VARIANT', '') == 'mpm':

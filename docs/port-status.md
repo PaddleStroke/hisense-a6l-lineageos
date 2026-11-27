@@ -1,5 +1,53 @@
 # A6L port checklist
 
+## System sleep on the spare — 27 Nov 2026
+
+State of the spare: **boot `cb7ccda2`**, **vendor `7492b603`** (the v15 state: cluster power-down, sound working),
+back there after a failed flash and a revert through the recovery. Stay-awake 15 still set by the owner.
+
+- **`v16-combined` (MPM driver as a vendor module) boot-looped.** Flashed 08:21; the screen showed
+  `CPUidle PSCI: failed to create CPU PM domains ret=-517` over and over and USB never came up. The owner forced
+  the phone off and entered the recovery (Power + Volume-down); `v16-combined-revert` was written from there
+  (08:39, verified read-back) and the phone is back on the v15 state. No log survived that boot.
+- **Cause found in QEMU, not on the phone.** `kernel/mpm/test/qemu-mpm-test.py` boots the same kernel on QEMU "virt"
+  with the same device-tree shape (MPM, mailbox, message RAM, PMIC arbiter through MPM pin 87, TLMM, PSCI domains;
+  the Qualcomm blocks on plain RAM). With the upstream shape (MPM = parent power domain of the top PSCI domain) the
+  PSCI domain driver, which probes at core_initcall, must wait for the MPM; its clean-up after `-EPROBE_DEFER` frees
+  domains that are still referenced (`kobject_put` on freed memory from `device_link_release_fn`) and the boot
+  hangs. The system domain is the first child of `/psci` here (overlay-added nodes come first), so the unlinking
+  stops at the first node. Same hang with the driver built into the kernel (case `builtin-parent`): building it in
+  was necessary but not sufficient. `cpuidle-psci` (a faux device in 7.2) could not be deferred anyway.
+- **New shape: the MPM is a consumer of the system power domain** (`kernel/mpm/a6l-mpm-system-pd-consumer.patch`,
+  `a6l-mpm-system-sleep.dtso`): the MPM node has `power-domains = <&a6l_system_pd>` and no `#power-domain-cells`;
+  the driver hands the vMPM to the RPM from a power-off notifier of that domain. Nothing waits for the MPM except
+  the PMIC bus, which probes right after it in the same initcall level, as today; the PSCI domains probe at 0.07 s
+  as today, with one more level. The MPM device also keeps the system domain on at run time, so the state
+  `0x42000343` is only reached in suspend.
+- **Kernel relinked, not rebuilt** (`kernel/mpm/build-kernel-mpm.sh`): `CONFIG_QCOM_MPM=y` on the installed objects
+  through an overlay mount (the installed build directory and the shared source are not modified). Rebuilt:
+  `irq-qcom-mpm.o`, `configs.o` and the link. Release string and `vmlinux.symvers` identical, so the first-stage
+  `sdhci-msm.ko` and every vendor module stay valid. Image `88d01eae`, pinned in `tools/Prepare-RomV2Boot.py`
+  (`A6L_INSTALLED_KERNEL_VARIANT=mpm`). The 14 Oct build called `clang` through `PATH` with `LLVM=1`; any other
+  spelling of the compiler recompiles the whole tree (and would drop the late/noirq + USB overlays that are only in
+  the objects).
+- **QEMU result for the new shape** (cases `builtin`, `builtin-wakeup`): the driver probes ("notified by its power
+  domain"), the PMIC arbiter behind it probes, nothing stays deferred, and a test suspend (`pm_test=platform`,
+  freeze) hands the vMPM over once (`a6l_power_offs` 0 -> 1) and resumes. QEMU has no OS-initiated PSCI mode, so
+  the system domain is a stand-in there (`test/a6l_test_pd.c`); the PSCI domain code path is the one that boots
+  on the phone today.
+- **`v17-combined` staged, NOT flashed.** Boot `bf93b7d1` (kernel `88d01eae`, DTB `3794e469`; command line and
+  ramdisk as `cb7ccda2`), vendor unchanged (`7492b603`). Kits `v17-combined` and `v17-combined-revert` verified on
+  the laptop, `flash-v17.sh` and `flash-v17-revert.sh` (from the recovery) there. The failed attempt's kits, vendor
+  image and boot image are removed (WSL and laptop).
+- **Limits of this step.** No `wakeup-parent` on the TLMM yet (hall sensor, e-ink key, volume-up do not wake the
+  phone from system sleep; the power key, alarms, charger and USB plug do, through the PMIC); the emulated case
+  with it passes, to add once this boots and sleeps. Modem and Wi-Fi wake through system sleep untested. The ADSP is
+  awake (sound fix), which may keep the RPM from vmin even when the APSS shuts down. The first entry into
+  `0x42000343` has never been run on the hardware: if the SoC does not come back, a forced restart is needed.
+- **OPEN.** Flash and judge `v17-combined` (probe line `A6L_MPM ... notified by its power domain`, PMIC present,
+  then an unplugged run: RPM `APSS shutdowns`, vmin, the meter, wake by power key and alarm). Sleep current of the
+  v15 state still unmeasured.
+
 ## Sleep-current hunt on the spare — 26 Nov 2026
 
 State of the spare: **boot `0bd33e3c`**, **vendor `a5dbc5e9`** (v9: the meter with the restart recorder and the
@@ -74,7 +122,7 @@ stay-awake 15 set by the owner for the session (to turn off at the end). Capture
   clusters with the stock state `0x42000343`, used by system suspend only. Limits: GPIO wake-up sources (hall
   sensor, e-ink key, volume-up) need the driver built into the kernel; modem/Wi-Fi wake untested; the ADSP is
   awake again and may keep the RPM from vmin. Sleep current on `v15-combined` not measured.
-- **OPEN.** Flash and judge `v16-combined` (RPM `APSS shutdowns`, vmin, the meter, wake by power key and alarm).
+- **Done 27 Nov:** `v16-combined` was flashed and boot-looped; see the 27 Nov section above.
   Then: MPM built into the kernel + TLMM `wakeup-parent`; RPM sleep votes; how to let the ADSP sleep without losing the LPI block; the USB 2 PHY count leak; the MDSS clock;
   crash-log survival; what the camera failure was; the cause of the one hang on `v12-combined`.
 
