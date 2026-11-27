@@ -50,8 +50,19 @@ State of the spare: **boot `bf93b7d1`** (`v17-combined`), **vendor `7492b603`**,
   with it passes, to add once this boots and sleeps. Modem and Wi-Fi wake through system sleep untested. The ADSP is
   awake (sound fix), which may keep the RPM from vmin even when the APSS shuts down. The first entry into
   `0x42000343` has never been run on the hardware: if the SoC does not come back, a forced restart is needed.
-- **OPEN.** Judge `v17-combined` asleep: an unplugged run, then RPM `APSS shutdowns`, vmin, the meter, the
-  `A6L_MPM wake` lines, wake by power key and alarm. Sleep current of the v15 state was never measured.
+- **First sleep run on `v17-combined` (captures `t46-*`): the APSS now reports its shutdown to the RPM.** 44 min
+  suspended in 55 suspends (the e-ink minute tick), no restart, woken by the RTC alarm and by the power key through
+  the PMIC. RPM statistics: **`APSS shutdowns` 77** (0 on every image before), but `xo_count` 0 for the APSS, system
+  vmin 0, vlow 0; ADSP awake (12 shutdowns, all in the first minute), MPSS asleep. Sleep current **72.4 mA**
+  (67 to 83; 78.6 on v14, where the ADSP slept and the APSS did not shut down). The MPM wake-up interrupt never
+  fired and there is no `A6L_MPM wake` line: the SoC never went low enough to need the MPM, the wake-ups came
+  through the GIC. So the path works end to end (PSCI `0x42000343` accepted, hand-over, resume), and what keeps the
+  current up is now on the RPM side: the APSS still holds its XO request while shut down, and the ADSP is awake.
+- **OPEN.** (1) Who keeps the APSS XO request in the sleep set (RPM clock hand-off votes kept by
+  `clk_ignore_unused`, or a consumer of the non-active-only `xo` clock). (2) Let the ADSP sleep again without
+  losing the LPI pin block (the sound fix keeps it awake). (3) Regulator sleep-set votes (`qcom_smd-regulator`
+  sends the active set only). (4) TLMM `wakeup-parent` (passes in QEMU). Sleep current of the v15 state was never
+  measured.
 
 ## Sleep-current hunt on the spare — 26 Nov 2026
 
