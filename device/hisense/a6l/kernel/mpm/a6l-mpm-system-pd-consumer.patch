@@ -1,0 +1,157 @@
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -13,6 +13,7 @@
+ #include <linux/irqdomain.h>
+ #include <linux/mailbox_client.h>
+ #include <linux/module.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+@@ -85,6 +86,7 @@
+ 	unsigned int reg_stride;
+ 	struct irq_domain *domain;
+ 	struct generic_pm_domain genpd;
++	struct notifier_block a6l_pd_nb;
+ };
+ 
+ static u32 qcom_mpm_read(struct qcom_mpm_priv *priv, unsigned int reg,
+@@ -308,10 +310,8 @@
+ 	return ret;
+ }
+ 
+-static int mpm_pd_power_off(struct generic_pm_domain *genpd)
++static int qcom_mpm_enter_sleep(struct qcom_mpm_priv *priv)
+ {
+-	struct qcom_mpm_priv *priv = container_of(genpd, struct qcom_mpm_priv,
+-						  genpd);
+ 	int i, ret;
+ 
+ 	for (i = 0; i < priv->reg_stride; i++)
+@@ -328,6 +328,46 @@
+ 	return 0;
+ }
+ 
++static int mpm_pd_power_off(struct generic_pm_domain *genpd)
++{
++	struct qcom_mpm_priv *priv = container_of(genpd, struct qcom_mpm_priv,
++						  genpd);
++
++	return qcom_mpm_enter_sleep(priv);
++}
++
++/*
++ * A6L (27 Nov 2026): the MPM as a CONSUMER of the PSCI system power domain.
++ *
++ * Upstream, the MPM is a power-domain provider and the top PSCI domain is its subdomain, so the PSCI domain driver
++ * (probed at core_initcall) must wait for the MPM (device_initcall, after the mailbox). On the A6L that wait is
++ * fatal in this kernel: the clean-up of the deferred PSCI domain probe frees domains that are still referenced
++ * (kobject_put on freed memory from device_link_release_fn, then a hang; reproduced in QEMU, on the phone a
++ * boot loop with "CPUidle PSCI: failed to create CPU PM domains ret=-517"), and cpuidle-psci (a faux device) cannot
++ * be deferred at all, so the CPUs would be left without idle states.
++ *
++ * So when the node has no "#power-domain-cells" and sits IN a power domain (power-domains = <&system_pd>), nothing
++ * waits for this driver: it asks that domain for a notification and does the same hand-over to the RPM when the
++ * domain is about to power off (called with the domain lock held, interrupts off, like the upstream callback).
++ * Runtime PM stays disabled for this device, so the domain is never powered off from CPU idle (the driver does not
++ * program the MPM wake-up timer); in system suspend the device is suspended like any other and the domain goes down
++ * with the last CPU.
++ */
++static int a6l_mpm_pd_notifier(struct notifier_block *nb, unsigned long action,
++			       void *data)
++{
++	struct qcom_mpm_priv *priv = container_of(nb, struct qcom_mpm_priv,
++						  a6l_pd_nb);
++
++	if (action == GENPD_NOTIFY_PRE_OFF)
++		qcom_mpm_enter_sleep(priv);
++
++	return NOTIFY_OK;
++}
++
++/* number of hand-overs to the RPM: /sys/module/irq_qcom_mpm/parameters/a6l_power_offs */
++module_param_named(a6l_power_offs, a6l_mpm_power_offs, ulong, 0444);
++
+ static bool gic_hwirq_is_mapped(struct mpm_gic_map *maps, int cnt, u32 hwirq)
+ {
+ 	int i;
+@@ -349,6 +389,7 @@
+ 	struct qcom_mpm_priv *priv;
+ 	unsigned int pin_cnt;
+ 	struct resource res;
++	bool a6l_provider = of_property_present(np, "#power-domain-cells");
+ 	int i, irq;
+ 	int ret;
+ 
+@@ -433,23 +474,25 @@
+ 		return irq;
+ 
+ 	genpd = &priv->genpd;
+-	genpd->flags = GENPD_FLAG_IRQ_SAFE;
+-	genpd->power_off = mpm_pd_power_off;
++	if (a6l_provider) {
++		genpd->flags = GENPD_FLAG_IRQ_SAFE;
++		genpd->power_off = mpm_pd_power_off;
+ 
+-	genpd->name = devm_kasprintf(dev, GFP_KERNEL, "%s", dev_name(dev));
+-	if (!genpd->name)
+-		return -ENOMEM;
++		genpd->name = devm_kasprintf(dev, GFP_KERNEL, "%s", dev_name(dev));
++		if (!genpd->name)
++			return -ENOMEM;
+ 
+-	ret = pm_genpd_init(genpd, NULL, false);
+-	if (ret) {
+-		dev_err(dev, "failed to init genpd: %d\n", ret);
+-		return ret;
+-	}
++		ret = pm_genpd_init(genpd, NULL, false);
++		if (ret) {
++			dev_err(dev, "failed to init genpd: %d\n", ret);
++			return ret;
++		}
+ 
+-	ret = of_genpd_add_provider_simple(np, genpd);
+-	if (ret) {
+-		dev_err(dev, "failed to add genpd provider: %d\n", ret);
+-		goto remove_genpd;
++		ret = of_genpd_add_provider_simple(np, genpd);
++		if (ret) {
++			dev_err(dev, "failed to add genpd provider: %d\n", ret);
++			goto remove_genpd;
++		}
+ 	}
+ 
+ 	priv->mbox_client.dev = dev;
+@@ -486,8 +529,19 @@
+ 		goto remove_domain;
+ 	}
+ 
+-	dev_info(dev, "A6L_MPM: %d pins, %d mapped to the GIC, wake-up irq %d\n",
+-		 (int)pin_cnt, (int)priv->map_cnt, irq);
++	if (!a6l_provider && dev->pm_domain) {
++		priv->a6l_pd_nb.notifier_call = a6l_mpm_pd_notifier;
++		ret = dev_pm_genpd_add_notifier(dev, &priv->a6l_pd_nb);
++		if (ret) {
++			dev_err(dev, "failed to add power-domain notifier: %d\n", ret);
++			goto remove_domain;
++		}
++	}
++
++	dev_info(dev, "A6L_MPM: %d pins, %d mapped to the GIC, wake-up irq %d, %s\n",
++		 (int)pin_cnt, (int)priv->map_cnt, irq,
++		 a6l_provider ? "power-domain provider" :
++		 dev->pm_domain ? "notified by its power domain" : "NO power domain (never handed to the RPM)");
+ 
+ 	return 0;
+ 
+@@ -496,7 +550,8 @@
+ free_mbox:
+ 	mbox_free_channel(priv->mbox_chan);
+ remove_genpd:
+-	pm_genpd_remove(genpd);
++	if (a6l_provider)
++		pm_genpd_remove(genpd);
+ 	return ret;
+ }
+ 
