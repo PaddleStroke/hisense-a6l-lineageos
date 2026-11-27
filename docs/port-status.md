@@ -163,7 +163,19 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     sensors run (proximity, light, accelerometer) and the sensor hub is in the ADSP; AudioFlinger also lists
     two input threads out of standby with no record client. The driver prints nothing when it releases MCLK;
     the first `A6L_MCLK back on` line after a playback will tell whether it had been released.
-  - Sound on v20 not tried yet.
+  - **Sound on v20 works** (owner, 22:30, phone left 5 h at the lock screen, screen on, plugged, no suspend).
+    Kernel: `A6L_MCLK back on` twice with 0 codec registers lost (0 of 5, 0 of 10), `A6L_TFA_OK` at each of the
+    three starts, no `A6L_TFA_NOCLK` (v17 to v19 had one start without clock per session), no
+    `codec MCLK not held`.
+  - **The ADSP sleeps again once sound has been used:** shutdowns 12 -> 9857 -> 21598 -> 45430 within 90 s after
+    the playbacks, screen on (about 380 a second, 10 s of crystal release per 30 s: short naps between sensor
+    samples); vlow `client_votes` `0x87858785` -> `0x85818581`.
+  - **NEW, open:** from the end of the boot hold (113 s) to the first playback (17967 s, the first unlock) the
+    ADSP did not sleep at all (counter 12, 9 s of crystal release in 5 h), although MCLK had been released
+    (`back on (0)` is only printed after a release). At 283 s AudioFlinger listed two input threads out of standby
+    with no client; after the unlock there is one, in standby. Not known which of these kept it awake: an input
+    stream opened at boot, or an ADSP state left by the boot hold that only a port start and stop clears. To
+    find: restart, no sound, read the ADSP counter before and after the first unlock, then after a first sound.
 - **`v20-combined`: what it is** (commit `6c5870f`). Vendor only: vendor `123a9fc9` = `3d6bc7c1`
   with `snd-soc-msm8916-digital.ko` (`e2e8ffa4`), `snd-soc-sm8250.ko` (`c3f4fb08`) and `etc/a6l/modules/audio.txt`
   (the two parameters of 26 Nov removed); boot stays `903db5a0`. Goal: the ADSP asleep whenever no sound is in use.
@@ -184,8 +196,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) Judge `v20-combined`: the sound first, then an unplugged run (ADSP shutdowns, system
-  vlow/vmin, the meter). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) Judge `v20-combined`: sound done, now an unplugged run (ADSP shutdowns, system
+  vlow/vmin, the meter); then the ADSP awake between boot and the first sound (see above). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
