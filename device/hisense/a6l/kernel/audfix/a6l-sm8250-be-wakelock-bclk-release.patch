@@ -12,7 +12,7 @@
  #include <sound/soc.h>
  #include <sound/soc-dapm.h>
  #include <sound/pcm.h>
-@@ -26,8 +30,149 @@
+@@ -26,8 +30,167 @@
  	bool usb_offload_jack_setup;
  	struct snd_soc_jack dp_jack;
  	bool jack_setup;
@@ -21,6 +21,7 @@
 +	struct device *a6l_lpi;		/* LPASS LPI pin controller, for the pad re-assert at back-end start */
 +	unsigned int a6l_be_active;
 +	unsigned int a6l_mclk_holds;	/* back ends that hold the codec MCLK */
++	unsigned int a6l_be_logged;	/* A6L_BE lines printed (the first ones only) */
 +	struct wakeup_source *a6l_ws;
  };
  
@@ -159,10 +160,27 @@
 +	return mclk;
 +}
 +
++/*
++ * A6L (28 Nov 2026): the first back-end starts and stops since boot, in the kernel log. On v20 the ADSP stayed awake
++ * from the end of the codec's boot hold until the first playback; this shows whether a back end ran in between.
++ */
++static void a6l_be_log(struct snd_pcm_substream *substream, const char *what)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (data->a6l_be_logged >= 16)
++		return;
++	data->a6l_be_logged++;
++	pr_info("A6L_BE %s %s %s (running %u, MCLK holds %u)\n", what, snd_soc_rtd_to_cpu(rtd, 0)->name,
++		substream->stream == SNDRV_PCM_STREAM_CAPTURE ? "capture" : "playback",
++		data->a6l_be_active, data->a6l_mclk_holds);
++}
++
  static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
  {
  	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
-@@ -78,6 +223,8 @@
+@@ -78,6 +241,8 @@
  	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
  	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
  	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
@@ -171,7 +189,7 @@
  
  	switch (cpu_dai->id) {
  	case PRIMARY_MI2S_RX:
-@@ -132,7 +279,49 @@
+@@ -132,7 +297,51 @@
  		break;
  	}
  
@@ -182,6 +200,7 @@
 +		a6l_be_get(snd_soc_card_get_drvdata(rtd->card), mclk);
 +	else if (mclk)
 +		a6l_mclk_put();
++	a6l_be_log(substream, ret ? "start FAILED" : "start");
 +
 +	return ret;
 +}
@@ -219,10 +238,11 @@
 +		snd_soc_dai_set_sysclk(cpu_dai, clk, 0, SNDRV_PCM_STREAM_PLAYBACK);
 +	if (a6l_be_put(snd_soc_card_get_drvdata(rtd->card)))
 +		a6l_mclk_put();		/* after the bit clock: the codec releases MCLK 500 ms later */
++	a6l_be_log(substream, "stop");
  }
  
  static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
-@@ -155,7 +344,7 @@
+@@ -155,7 +364,7 @@
  
  static const struct snd_soc_ops sm8250_be_ops = {
  	.startup = sm8250_snd_startup,
@@ -231,7 +251,7 @@
  	.hw_free = sm8250_snd_hw_free,
  	.prepare = sm8250_snd_prepare,
  };
-@@ -195,6 +384,27 @@
+@@ -195,6 +404,27 @@
  	card->dev = dev;
  	dev_set_drvdata(dev, card);
  	snd_soc_card_set_drvdata(card, data);

@@ -14,7 +14,7 @@
  #include <linux/of.h>
  #include <linux/platform_device.h>
  #include <linux/regmap.h>
-@@ -224,9 +228,214 @@
+@@ -224,9 +228,217 @@
  	struct soc_bytes_ext bytes_ext;
  };
  
@@ -33,7 +33,7 @@
 +	struct delayed_work boot_hold_work;
 +	bool boot_hold;
 +	bool mclk_was_off;
-+	unsigned int replays, last_lost;
++	unsigned int replays, last_lost, offs;
 +	u32 shadow[A6L_DIG_NREGS];	/* last value written to each register */
 +	DECLARE_BITMAP(shadow_set, A6L_DIG_NREGS);
 +};
@@ -114,6 +114,9 @@
 +		clk_disable_unprepare(priv->mclk);
 +		priv->mclk_on = false;
 +		priv->mclk_was_off = true;
++		if (priv->offs < 6)	/* 28 Nov 2026: when the first releases happen (boot hold, first sounds) */
++			pr_info("A6L_MCLK off (%u)\n", priv->offs);
++		priv->offs++;
 +	}
 +	mutex_unlock(&priv->mclk_lock);
 +}
@@ -230,7 +233,7 @@
  
  static const unsigned long rx_gain_reg[] = {
  	LPASS_CDC_RX1_VOL_CTL_B2_CTL,
-@@ -718,6 +927,30 @@
+@@ -718,6 +930,30 @@
  static const struct snd_kcontrol_new iir2_inp1_mux =
  	SOC_DAPM_ENUM("IIR2 INP1 Mux", iir2_inp1_mux_enum);
  
@@ -261,7 +264,7 @@
  static const struct snd_soc_dapm_widget msm8916_wcd_digital_dapm_widgets[] = {
  	/*RX stuff */
  	SND_SOC_DAPM_AIF_IN("I2S RX1", NULL, 0, SND_SOC_NOPM, 0, 0),
-@@ -800,7 +1033,8 @@
+@@ -800,7 +1036,8 @@
  	SND_SOC_DAPM_SUPPLY("TX_I2S_CLK", LPASS_CDC_CLK_TX_I2S_CTL, 4, 0,
  			    NULL, 0),
  
@@ -271,7 +274,7 @@
  	SND_SOC_DAPM_SUPPLY("PDM_CLK", LPASS_CDC_CLK_PDM_CTL, 0, 0, NULL, 0),
  	/* Connectivity Clock */
  	SND_SOC_DAPM_SUPPLY_S("CDC_CONN", -2, LPASS_CDC_CLK_OTHR_CTL, 2, 0,
-@@ -966,6 +1200,10 @@
+@@ -966,6 +1203,10 @@
  	{"I2S TX2", NULL, "TX_I2S_CLK"},
  
  	{"TX_I2S_CLK", NULL, "MCLK"},
@@ -282,7 +285,7 @@
  	{"TX_I2S_CLK", NULL, "PDM_CLK"},
  
  	{"ADC1", NULL, "LPASS_PDM_TX"},
-@@ -1161,6 +1399,9 @@
+@@ -1161,6 +1402,9 @@
  	.val_bits = 32,
  	.max_register = LPASS_CDC_TX2_DMIC_CTL,
  	.cache_type = REGCACHE_FLAT,
@@ -292,7 +295,7 @@
  };
  
  static int msm8916_wcd_digital_probe(struct platform_device *pdev)
-@@ -1179,26 +1420,50 @@
+@@ -1179,26 +1423,50 @@
  	if (IS_ERR(base))
  		return PTR_ERR(base);
  
@@ -353,7 +356,7 @@
  	}
  
  	dev_set_drvdata(dev, priv);
-@@ -1207,12 +1472,15 @@
+@@ -1207,12 +1475,15 @@
  				      msm8916_wcd_digital_dai,
  				      ARRAY_SIZE(msm8916_wcd_digital_dai));
  	if (ret)
@@ -372,7 +375,7 @@
  err_clk:
  	clk_disable_unprepare(priv->ahbclk);
  	return ret;
-@@ -1222,7 +1490,11 @@
+@@ -1222,7 +1493,11 @@
  {
  	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(&pdev->dev);
  
