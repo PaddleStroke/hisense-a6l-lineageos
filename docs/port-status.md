@@ -204,7 +204,26 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     wake of the e-ink clock also costs about 2 s at 240 mA a minute (8 mA averaged) on top of the suspend current.
   - Still there: while plugged with the screen off the phone suspends and wakes every 2 s (51897 to 52407 s, about 230
     cycles in 8 minutes), each cycle with `mdss_ahb_clk status stuck at 'on'` and a `clk_branch_toggle` warning.
-- **`v21-combined` built and staged, NOT flashed** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0feca730` =
+- **`v21-combined` FLASHED on the spare, 28 Nov 20:46, boots** (`t58` = v20 log before the flash, `t59*` = first boot).
+  Kit and revert kit intact before the flash, vendor `0feca730`, no data wipe. First boot: the five modules load, the
+  meter reports `A/B test with 5 pin set(s)`, venus boots its firmware and cold-suspends as on v20, 1 kernel warning
+  against 3 on the v20 first boot, no kernel message of level 4 or lower that v20 did not have. Video across a sleep,
+  camera recording and the pin-set run are NOT done yet.
+  - **The ADSP awake from boot to the first unlock is not the sound path.** With the phone left locked and silent:
+    `A6L_MCLK off (0)` at 114.1 s (the boot hold ends as designed), no `A6L_BE` line (no back end started at boot),
+    every AudioFlinger thread in standby, and the ADSP master still at 13 shutdowns, awake since the codec probe.
+    A first sound made from adb at 511 s (`try-v21-first-sound.sh`, one test notification): `A6L_MCLK back on (0): 0
+    of 5 codec registers had lost their value`, `A6L_BE start` then `stop` for TERT_MI2S_RX and LPI_MI2S_RX_0,
+    `A6L_MCLK off (1)` at 516.4 s, and the ADSP still at 13 shutdowns a minute later. So a sound does not free it:
+    the v20 reading ("sleeps once a sound has played") was wrong, the event was the first unlock.
+  - What is using the ADSP meanwhile: the sensors. They are served by the ADSP (SMGR over QMI: BMI160, AK09918), and
+    with the screen on and the lock screen showing three stream: accelerometer at 15 Hz (`FaceDownDetector` and
+    `WindowOrientationListener` of the system server), proximity at 50 Hz and light at 5 Hz (SystemUI's lock screen).
+    This is the framework's normal use with the screen on, and the screen is on only because stay-awake is set for
+    the tests. Not proven yet: read the active sensors and the ADSP counter once the phone is unlocked (on v20 the
+    ADSP slept after the unlock with the screen still on, so the lock-screen proximity at 50 Hz is the likely holder).
+    It does not concern the sleep current: with the screen off the sensors stop and the ADSP sleeps (run t57).
+- **`v21-combined`: what it is** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0feca730` =
   `123a9fc9` with five modules and one module-list line replaced; boot stays `903db5a0`. (A first staging, vendor
   `0e88eb5a` without the pin test, was replaced before any flash.)
   - `etc/a6l/modules/misc.txt` (image only): `a6l_sleepmeter.ko klog=1 ab_sets=74;56,42;66;65;80,2,51`: one set of
@@ -249,8 +268,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) Flash and judge `v21-combined` (ask first): video across a sleep, the ADSP between boot and the
-  first sound, and the 26 mA split by pin set; then the same run in airplane mode and with the e-ink clock off. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) Judge `v21-combined` (flashed): sound by hand, video across a sleep, camera recording, the ADSP
+  counter after an unlock, and the 26 mA split by pin set; then the same run in airplane mode and with the e-ink clock off. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
