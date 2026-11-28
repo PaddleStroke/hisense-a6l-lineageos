@@ -176,6 +176,38 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     with no client; after the unlock there is one, in standby. Not known which of these kept it awake: an input
     stream opened at boot, or an ADSP state left by the boot hold that only a port start and stop clears. To
     find: restart, no sound, read the ADSP counter before and after the first unlock, then after a first sound.
+- **Run t56 on v20 (28 Nov, 32 min on battery): not a sleep run, the phone never suspended.** 40 suspend attempts
+  out of 40 were refused by the video core: `qcom-venus cc00000.video-codec: A6L venus: 1 session(s) open, staying
+  powered` -> `pm_runtime_force_suspend returns -16` -> `PM: Some devices failed to suspend`. APSS shutdowns 0, meter
+  0 counted suspends, about 230 mA at the moment the cable came back.
+  - The session was a hardware H.264 decoder (`c2.v4l2.avc.decoder`) held by the gallery (`org.lineageos.glimpse`)
+    since a video was viewed on 27 Nov 22:32: a paused player in a cached application. The port's venus driver
+    cannot carry the firmware across a power-down (cold power cycle only) and refused to power down, and so to
+    suspend, while any session was open. Old defect (venus prod2, 7 Oct), independent of v20.
+  - The gallery was stopped by hand (`am force-stop`), the core then powered down (`cold suspend: firmware shut
+    down`). Second run on v20 asked for: t57.
+  - Seen in t56: with the screen off the ADSP sleeps for long stretches (4 shutdowns and 371 s of crystal release in
+    6 minutes), vlow `client_votes` `0x85878581`; `A6L_MCLK back on` 4 times, 0 registers lost each time.
+- **`v21-combined` built and staged, NOT flashed** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0e88eb5a` =
+  `123a9fc9` with five modules replaced; boot stays `903db5a0`.
+  - `venus-core.ko` (`91e9a675`), `venus-dec.ko`, `venus-enc.ko`: at a system suspend the sessions still open are
+    dropped instead of the suspend being refused: marked dead (every later HFI call on them returns at once, as
+    during system-error recovery), their queues set in error so the application's codec reports an error, then the
+    usual cold shutdown. The next session boots the firmware as usual. Runtime suspend with a session open is
+    still refused. `a6l_sleep_drops_sessions=0` restores the old behaviour. Source: `kernel/venus/` (patch on the
+    sources of the installed modules, hashes in `base-SHA256SUMS`), built by `build-rom-runtime-modules.sh installed`.
+  - Consequence to check: a video left paused in an application is lost across a sleep (the application has to
+    open it again). Keeping it would need the firmware's own power collapse (PC_PREP and a warm resume), which
+    left the firmware deaf on 7 Oct and was not tried again after the shared-subcore fix (prod5c): open.
+  - `snd-soc-msm8916-digital.ko`, `snd-soc-sm8250.ko`: v20 + log lines only (`A6L_MCLK off (n)`, `A6L_BE start|stop
+    <dai> <direction>`, first events), for the ADSP that stayed awake from boot until the first sound.
+  - Built against the installed kernel: 0 warnings, module ABI pass, the venus modules keep the dependencies and the
+    63 exports of the installed ones. Kits `v21-combined` / `v21-combined-revert` (back to vendor `123a9fc9`)
+    verified on the laptop, `flash-v21.sh`, `flash-v21-revert.sh`.
+  - To check after the flash: before any sound or unlock, whether the ADSP sleeps after the boot hold (`look-v21-boot.sh`);
+    sound; a video played, paused, the phone left to sleep a few minutes unplugged with the video still open
+    (it must sleep: `A6L venus: system suspend with 1 session(s) open: 1 dropped`), then video again; camera
+    recording; then the unplugged run.
 - **`v20-combined`: what it is** (commit `6c5870f`). Vendor only: vendor `123a9fc9` = `3d6bc7c1`
   with `snd-soc-msm8916-digital.ko` (`e2e8ffa4`), `snd-soc-sm8250.ko` (`c3f4fb08`) and `etc/a6l/modules/audio.txt`
   (the two parameters of 26 Nov removed); boot stays `903db5a0`. Goal: the ADSP asleep whenever no sound is in use.
@@ -196,8 +228,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) Judge `v20-combined`: sound done, now an unplugged run (ADSP shutdowns, system
-  vlow/vmin, the meter); then the ADSP awake between boot and the first sound (see above). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) Read the second unplugged run on v20 (t57: ADSP shutdowns, system vlow/vmin, the meter), then
+  flash and judge `v21-combined` (ask first); the ADSP awake between boot and the first sound (see above). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
