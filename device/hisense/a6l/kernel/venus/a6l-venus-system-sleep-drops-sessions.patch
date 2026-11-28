@@ -1,0 +1,249 @@
+--- a/core.c	2026-11-28 08:01:39.741816199 +0100
++++ b/core.c	2026-11-28 08:01:39.743966021 +0100
+@@ -34,6 +34,19 @@
+ MODULE_PARM_DESC(a6l_cold_tz_resume, "A6L: cold resume calls TZ set_remote_state(RESUME) like probe (0 = skip)");
+ module_param(a6l_cold_pc, bool, 0644);
+ MODULE_PARM_DESC(a6l_cold_pc, "A6L: HFI 3xx runtime/system suspend = firmware shutdown, resume = full reboot");
++
++/*
++ * A6L (28 Nov 2026, run t56): with a session open the core refused to power down, and through
++ * pm_runtime_force_suspend it refused every system suspend as well: an application that keeps a decoder in the
++ * background (a paused video in the gallery) kept the whole phone awake, 40 suspend attempts out of 40. The firmware
++ * state cannot be carried across a power-down here (cold cycle only), so at a system suspend the sessions that are
++ * still open are dropped: marked dead, their queues set in error (user space reads the loss as a codec error and
++ * opens a new one), then the usual cold shutdown. Runtime suspend with a session open is still refused.
++ * a6l_sleep_drops_sessions=0 (module parameter, runtime writable) restores the refusal.
++ */
++static bool a6l_sleep_drops_sessions = true;
++module_param(a6l_sleep_drops_sessions, bool, 0644);
++MODULE_PARM_DESC(a6l_sleep_drops_sessions, "A6L: a system suspend drops the sessions still open instead of being refused (default 1)");
+ static struct device *a6l_core_dev;	/* set at probe; the PM reference below belongs to it */
+ static bool a6l_keep_ref;		/* true while the keep_on PM reference is held */
+ static DEFINE_MUTEX(a6l_keep_lock);
+@@ -681,13 +694,37 @@
+ 		/* A6L prod5b: firmware already off (remove, or probe failure) -> power off only */
+ 		ret = 0;
+ 	} else if (IS_V3(core) && a6l_cold_pc && core->state != CORE_UNINIT) {
+-		if (atomic_read(&core->insts_count)) {
+-			dev_info_ratelimited(dev, "A6L venus: %d session(s) open, staying powered\n",
+-					     atomic_read(&core->insts_count));
++		int open = atomic_read(&core->insts_count);
++		bool drop = open && core->a6l_sys_sleep && a6l_sleep_drops_sessions;
++
++		if (open && !drop) {
++			dev_info_ratelimited(dev, "A6L venus: %d session(s) open, staying powered\n", open);
+ 			return -EBUSY;
+ 		}
+ 		disable_irq(core->irq);
+-		ret = hfi_core_deinit(core, false);
++		if (drop) {
++			struct venus_inst *inst;
++			unsigned int n = 0;
++
++			/* user space is frozen: no session call is in flight, none can start before the resume */
++			mutex_lock(&core->lock);
++			list_for_each_entry(inst, &core->instances, list) {
++				if (!inst->a6l_dead) {
++					inst->a6l_dead = true;
++					inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
++					n++;
++				}
++			}
++			core->ops->core_deinit(core);	/* hdev: suspended, power off, DEINIT */
++			core->state = CORE_UNINIT;
++			core->a6l_dropped += n;
++			mutex_unlock(&core->lock);
++			dev_info(dev, "A6L venus: system suspend with %d session(s) open: %u dropped (%u since probe), firmware shut down\n",
++				 open, n, core->a6l_dropped);
++			ret = 0;
++		} else {
++			ret = hfi_core_deinit(core, false);
++		}
+ 		if (ret) {
+ 			enable_irq(core->irq);
+ 			dev_info(dev, "A6L venus cold suspend: hfi_core_deinit %d, staying powered\n", ret);
+@@ -816,8 +853,20 @@
+ 	return ret;
+ }
+ 
++/* A6L (28 Nov 2026): tells venus_runtime_suspend that it runs for a system suspend (a6l_sleep_drops_sessions) */
++static __maybe_unused int venus_a6l_sys_suspend(struct device *dev)
++{
++	struct venus_core *core = dev_get_drvdata(dev);
++	int ret;
++
++	core->a6l_sys_sleep = true;
++	ret = pm_runtime_force_suspend(dev);
++	core->a6l_sys_sleep = false;
++	return ret;
++}
++
+ static const struct dev_pm_ops venus_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++	SET_SYSTEM_SLEEP_PM_OPS(venus_a6l_sys_suspend,
+ 				pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(venus_runtime_suspend, venus_runtime_resume, NULL)
+ };
+--- a/core.h	2026-11-28 08:01:39.741877288 +0100
++++ b/core.h	2026-11-28 08:01:39.744007854 +0100
+@@ -228,6 +228,8 @@
+ 	struct list_head instances;
+ 	atomic_t insts_count;
+ 	bool a6l_cold;	/* A6L prod2: firmware shut down at runtime suspend */
++	bool a6l_sys_sleep;	/* A6L (28 Nov 2026): the runtime-suspend callback runs for a system suspend */
++	unsigned int a6l_dropped;	/* sessions dropped at a system suspend, since probe */
+ 	unsigned int state;
+ 	struct completion done;
+ 	unsigned int error;
+@@ -523,6 +525,7 @@
+ 	struct completion done;
+ 	unsigned int error;
+ 	bool session_error;
++	bool a6l_dead;	/* A6L (28 Nov 2026): the firmware was shut down under this session (system suspend) */
+ 	const struct hfi_inst_ops *ops;
+ 	u32 session_type;
+ 	union hfi_get_property hprop;
+--- a/hfi.c	2026-11-28 08:01:39.742229000 +0100
++++ b/hfi.c	2026-11-28 08:01:39.744236156 +0100
+@@ -139,6 +139,15 @@
+ 	return core->ops->core_trigger_ssr(core, type);
+ }
+ 
++/*
++ * A6L (28 Nov 2026): a session whose firmware was shut down under it at a system suspend (core.c, a6l_dead) is
++ * treated by every call below like a session during system-error recovery: nothing is sent, nothing is waited for.
++ */
++static bool a6l_session_gone(struct venus_inst *inst)
++{
++	return test_bit(0, &inst->core->sys_error) || inst->a6l_dead;
++}
++
+ static int wait_session_msg(struct venus_inst *inst)
+ {
+ 	int ret;
+@@ -207,7 +216,7 @@
+ 	 * session_init() can't pass successfully
+ 	 */
+ 	mutex_lock(&core->lock);
+-	if (!core->ops || test_bit(0, &inst->core->sys_error)) {
++	if (!core->ops || a6l_session_gone(inst)) {
+ 		mutex_unlock(&core->lock);
+ 		return -EIO;
+ 	}
+@@ -260,7 +269,7 @@
+ 	if (inst->state < INST_INIT)
+ 		return -EINVAL;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		goto done;
+ 
+ 	reinit_completion(&inst->done);
+@@ -286,7 +295,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_LOAD_RESOURCES)
+@@ -314,7 +323,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_START)
+@@ -341,7 +350,7 @@
+ 	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (core->res->hfi_version == HFI_VERSION_1XX)
+@@ -357,7 +366,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -380,7 +389,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_INIT)
+@@ -407,7 +416,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state != INST_STOP)
+@@ -435,7 +444,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -459,7 +468,7 @@
+ 	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	return ops->session_set_buffers(inst, bd);
+@@ -472,7 +481,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	reinit_completion(&inst->done);
+@@ -498,7 +507,7 @@
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state < INST_INIT || inst->state >= INST_STOP)
+@@ -526,7 +535,7 @@
+ {
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (inst->state < INST_INIT || inst->state >= INST_STOP)
+@@ -547,7 +556,7 @@
+ 	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+-	if (test_bit(0, &inst->core->sys_error))
++	if (a6l_session_gone(inst))
+ 		return -EIO;
+ 
+ 	if (fd->buffer_type == HFI_BUFFER_INPUT)

@@ -99,6 +99,19 @@ if [ "$1" = installed ]; then
         make -C "$objects" -j"${A6L_KERNEL_JOBS:-3}" M="$work/$m" ARCH=arm64 LLVM="$LLVM_DIR/" W=1 $extra modules
         cp "$work/$m"/*.ko "$work/"
     done
+    # venus (28 Nov 2026): a system suspend drops the sessions still open instead of being refused. Base = the sources
+    # the installed venus modules were built from (VMA custom group: baseline + the venus-impl-20261006 series), checked
+    # against kernel/venus/base-SHA256SUMS. The three modules share struct venus_core / venus_inst: built together.
+    mkdir -p "$work/venus"
+    tr -d '\r' < "$D/venus/base-SHA256SUMS" > "$work/venus.sums"
+    (cd "$VMA/custom/venus" && sha256sum -c --quiet "$work/venus.sums") ||
+        { echo "venus base sources differ from kernel/venus/base-SHA256SUMS" >&2; exit 1; }
+    (cd "$VMA/custom/venus" && cp $(awk '{print $2}' "$work/venus.sums") "$work/venus/")
+    tr -d '\r' < "$D/venus/a6l-venus-system-sleep-drops-sessions.patch" |
+        patch -s -p1 --no-backup-if-mismatch -d "$work/venus"
+    make -C "$objects" -j"${A6L_KERNEL_JOBS:-3}" M="$work/venus" ARCH=arm64 LLVM="$LLVM_DIR/" W=1 modules
+    cp "$work/venus"/*.ko "$work/"
+    names="$names venus-core venus-dec venus-enc"
 fi
 mkdir -p "$out"
 for name in $names; do
