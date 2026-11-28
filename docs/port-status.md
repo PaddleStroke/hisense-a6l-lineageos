@@ -188,8 +188,29 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     down`). Second run on v20 asked for: t57.
   - Seen in t56: with the screen off the ADSP sleeps for long stretches (4 shutdowns and 371 s of crystal release in
     6 minutes), vlow `client_votes` `0x85878581`; `A6L_MCLK back on` 4 times, 0 registers lost each time.
-- **`v21-combined` built and staged, NOT flashed** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0e88eb5a` =
-  `123a9fc9` with five modules replaced; boot stays `903db5a0`.
+- **Run t57 on v20 (28 Nov, 08:07 to 09:57 on battery): the system reaches its deepest sleep state.**
+  - Meter: 125 counted suspends, 6646 s asleep, **26.4 mA** average in suspend (25.9 to 34.7 in the history, one
+    sample at 8.3). Sleep current so far: about 100 mA (24 Nov), 69.8 (v18), 34.7 (v19), 26.4 (v20).
+  - RPM: **system vmin count 5889, 6431 s** (97 % of the time asleep; it was 0 on every earlier run); vlow 0 (vmin
+    is the deeper state). APSS 188 shutdowns, each without the crystal. The ADSP woke 46 times in the whole run,
+    the modem about once a second (no SIM), each for a short time: both spent 95 % of the run with the crystal
+    released. The CDSP record is unchanged (`active_cores=0x1`, 0 shutdowns): a subsystem that was never started
+    does not hold the system up.
+  - Wake-ups now arrive through the MPM (`qcom_mpm` 121 interrupts, `A6L_MPM wake` lines), once a minute for the
+    e-ink clock, and the power key 8 times. No restart, no `A6L_IPA resume` error, sound clock back 4 times with 0
+    registers lost.
+  - What the 26 mA are made of is not measured yet. Measured on 24 and 25 Nov at a 100 mA floor (3 mA of noise):
+    airplane mode 7 mA less, Wi-Fi and Bluetooth off 4, e-ink clock off 5, LCD supply enable gpio74 low 4. Every
+    wake of the e-ink clock also costs about 2 s at 240 mA a minute (8 mA averaged) on top of the suspend current.
+  - Still there: while plugged with the screen off the phone suspends and wakes every 2 s (51897 to 52407 s, about 230
+    cycles in 8 minutes), each cycle with `mdss_ahb_clk status stuck at 'on'` and a `clk_branch_toggle` warning.
+- **`v21-combined` built and staged, NOT flashed** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0feca730` =
+  `123a9fc9` with five modules and one module-list line replaced; boot stays `903db5a0`. (A first staging, vendor
+  `0e88eb5a` without the pin test, was replaced before any flash.)
+  - `etc/a6l/modules/misc.txt` (image only): `a6l_sleepmeter.ko klog=1 ab_sets=74;56,42;66;65;80,2,51`: one set of
+    pins driven low per suspend in rotation with plain suspends (LCD supply enable; e-ink level shifter and power;
+    front touch reset; rear touch reset; TPS65185 WAKEUP + VIN + camera 2.8 V), to split the 26 mA. The meter's
+    `history` gives the current per phase.
   - `venus-core.ko` (`91e9a675`), `venus-dec.ko`, `venus-enc.ko`: at a system suspend the sessions still open are
     dropped instead of the suspend being refused: marked dead (every later HFI call on them returns at once, as
     during system-error recovery), their queues set in error so the application's codec reports an error, then the
@@ -228,8 +249,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) Read the second unplugged run on v20 (t57: ADSP shutdowns, system vlow/vmin, the meter), then
-  flash and judge `v21-combined` (ask first); the ADSP awake between boot and the first sound (see above). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) Flash and judge `v21-combined` (ask first): video across a sleep, the ADSP between boot and the
+  first sound, and the 26 mA split by pin set; then the same run in airplane mode and with the e-ink clock off. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
