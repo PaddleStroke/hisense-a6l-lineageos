@@ -244,12 +244,27 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Still there: the 2 s suspend loop while plugged with the screen off (153 `mdss_ahb_clk status stuck at 'on'`
     in the last 8 minutes of log).
   - Removed: kits `v20-combined-revert` and `v19-combined` on both machines (`cleanup-after-v21.sh`).
-- **`v22-combined` built and staged, NOT flashed** (29 Nov; commits `1fdce29`, `5f16a03`). Vendor only: vendor
-  `a42ddffe` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`.
-  - `lib/modules/a6l_sleepmeter.ko` (`e8c9800d`) and its line in `etc/a6l/modules/misc.txt` (image only):
-    `a6l_sleepmeter.ko klog=1 ab_always=74,56,42`. The LCD supply enable and the e-ink level shifter and power are
-    driven low in every suspend and high again (reverse order, 25 ms of settling) in early resume; no rotating
-    pin sets. Expected: about 3.5 mA less asleep, and the check that the LCD, its touch controller and the e-ink
+- **Run t61 on v21 (29 Nov 08:02 to 09:13, unplugged, airplane mode on from 08:02:33): the radios are not the
+  drain.** 74 suspends, 4040 s asleep, 26.7 mA on average (27.1 mA in the night run with Wi-Fi, Bluetooth and the
+  SIM-less modem on); plain suspends 27.35 mA against 27.54. The modem master did not wake once during the run.
+  The 7 mA (airplane) and 4 mA (Wi-Fi, Bluetooth) measured on 24 and 25 Nov at the 100 mA floor no longer hold.
+  - What is left is static. Read back from the PMICs just before a suspend, with no driver asking for them
+    (on from boot): PM660L L6 at 2.8 V, PM660 L14 at 1.8 V, PM660 L19 at 3.2 V (radios off), PM660 L1, and the
+    bucks. PM660L L6 is the LCD panel's analog supply on stock (`mdss_dsi` `vdda-3p3-supply`); no device of this
+    port's device tree uses it, nor L14. The BOB (3.3 V buck-boost) is not described either and its state is
+    not known.
+  - Stock votes every RPM regulator in both sets (`qcom,set = <3>`); `qcom_smd-regulator` votes the active set
+    only, so what this kernel enables is released while the processor sleeps, and what the bootloader left on
+    is not.
+- **`v22-combined` built and staged, NOT flashed** (29 Nov; commits `1fdce29`, `5f16a03`, `f47601a`). Vendor only:
+  vendor `fcd381cb` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`. (A first staging, vendor
+  `a42ddffe` without the rail test, was replaced before any flash.)
+  - `lib/modules/a6l_sleepmeter.ko` (`b8707627`) and its line in `etc/a6l/modules/misc.txt` (image only):
+    `a6l_sleepmeter.ko klog=1 ab_always=74,56,42 ab_rails=pmic@3/l6 ab_sets=2000`. The LCD supply enable and the
+    e-ink level shifter and power are driven low in every suspend and high again (reverse order, 25 ms of
+    settling) in early resume. In every second suspend PM660L L6 is switched off as well (through the SPMI
+    regulator that reads it back; only while no driver holds it) and on again in early resume: `summary` gives
+    the current with and without it. The report now prints each regulator's mode and PMIC, and the BOB block. Expected: about 3.5 mA less asleep, and the check that the LCD, its touch controller and the e-ink
     come back after every wake-up. This is the meter doing it, behind the drivers' backs: the lasting form is the
     panel and e-ink drivers switching their own supplies (device tree change, next boot image).
   - `bin/a6l_einklock` (`c1c501c8`): the installed binary's sources (the Android tree's copy of 8 Oct) + the 24 h
@@ -270,7 +285,7 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     image's a6l_einklock was `1c5d751c` as expected. Kits `v22-combined` / `v22-combined-revert` (back to vendor
     `0feca730`) verified on the laptop, `flash-v22.sh`, `flash-v22-revert.sh`.
   - To check after the flash: `look-v22-boot.sh` (meter line, daemon running, no denial); LCD and touch after
-    several wake-ups, the e-ink lock picture and its clock after a sleep; with `setprop
+    several wake-ups (also right after a suspend with L6 off), the e-ink lock picture and its clock after a sleep; with `setprop
     debug.a6l.eink.lock_idle_min 3`, 5 minutes asleep unplugged: the e-ink shows "Updated HH:MM" and the meter
     counts no more minute wake-ups; then an unplugged run for the current.
 - **`v21-combined`: what it is** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0feca730` =
@@ -318,9 +333,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) The 24 mA the pins do not explain: runs in airplane mode (in progress on v21, 29 Nov 08:02) and with
-  the e-ink clock off; flash and judge `v22-combined` (ask first); then what the kernel leaves voted in the RPM
-  sleep set (stock votes every regulator in both sets, `qcom_smd-regulator` only in the active one). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) The 24 mA that neither the pins nor the radios explain: flash and judge `v22-combined` (ask first),
+  read the current with PM660L L6 off and the BOB block; then the other rails left on from boot (PM660 L14, the
+  BOB), each with a driver that owns it. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
