@@ -263,6 +263,25 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   `debug.a6l.eink.lock_idle_min` set to 3 for the attended test of the pause rule (cleared by a reboot; to set
   back to 0 before the current run). No suspend has run on v22 yet: LCD, touch and e-ink after a wake-up, the
   pause rule and the current with L6 off are all still to check.
+- **v22 FAILS: the phone restarts at its first suspend (29 Nov 10:05 to 10:28, on battery, `t64-*`).** The owner
+  unplugged at 10:05:07, unlocked at 10:05:14 and left the phone. Android's battery history (kept on disk) shows 11
+  boots in 23 minutes, one every 2 minutes (time set at 10:07:18, 10:09:29, 10:11:31 ... 10:25:30, 10:28:00): each
+  boot shows the lock screen, and the restart comes about 60 s later, which is the screen timeout, so at the first
+  suspend. The e-ink time the owner saw advancing was the lock picture redrawn at every boot: the 24 h pause rule
+  was never reached and is still untested on the phone.
+  - The 12th boot did not restart: it froze 0 to 39 s after its lock screen came on at 10:28:21 (LCD on showing
+    10:28, e-ink grey with speckles = the first lock picture interrupted, kernel not answering on USB: the laptop
+    saw a high-speed device that never returned its descriptor). No suspend had happened in that boot, so this is
+    a different event; whether it is v22 or the old hazard of an e-ink update during an LCD power change at boot
+    is not known. The watchdog did not end it; the owner forced a restart at 10:38 (PM660 power-off reason:
+    power key).
+  - Nothing of the 11 restarts survived (the forced restart lost memory: marker 0xffffffff, 0 crash records).
+    v21 went through about 690 suspends without a restart. What v22 does at a first suspend that v21 did not:
+    gpio74, gpio56 and gpio42 low together (v21: one set at a time), and in the suspend-prepare report the
+    regulators' `get_mode`, the parent name and two reads of the BOB block (0xa046, 0xa008). The rail test
+    (PM660L L6 off) only comes at the second suspend. Which one it is: not known.
+  - The phone stays on v22 for now, plugged with the screen on (it does not suspend then). The owner does not want
+    the v21 revert: the next version goes on directly.
 - **`v22-combined`: what it is** (commits `1fdce29`, `5f16a03`, `f47601a`). Vendor only:
   vendor `fcd381cb` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`. (A first staging, vendor
   `a42ddffe` without the rail test, was replaced before any flash.)
@@ -340,7 +359,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) The 24 mA that neither the pins nor the radios explain: flash and judge `v22-combined` (ask first),
+- **OPEN.** (0) v22 restarts at its first suspend: find which change does it, fix, next version.
+  (1) The 24 mA that neither the pins nor the radios explain: flash and judge `v22-combined` (ask first),
   read the current with PM660L L6 off and the BOB block; then the other rails left on from boot (PM660 L14, the
   BOB), each with a driver that owns it. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
