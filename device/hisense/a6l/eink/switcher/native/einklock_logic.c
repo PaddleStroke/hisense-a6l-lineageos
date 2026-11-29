@@ -28,6 +28,14 @@ int elk_rtc_learn(int state, int *ontime, double lateness_s, double late_s) {
     if (++*ontime >= 2) return ELK_RTC_OK;
     return state;
 }
+double elk_idle_limit_s(int idle_h, int test_min) {
+    if (test_min > 0) return test_min * 60.0;
+    if (idle_h <= 0) return 0;
+    return (idle_h > ELK_IDLE_H_MAX ? ELK_IDLE_H_MAX : idle_h) * 3600.0;
+}
+int elk_idle_paused(double now_boot, double last_use_boot, double limit_s) {
+    return limit_s > 0 && now_boot - last_use_boot >= limit_s;
+}
 int elk_stale_variant(const char *mode, int rtc_state) {
     if (mode && !strcmp(mode, "live")) return 0;
     if (mode && !strcmp(mode, "updated")) return 1;

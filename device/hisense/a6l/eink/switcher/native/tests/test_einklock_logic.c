@@ -257,7 +257,33 @@ static void test_failed_lock_retry(void) {
     EXPECT(s.frames == 1 && !a.draw && !a.hold, "successful retry clears the pending frame");
 }
 
+/* owner, 29 Nov 2026: unused for 24 h -> the clock pauses (no minute wake-up), with the "updated HH:MM" picture */
+static void test_idle_pause(void) {
+    EXPECT(elk_idle_limit_s(24, 0) == 86400.0 && elk_idle_limit_s(0, 0) == 0 && elk_idle_limit_s(-3, 0) == 0, "limit: hours, 0 and negative = never");
+    EXPECT(elk_idle_limit_s(24, 3) == 180.0 && elk_idle_limit_s(0, 3) == 180.0, "limit: the test minutes replace the hours");
+    EXPECT(elk_idle_limit_s(1000000, 0) == ELK_IDLE_H_MAX * 3600.0, "limit: capped");
+    double lim = elk_idle_limit_s(ELK_IDLE_H_DEFAULT, 0);
+    EXPECT(!elk_idle_paused(1000 + 86399, 1000, lim) && elk_idle_paused(1000 + 86400, 1000, lim), "paused exactly after 24 h without use");
+    EXPECT(!elk_idle_paused(1e9, 0, 0), "limit 0: never paused");
+    /* state machine: a paused clock (in.clock = 0, picture changed to the stale variant) draws once and disarms the timer */
+    struct elk_sm s; elk_sm_init(&s);
+    struct elk_in in; memset(&in, 0, sizeof in); in.enabled = 1; in.clock = 1; in.asleep_eink = 1; in.on_eink = 1; in.clean_min = 60; in.now = 10;
+    struct elk_act a = elk_step(&s, &in); in.now = 11; a = elk_step(&s, &in);
+    EXPECT(s.locked && a.draw && a.arm, "locked with a live clock: entry frame, timer armed"); elk_sm_sent(&s, &a, in.now);
+    in.now = 70; in.timer_fired = 1; a = elk_step(&s, &in); EXPECT(a.draw && a.arm, "minute tick: frame, timer armed"); elk_sm_sent(&s, &a, in.now);
+    in.now = 130; in.timer_fired = 1; in.clock = 0; in.changed = 1; a = elk_step(&s, &in);
+    EXPECT(a.draw && !a.arm && !a.force, "pause: one last frame, timer not armed"); elk_sm_sent(&s, &a, in.now);
+    in.now = 190; in.timer_fired = 0; in.changed = 0; a = elk_step(&s, &in); EXPECT(!a.draw && !a.arm && s.locked, "paused: nothing drawn, nothing armed, still locked");
+    in.now = 250; in.clock = 1; in.changed = 1; a = elk_step(&s, &in); EXPECT(a.draw && a.arm, "in use again while locked: live picture, timer armed");
+    /* the paused picture is the stale variant: no big clock box, the date line and an 'updated' line */
+    struct elk_cfg c; elk_default_cfg(&c); c.stale = 1; snprintf(c.locale, sizeof c.locale, "en-GB");
+    struct elk_info i; memset(&i, 0, sizeof i); i.tm = mk(2026, 11, 29, 0, 8, 15); i.battery_pct = 95; struct elk_layout l;
+    elk_render(A, NULL, &c, &i, &l); c.stale = 0; elk_render(B, NULL, &c, &i, NULL);
+    EXPECT(memcmp(A, B, sizeof A) != 0 && l.date.y1 > l.date.y0 && l.time.y1 > l.time.y0, "paused picture differs from the live one");
+}
+
 int main(void) {
+    test_idle_pause();
     test_format(); test_render(); test_pgm(); test_schedule(); test_sm(); test_lcd_mode(); test_wallclock(); test_rtc_fallback();
     test_failed_lock_retry();
     printf("%d checks, %d failures\n", checks, fails);

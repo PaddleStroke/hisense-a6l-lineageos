@@ -34,6 +34,9 @@
  *     natural wake-up -> the picture switches to the date + small "Updated HH:MM" (refreshed at every natural wake-up),
  *     never a big clock that silently goes stale; 2 on-time ticks -> live clock again. persist.vendor.eink.lock_rtc
  *     (ok|late) remembers it; persist.sys.a6l.eink.lock_clock_mode = auto (default) | live | updated forces it.
+ *   - unused phone (owner, 29 Nov 2026; einklock_logic.h): after persist.sys.a6l.eink.lock_idle_h hours (default 24,
+ *     0 = never) without Android awake and without a charger the clock pauses: one last "Updated HH:MM" picture, then
+ *     no minute wake-up until Android wakes up or a charger is connected.
  * Settings (properties, read every loop): persist.sys.a6l.eink.lock (1), .lock_clock (1), .lock_battery (1),
  *   .lock_24h (1|0, mirrored from Android by the app; unset = locale default), .lock_bg (white|black|image|lcd),
  *   .lock_clean_min (60), .lock_msg; persist.sys.locale; vendor.dualux.lock_bg_seq (init copied a new background:
@@ -347,6 +350,7 @@ int main(int argc, char **argv) {
     struct elk_sm sm; elk_sm_init(&sm);
     sm.restore_pending = 1;	/* a previous instance may have died while locked: restored once awake on the e-ink */
     double t_start = mono(), gap_prev = boottime() - mono(), last_transition = -100; int holding = 0;
+    double last_use = boottime(); int paused = 0;	/* unused phone: the clock pauses (einklock_logic.h) */
     KLOG("start: enabled=%d clock=%d bg=%d period=%d s lead=%d ms socket=%s", cfg.enabled, cfg.clock, cfg.bg, period_s, lead_ms, epd_socket);
     while (!stop && (!exit_after || mono() - t_start < exit_after)) {
         struct epoll_event got; int n = epoll_wait(ep, &got, 1, 250), fired = 0;
@@ -378,6 +382,17 @@ int main(int argc, char **argv) {
         /* eink-round6: LCD mode with the e-ink not mirroring = not in use; display transitions (awake/asleep, switches) */
         char em[16], aw[8]; prop_get("persist.vendor.eink.mode", em, sizeof em); prop_get("vendor.dualux.awake", aw, sizeof aw);
         int lcd_idle = !strcmp(st, "lcd") && strcmp(em, "mirror") && prop_int("persist.sys.a6l.eink.lock_lcd", 1) != 0;
+        {   /* unused phone: Android awake or a charger = in use; the battery is only read once the limit is reached */
+            double nb = boottime(), limit = elk_idle_limit_s(prop_int("persist.sys.a6l.eink.lock_idle_h", ELK_IDLE_H_DEFAULT),
+                                                                prop_int("debug.a6l.eink.lock_idle_min", 0));
+            if (!strcmp(aw, "1")) last_use = nb;
+            else if (elk_idle_paused(nb, last_use, limit)) { int pct, chg; battery(&pct, &chg); if (chg) last_use = nb; }
+            int p = elk_idle_paused(nb, last_use, limit);
+            if (p != paused) { paused = p;
+                if (p) KLOG("unused for %.1f h (no wake-up, no charger): clock paused, last picture says when it was updated", (nb - last_use) / 3600);
+                else KLOG("in use again (Android awake or charger): clock live"); }
+            if (paused) cfg.stale = 1;
+        }
         { static char last_st[32], last_aw[8]; if (strcmp(st, last_st) || strcmp(aw, last_aw)) { last_transition = mono(); snprintf(last_st, sizeof last_st, "%s", st); snprintf(last_aw, sizeof last_aw, "%s", aw); } }
         /* eink-round6d: a6l_dualux holds the lights while a screen switch completes (vendor.dualux.prepare = the request;
          * the LCD waits for its themed frame). A lock frame in that window costs ~1.2 s of CPU (render + REGAL generation +
@@ -399,7 +414,7 @@ int main(int argc, char **argv) {
           int reader = !strcmp(rs, "1") && !strcmp(st, "eink-asleep") && !sm.locked;
           if (reader != in_reader) { in_reader = reader; KLOG("%s", reader ? "reader sleep: the page stays on the e-ink (no lock picture)" : "reader sleep over"); }
           if (reader) { sm.asleep_since = 0; if (armed) timer_disarm(); if (holding) { wakelock(0); holding = 0; } continue; } }
-        struct elk_in in = {cfg.enabled, cfg.clock, !strcmp(st, "eink-asleep"), !strncmp(st, "eink", 4), fired, changed, cfg.clean_min, mono(), resumed, lcd_idle, settling,
+        struct elk_in in = {cfg.enabled, cfg.clock && !paused, !strcmp(st, "eink-asleep"), !strncmp(st, "eink", 4), fired, changed, cfg.clean_min, mono(), resumed, lcd_idle, settling,
                             !strcmp(em, "mirror")};
         int was_locked = sm.locked;
         struct elk_act a = elk_step(&sm, &in);

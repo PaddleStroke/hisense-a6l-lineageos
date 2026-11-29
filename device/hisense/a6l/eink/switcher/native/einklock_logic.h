@@ -87,6 +87,18 @@ enum { ELK_RTC_UNKNOWN = -1, ELK_RTC_LATE = 0, ELK_RTC_OK = 1 };
 int elk_rtc_learn(int state, int *ontime, double lateness_s, double late_s);
 int elk_stale_variant(const char *mode, int rtc_state);	/* 1 = draw the "updated HH:MM" variant */
 
+/* ---------------- unused phone: the clock pauses (owner, 29 Nov 2026) ----------------
+ * Every minute tick wakes the suspended phone for about 1.3 s (run t60 on v21: 617 wake-ups in 9 h). A phone left in a
+ * drawer would be emptied by its own clock. After idle_h hours (persist.sys.a6l.eink.lock_idle_h, default 24, 0 = never)
+ * without Android awake and without a charger, the clock pauses: one last picture in the "updated HH:MM" variant (the
+ * date and time of that last update: it cannot go stale), then no minute timer and no wake-up. Android waking up or a
+ * charger makes the clock live again at once. Times are CLOCK_BOOTTIME seconds: that clock counts the suspends.
+ * debug.a6l.eink.lock_idle_min (minutes, > 0) replaces the hours for an attended test. */
+#define ELK_IDLE_H_DEFAULT 24
+#define ELK_IDLE_H_MAX 8760
+double elk_idle_limit_s(int idle_h, int test_min);	/* seconds without use before the pause, 0 = never */
+int elk_idle_paused(double now_boot, double last_use_boot, double limit_s);
+
 /* ---------------- lock state machine ---------------- */
 struct elk_sm {
     int locked;			/* a lock picture is (being) shown for the current sleep */
