@@ -238,10 +238,41 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Pin sets, about 100 suspends each: none 27.5 mA; gpio74 (LCD supply enable) 25.9 (**1.6 mA less**); gpio56 + 42
     (e-ink level shifter and power) 25.6 (**1.9 mA less**); gpio66 (front touch reset) 27.9; gpio65 (rear touch
     reset) 27.8; gpio80 + 2 + 51 (TPS65185 WAKEUP, VIN, camera 2.8 V) 27.6: nothing. About 24 mA are elsewhere.
-  - Outputs still high at suspend and not tried: TLMM 6, 7, 81, PM660L GPIO lines 10 and 11 (meter numbering).
+  - Outputs still high at suspend and not tried: TLMM 6 and 7 are the speaker amplifier's I2S data lines (pin
+    function, not a supply), PM660L GPIO 11 and 12 are unused in the stock device tree, TLMM 81 has no user in the
+    stock device tree. None is a supply enable: the pin test has nothing left to try.
   - Still there: the 2 s suspend loop while plugged with the screen off (153 `mdss_ahb_clk status stuck at 'on'`
     in the last 8 minutes of log).
   - Removed: kits `v20-combined-revert` and `v19-combined` on both machines (`cleanup-after-v21.sh`).
+- **`v22-combined` built and staged, NOT flashed** (29 Nov; commits `1fdce29`, `5f16a03`). Vendor only: vendor
+  `a42ddffe` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`.
+  - `lib/modules/a6l_sleepmeter.ko` (`e8c9800d`) and its line in `etc/a6l/modules/misc.txt` (image only):
+    `a6l_sleepmeter.ko klog=1 ab_always=74,56,42`. The LCD supply enable and the e-ink level shifter and power are
+    driven low in every suspend and high again (reverse order, 25 ms of settling) in early resume; no rotating
+    pin sets. Expected: about 3.5 mA less asleep, and the check that the LCD, its touch controller and the e-ink
+    come back after every wake-up. This is the meter doing it, behind the drivers' backs: the lasting form is the
+    panel and e-ink drivers switching their own supplies (device tree change, next boot image).
+  - `bin/a6l_einklock` (`c1c501c8`): the installed binary's sources (the Android tree's copy of 8 Oct) + the 24 h
+    pause rule only. Owner, 29 Nov: "the eink clock should be deactivated if the phone is asleep for more than 24
+    hours", so a phone left in a drawer is not emptied by its own clock. After `persist.sys.a6l.eink.lock_idle_h`
+    hours (default 24, 0 = never) without Android awake and without a charger, the daemon draws one last picture
+    in the "Updated HH:MM" variant (date and time of that update: it cannot go stale) and stops its minute alarm;
+    Android waking up or a charger makes the clock live again. `debug.a6l.eink.lock_idle_min` (minutes) replaces
+    the hours for an attended test. Host tests: 137 unit checks on this version (143 on the repository's), and the
+    daemon run against a fake a6l_epdd (ticks, pause, nothing sent while paused, live again on a charger, restore
+    on wake-up). Not run on the phone.
+  - Why not the repository's a6l_einklock: its 20 Nov changes need the newer Dualux app and init files
+    (`sys.a6l.eink.lock_bg_owner`), which the installed system image does not have. The binary was built without
+    an Android build, by replaying the user build's own four commands (ninja `-t commands`: two compiles, link,
+    strip) in a shadow of the tree; the replay reproduces the installed binary `1c5d751c` byte for byte from the
+    tree's sources (`einklock-replay-check.sh`).
+  - Module built against the installed kernel: 0 warnings, module ABI pass. Vendor audit: 3 files changed, the
+    image's a6l_einklock was `1c5d751c` as expected. Kits `v22-combined` / `v22-combined-revert` (back to vendor
+    `0feca730`) verified on the laptop, `flash-v22.sh`, `flash-v22-revert.sh`.
+  - To check after the flash: `look-v22-boot.sh` (meter line, daemon running, no denial); LCD and touch after
+    several wake-ups, the e-ink lock picture and its clock after a sleep; with `setprop
+    debug.a6l.eink.lock_idle_min 3`, 5 minutes asleep unplugged: the e-ink shows "Updated HH:MM" and the meter
+    counts no more minute wake-ups; then an unplugged run for the current.
 - **`v21-combined`: what it is** (commits `e7c1858`, `998eb64`). Vendor only: vendor `0feca730` =
   `123a9fc9` with five modules and one module-list line replaced; boot stays `903db5a0`. (A first staging, vendor
   `0e88eb5a` without the pin test, was replaced before any flash.)
@@ -287,8 +318,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (1) The 24 mA the pins do not explain: runs on v21 in airplane mode and with the e-ink clock off; then
-  v22 with gpio74 and gpio56/42 released in suspend by their drivers, and the untried outputs in the pin test. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (1) The 24 mA the pins do not explain: runs in airplane mode (in progress on v21, 29 Nov 08:02) and with
+  the e-ink clock off; flash and judge `v22-combined` (ask first); then what the kernel leaves voted in the RPM
+  sleep set (stock votes every regulator in both sets, `qcom_smd-regulator` only in the active one). (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
