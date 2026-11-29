@@ -282,6 +282,39 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     (PM660L L6 off) only comes at the second suspend. Which one it is: not known.
   - The phone stays on v22 for now, plugged with the screen on (it does not suspend then). The owner does not want
     the v21 revert: the next version goes on directly.
+- **v22: it is the SECOND suspend that takes the phone down, the one that switches PM660L L6 off (29 Nov 21:59,
+  attended, on USB, `t65-*`).** The "first suspend" of the entry above is corrected here. The owner pressed the
+  power key to put the plugged spare to sleep; the laptop's USB log gives the sequence: 21:59:51 the phone leaves
+  USB (first suspend), 21:59:59 it is back and enumerates twice (resumed: the kernel is alive), 22:00:00 it is gone
+  for good, 22:00:32 the next boot is on USB. The meter's test order is fixed: suspend 1 plain (with gpio74, gpio56
+  and gpio42 low), suspend 2 with L6 off. So the three pins cut together and the new report lines passed a suspend;
+  the phone went down when L6 was switched off (or within the second after).
+  - The morning's loop fits: lock screen at hh:mm:50, screen off 60 s later, first suspend, the e-ink clock's minute
+    wake-up at :00, second suspend, down, next boot's clock set at :30. That is why the period was exactly 120 s.
+  - PON registers after it (`t65-pon.txt`): PM660 PON_REASON1 0x10 (USB), OFF_REASON 0x40 (fault sequence),
+    FAULT_REASON1 0x01 (GP_FAULT0); PM660L OFF_REASON 0x40, FAULT_REASON2 0x08 (FAULT_N). This is the same
+    signature as any PS_HOLD drop on this port while the PM660 alone is set to warm reset (the `a6lwarm` test of
+    26 Nov): it says the SoC reset itself or the kernel restarted, and cannot tell a panic from a supply loss.
+    Memory was lost again (marker 0x37ce3641), no crash record. The live log capture had reached its 8 h limit at
+    17:54, so there is no kernel log of the event; it runs again.
+  - Stock never switches L6 either: `pm660l_l6` has one reference (`mdss_dsi` `vdda-3p3-supply`) and no supply
+    entry names it, so it stays as the bootloader left it. **PM660L L6 must stay on; its test is dropped.** What
+    hangs on it is not known.
+- **`v23-combined` BUILT AND STAGED, not flashed (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
+  `fcd381cb` with two files replaced; boot stays `903db5a0`; the e-ink lock clock stays the v22 one (`c1c501c8`).
+  - `etc/a6l/modules/misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (no `ab_rails`, no `ab_sets`): the
+    LCD supply enable and the e-ink level shifter and power low in every suspend, nothing else switched.
+  - `a6l_sleepmeter.ko` `dccb80f1`: a panic or `adb reboot a6lwarm` now writes the warm reset to both PMICs
+    (`warm_both`; stock gives its PM660L PON node `qcom,secondary-pon-reset`), so that a crash log may at last
+    survive; the restart marker also holds the suspend step (0 awake, 1 switching supplies off, 2 asleep, 3
+    switching them on) and the suspend count, shown by `a6l_sleep/restart` when memory was kept. Untested on the
+    phone: to try attended with `adb reboot a6lwarm` (a restart: ask first).
+  - Kits `v23-combined` and `v23-combined-revert` (back to vendor `0feca730`, v21, the last state that slept
+    without restarting) verified on the laptop; `flash-v23.sh`, `flash-v23-revert.sh`, `start-flash-v23.sh`,
+    `poll-flash-v23.sh` ready.
+  - To check after the flash: a sleep of a few minutes while plugged, then unplugged (no restart; LCD, touch and
+    e-ink lock picture after wake-ups); the 24 h rule with `setprop debug.a6l.eink.lock_idle_min 3`; an unplugged
+    run of 40 min or more for the current with the three pins low in every suspend (v21: 27.1 mA plain).
 - **`v22-combined`: what it is** (commits `1fdce29`, `5f16a03`, `f47601a`). Vendor only:
   vendor `fcd381cb` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`. (A first staging, vendor
   `a42ddffe` without the rail test, was replaced before any flash.)
@@ -359,10 +392,11 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (0) v22 restarts at its first suspend: find which change does it, fix, next version.
-  (1) The 24 mA that neither the pins nor the radios explain: flash and judge `v22-combined` (ask first),
-  read the current with PM660L L6 off and the BOB block; then the other rails left on from boot (PM660 L14, the
-  BOB), each with a driver that owns it. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
+- **OPEN.** (0) Flash and judge `v23-combined` (ask first): no restart at suspend, current with the three pins low,
+  the 24 h rule, the warm reset on both PMICs. The freeze at boot of 10:28 was seen once: watch for it.
+  (1) The 24 mA that neither the pins nor the radios explain: PM660L L6 cannot be switched off (v22); what it
+  feeds is unknown. The other rails left on from boot (PM660 L14, the BOB) must not be switched blind in the same
+  way: find their loads first (stock sources, board), and only test attended, one at a time. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
   volume-up with the processor shut down: still to try by hand. (4) Regulator sleep-set votes (`qcom_smd-regulator`
   sends the active set only). (5) The e-ink clock wakes the phone every minute and powers the panel each time;
