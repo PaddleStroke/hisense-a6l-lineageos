@@ -48,8 +48,9 @@
  *                         ramoops crash records hold data
  *   a6l_sleep/pstore_raw  those record zones, raw (compressed dumps: decode on the PC)
  *   a6l_sleep/kmsg        the tail of the kernel log, only when loaded with klog=1 (diagnostic images)
- * On a kernel panic the PMIC is switched to a warm reset (panic_warm, default on) so that the dump ramoops writes
- * survives; `adb reboot a6lwarm` does the same warm reset on purpose, to test it attended.
+ * On a kernel panic the PMICs are switched to a warm reset (panic_warm, default on; both of them since 29 Nov,
+ * warm_both) so that the dump ramoops writes survives; `adb reboot a6lwarm` does the same warm reset on purpose, to
+ * test it attended. The marker also holds where in a suspend the boot was (step) and its suspend count.
  *
  * Usage: toggle one thing (airplane mode, Wi-Fi, the e-ink clock, a boot image without pd_ignore_unused, ...), let
  * the phone sleep for a minute, wake it and read `history`.
@@ -137,6 +138,10 @@ static char *pon2_pmic = "800f000.spmi:pmic@2:";
 module_param(pon2_pmic, charp, 0444);
 MODULE_PARM_DESC(pon2_pmic, "the same for the second PMIC (pm660l); its PON block is only read");
 
+static bool warm_both = true;
+module_param(warm_both, bool, 0644);
+MODULE_PARM_DESC(warm_both, "set the second PMIC (pon2_pmic) to the same warm reset as the first, as downstream does");
+
 static bool panic_warm = true;
 module_param(panic_warm, bool, 0644);
 MODULE_PARM_DESC(panic_warm, "on a kernel panic ask the PMIC for a warm reset, so memory (ramoops) survives");
@@ -196,6 +201,13 @@ static bool sm_report_taken;
 static struct sm_ab_set sm_ab[SM_AB_SETS];
 static struct sm_ab_set sm_al;		/* ab_always */
 static unsigned int sm_ab_n, sm_ab_turn, sm_ab_phase, sm_ab_cut, sm_al_cut;
+
+/* where the boot is in a suspend; kept in the restart marker (only of use if memory survives the restart) */
+#define SM_STEP_AWAKE		0
+#define SM_STEP_CUTTING		1	/* late suspend: switching supplies off */
+#define SM_STEP_ASLEEP		2	/* supplies off: going down, suspended, or coming up */
+#define SM_STEP_RESTORING	3	/* early resume: switching supplies on again */
+static void sm_mark_step(u32 step);
 static u32 sm_al_suspends;
 static bool sm_ab_resolved;
 static u32 sm_ph_n[SM_AB_SETS + 1];
@@ -455,6 +467,11 @@ static void sm_lcd_bias_on(void)
  * ab_rails="pmic@3/l6" names such rails, and pseudo pin 2000 + n in ab_sets switches rail n off for the length of a
  * suspend through the qcom_spmi regulator device that reads it back. Only a rail nobody holds (no consumer, no enable
  * request) and only an SPMI regulator is touched; it is switched on again in early resume.
+ *
+ * Result, v22 on the spare (29 Nov 2026): with ab_rails=pmic@3/l6 ab_sets=2000 the phone goes down at its SECOND
+ * suspend, the one that switches L6 off (the first, plain one passes): 11 restarts in 23 minutes on battery, one more
+ * attended on USB. Stock never switches this rail either (no supply entry names vdda-3p3). Whatever hangs on L6 must
+ * stay powered: do not list it again. v23 loads the meter without ab_rails.
  */
 #define SM_PIN_RAIL0		2000
 #define SM_RAILS		4
@@ -840,7 +857,9 @@ static int sm_suspend_late(struct device *dev)
 
 	mutex_lock(&sm_lock);
 	sm_ua_before = sm_read(POWER_SUPPLY_PROP_CURRENT_NOW, &ua) ? 0 : ua;
+	sm_mark_step(SM_STEP_CUTTING);
 	sm_ab_enter();
+	sm_mark_step(SM_STEP_ASLEEP);
 	sm_suspend_boot = ktime_get_boottime();
 	sm_suspend_seen = true;
 	mutex_unlock(&sm_lock);
@@ -858,7 +877,9 @@ static int sm_resume_early(struct device *dev)
 		goto out;
 	sm_suspend_seen = false;
 	err = sm_read(POWER_SUPPLY_PROP_CURRENT_NOW, &ua);	/* first: this is the reading that matters */
+	sm_mark_step(SM_STEP_RESTORING);
 	sm_ab_leave();						/* always, whatever the reading */
+	sm_mark_step(SM_STEP_AWAKE);
 	if (err) {
 		sm_read_errors++;
 		goto out;
@@ -927,7 +948,9 @@ struct sm_mark {		/* kept in the unused tail of the last ramoops record zone */
 	u32 boots;		/* consecutive boots that found the previous marker */
 	s64 wall;		/* UTC seconds, refreshed every minute and at every suspend */
 	u32 warm_requested;	/* 1 = this kernel asked the PMIC for a warm reset (panic or "a6lwarm") */
-	u32 check;		/* magic ^ boots ^ low and high halves of wall ^ warm_requested */
+	u32 step;		/* SM_STEP_*: where in a suspend this boot is */
+	u32 turn;		/* suspends started by this boot (the A/B phase follows from it) */
+	u32 check;		/* magic ^ boots ^ low and high halves of wall ^ warm_requested ^ step ^ turn */
 };
 
 struct sm_pmic_find {
@@ -965,7 +988,7 @@ static struct regmap *sm_find_pmic(const char *prefix)
 
 static u32 sm_mark_check(const struct sm_mark *m)
 {
-	return m->magic ^ m->boots ^ (u32)m->wall ^ (u32)((u64)m->wall >> 32) ^ m->warm_requested;
+	return m->magic ^ m->boots ^ (u32)m->wall ^ (u32)((u64)m->wall >> 32) ^ m->warm_requested ^ m->step ^ m->turn;
 }
 
 static void sm_mark_write(void)
@@ -977,6 +1000,14 @@ static void sm_mark_write(void)
 	memcpy_toio(sm_oops + oops_records - sizeof(sm_mark_now), &sm_mark_now, sizeof(sm_mark_now));
 }
 
+static void sm_mark_step(u32 step)
+{
+	sm_mark_now.step = step;
+	if (step == SM_STEP_CUTTING)
+		sm_mark_now.turn++;
+	sm_mark_write();
+}
+
 static void sm_mark_tick(struct work_struct *work);
 static DECLARE_DEFERRABLE_WORK(sm_mark_work, sm_mark_tick);
 
@@ -986,18 +1017,30 @@ static void sm_mark_tick(struct work_struct *work)
 	schedule_delayed_work(&sm_mark_work, SM_MARK_PERIOD);
 }
 
+static void sm_pon_warm_one(struct regmap *map)
+{
+	if (!map)
+		return;
+	regmap_update_bits(map, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, 0);
+	udelay(500);	/* three sleep-clock cycles between the writes */
+	regmap_update_bits(map, SM_PON_PS_HOLD_RST_CTL, SM_PON_TYPE_MASK, SM_PON_TYPE_WARM_RESET);
+	regmap_update_bits(map, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, SM_PON_PS_HOLD_ENABLE);
+}
+
 /*
- * Ask the PMIC for a warm reset at the next PS_HOLD drop, the pm8941-pwrkey sequence. The regmap is fast_io (a
+ * Ask the PMICs for a warm reset at the next PS_HOLD drop, the pm8941-pwrkey sequence. The regmap is fast_io (a
  * spinlock) and the SPMI arbiter polls, so this also runs from the panic notifier.
+ * Both PMICs (29 Nov 2026): with the PM660 alone set to warm reset the PS_HOLD drop ends in a fault sequence
+ * (GP_FAULT0 on the PM660, FAULT_N on the PM660L) and a power cycle, so memory is lost. Stock gives its PM660L PON
+ * node qcom,secondary-pon-reset: the downstream driver writes the same reset type to it, after the primary.
  */
 static void sm_pon_warm(void)
 {
 	if (!sm_pon)
 		return;
-	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, 0);
-	udelay(500);	/* three sleep-clock cycles between the writes */
-	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL, SM_PON_TYPE_MASK, SM_PON_TYPE_WARM_RESET);
-	regmap_update_bits(sm_pon, SM_PON_PS_HOLD_RST_CTL2, SM_PON_PS_HOLD_ENABLE, SM_PON_PS_HOLD_ENABLE);
+	sm_pon_warm_one(sm_pon);
+	if (READ_ONCE(warm_both))
+		sm_pon_warm_one(sm_pon2);
 	sm_mark_now.warm_requested = 1;
 	sm_mark_write();
 }
@@ -1105,12 +1148,13 @@ static ssize_t restart_show(struct device *dev, struct device_attribute *attr, c
 	if (!sm_oops)
 		return sysfs_emit(buf, "no ramoops area mapped\n");
 	if (sm_mark_prev_ok)
-		n = sysfs_emit(buf, "memory kept across the last restart: yes (previous boot last alive at utc %lld, %u boots chained, warm reset requested: %u)\n",
-			       sm_mark_prev.wall, sm_mark_prev.boots, sm_mark_prev.warm_requested);
+		n = sysfs_emit(buf, "memory kept across the last restart: yes (previous boot last alive at utc %lld, %u boots chained, warm reset requested: %u)\n"
+			       "previous boot ended in suspend step %u of its suspend number %u (0 awake, 1 switching supplies off, 2 asleep, 3 switching them on)\n",
+			       sm_mark_prev.wall, sm_mark_prev.boots, sm_mark_prev.warm_requested, sm_mark_prev.step, sm_mark_prev.turn);
 	else
 		n = sysfs_emit(buf, "memory kept across the last restart: no (marker 0x%08x)\n", sm_mark_prev.magic);
-	n += sysfs_emit_at(buf, n, "this boot: marker boots=%u panic_warm=%d pon regmap=%s\n", sm_mark_now.boots, panic_warm,
-			   sm_pon ? "yes" : "no");
+	n += sysfs_emit_at(buf, n, "this boot: marker boots=%u panic_warm=%d warm_both=%d pon regmap=%s pon2 regmap=%s\n", sm_mark_now.boots,
+			   panic_warm, warm_both, sm_pon ? "yes" : "no", sm_pon2 ? "yes" : "no");
 	for (z = 0; (z + 1) * oops_record <= oops_records && oops_record >= 0x1000; z++) {
 		memcpy_fromio(h, sm_oops + z * oops_record, sizeof(h));
 		if (h[0] != 0x43474244) {
