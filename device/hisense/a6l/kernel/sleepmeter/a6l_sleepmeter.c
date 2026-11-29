@@ -28,6 +28,11 @@
  * Pin 1000 stands for the LCD bias (PM660L LAB + IBB): "1000,74" = bias off, then the LCD supply enable, as stock.
  * history shows the phase of each suspend and summary the average per phase. This is the only part of the module that
  * changes anything: load it with ab_sets for a measurement session only.
+ * ab_always (29 Nov 2026): run t60 on v21 gave 1.6 mA for gpio74 (LCD supply enable) and 1.9 mA for gpio56 + gpio42
+ * (e-ink level shifter and power) and nothing for the other sets. ab_always="74,56,42" drives these low in every
+ * suspend (and high again, in reverse order, in early resume), whatever the rotating set: the saving on every night,
+ * and the check that the LCD, its touch controller and the e-ink come back after every wake-up, until the panel and
+ * e-ink drivers switch their own supplies (device tree change, next boot image).
  *
  * RPM statistics (25 Nov 2026): with every peripheral group switched off in turn about 90 mA remained, so the report
  * and the live file `rpm` also print the RPM's own counters: how often the whole SoC entered its low-power modes
@@ -99,6 +104,10 @@ MODULE_PARM_DESC(ab_chip, "label of the GPIO chip the ab_sets pins belong to (TL
 static char *ab_sets = "";
 module_param(ab_sets, charp, 0444);
 MODULE_PARM_DESC(ab_sets, "A/B test, empty = off: pin sets 'a,b;c;...' of ab_chip, one set driven low per suspend in rotation with plain suspends");
+
+static char *ab_always = "";
+module_param(ab_always, charp, 0444);
+MODULE_PARM_DESC(ab_always, "pins 'a,b,...' of ab_chip driven low in every suspend, high again in reverse order in early resume; empty = none");
 
 static char *lcd_pmic = "800f000.spmi:pmic@3:";
 module_param(lcd_pmic, charp, 0444);
@@ -185,7 +194,9 @@ static size_t sm_report_len;
 static ktime_t sm_report_boot;
 static bool sm_report_taken;
 static struct sm_ab_set sm_ab[SM_AB_SETS];
-static unsigned int sm_ab_n, sm_ab_turn, sm_ab_phase, sm_ab_cut;
+static struct sm_ab_set sm_al;		/* ab_always */
+static unsigned int sm_ab_n, sm_ab_turn, sm_ab_phase, sm_ab_cut, sm_al_cut;
+static u32 sm_al_suspends;
 static bool sm_ab_resolved;
 static u32 sm_ph_n[SM_AB_SETS + 1];
 static u64 sm_ph_ms[SM_AB_SETS + 1];
@@ -445,6 +456,13 @@ static int sm_ab_match(struct gpio_chip *gc, const void *data)
 				d = gpio_device_get_desc(gc->gpiodev, sm_ab[k].pin[i]);
 			sm_ab[k].desc[i] = IS_ERR_OR_NULL(d) ? NULL : d;
 		}
+	for (i = 0; i < sm_al.n; i++) {
+		struct gpio_desc *d = NULL;
+
+		if (sm_al.pin[i] < gc->ngpio && gpiochip_line_is_valid(gc, sm_al.pin[i]))
+			d = gpio_device_get_desc(gc->gpiodev, sm_al.pin[i]);
+		sm_al.desc[i] = IS_ERR_OR_NULL(d) ? NULL : d;
+	}
 	return 0;
 }
 
@@ -452,6 +470,16 @@ static void sm_ab_parse(void)
 {
 	char *copy, *rest, *set;
 
+	if (ab_always && *ab_always) {
+		copy = kstrdup(ab_always, GFP_KERNEL);
+		rest = copy;
+		while (rest && (set = strsep(&rest, ",")) && sm_al.n < SM_AB_PINS)
+			if (*set && !kstrtouint(set, 10, &sm_al.pin[sm_al.n]) && sm_al.pin[sm_al.n] != SM_PIN_LCD_BIAS)
+				sm_al.n++;
+		kfree(copy);
+		if (sm_al.n)
+			pr_info("a6l_sleepmeter: %u pin(s) of %s low in every suspend (ab_always=%s)\n", sm_al.n, ab_chip, ab_always);
+	}
 	if (!ab_sets || !*ab_sets)
 		return;
 	copy = kstrdup(ab_sets, GFP_KERNEL);
@@ -481,12 +509,25 @@ static void sm_ab_enter(void)
 
 	sm_ab_phase = 0;
 	sm_ab_cut = 0;
-	if (!sm_ab_n)
+	sm_al_cut = 0;
+	if (!sm_ab_n && !sm_al.n)
 		return;
 	if (!sm_ab_resolved) {
 		gpio_device_find(NULL, sm_ab_match);
 		sm_ab_resolved = true;
 	}
+	for (i = 0; i < sm_al.n; i++) {		/* ab_always: before the rotating set, restored after it */
+		sm_al.cut[i] = sm_al.desc[i] && gpiod_get_direction(sm_al.desc[i]) == 0 &&
+			       gpiod_get_raw_value_cansleep(sm_al.desc[i]) == 1;
+		if (sm_al.cut[i]) {
+			gpiod_set_raw_value_cansleep(sm_al.desc[i], 0);
+			sm_al_cut++;
+		}
+	}
+	if (sm_al_cut)
+		sm_al_suspends++;
+	if (!sm_ab_n)
+		return;
 	sm_ab_phase = sm_ab_turn++ % (sm_ab_n + 1);
 	if (!sm_ab_phase)
 		return;
@@ -512,19 +553,26 @@ static void sm_ab_leave(void)
 	struct sm_ab_set *a;
 	unsigned int i;
 
-	if (!sm_ab_phase || !sm_ab_cut)
-		return;
-	a = &sm_ab[sm_ab_phase - 1];
-	for (i = a->n; i-- > 0; )
-		if (a->cut[i]) {
-			if (a->pin[i] == SM_PIN_LCD_BIAS) {
-				usleep_range(5000, 6000);	/* the supply enabled just before (listed after it) settles first */
-				sm_lcd_bias_on();
-			} else {
-				gpiod_set_raw_value_cansleep(a->desc[i], 1);
+	if (sm_ab_phase && sm_ab_cut) {
+		a = &sm_ab[sm_ab_phase - 1];
+		for (i = a->n; i-- > 0; )
+			if (a->cut[i]) {
+				if (a->pin[i] == SM_PIN_LCD_BIAS) {
+					usleep_range(5000, 6000);	/* the supply enabled just before (listed after it) settles first */
+					sm_lcd_bias_on();
+				} else {
+					gpiod_set_raw_value_cansleep(a->desc[i], 1);
+				}
+				a->cut[i] = false;
 			}
-			a->cut[i] = false;
+	}
+	for (i = sm_al.n; i-- > 0; )
+		if (sm_al.cut[i]) {
+			gpiod_set_raw_value_cansleep(sm_al.desc[i], 1);
+			sm_al.cut[i] = false;
 		}
+	if (!(sm_ab_phase && sm_ab_cut) && !sm_al_cut)
+		return;
 	if (ab_settle_ms)
 		msleep(min(ab_settle_ms, 200U));
 }
@@ -1020,6 +1068,12 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 			n += sysfs_emit_at(buf, n, "%s%u%s", i ? "," : "", sm_ab[k - 1].pin[i],
 					   sm_ab[k - 1].desc[i] || sm_ab[k - 1].pin[i] == SM_PIN_LCD_BIAS ? "" : "(none)");
 		n += sysfs_emit_at(buf, n, "%s\n", k ? "" : "none (plain suspend)");
+	}
+	if (sm_al.n) {
+		n += sysfs_emit_at(buf, n, "always_low suspends=%u last_cut=%u pins=", sm_al_suspends, sm_al_cut);
+		for (i = 0; i < sm_al.n; i++)
+			n += sysfs_emit_at(buf, n, "%s%u%s", i ? "," : "", sm_al.pin[i], sm_al.desc[i] ? "" : "(none)");
+		n += sysfs_emit_at(buf, n, "\n");
 	}
 	mutex_unlock(&sm_lock);
 	return n;
