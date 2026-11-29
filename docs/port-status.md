@@ -256,7 +256,14 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Stock votes every RPM regulator in both sets (`qcom,set = <3>`); `qcom_smd-regulator` votes the active set
     only, so what this kernel enables is released while the processor sleeps, and what the bootloader left on
     is not.
-- **`v22-combined` built and staged, NOT flashed** (29 Nov; commits `1fdce29`, `5f16a03`, `f47601a`). Vendor only:
+- **`v22-combined` FLASHED on the spare, 29 Nov 09:51, boots** (`t62` = v21 log before the flash, `t63` = first
+  boot). The meter announces `3 pin(s) ... low in every suspend (ab_always=74,56,42)` and `1 PMIC rail(s) in the A/B
+  test (ab_rails=pmic@3/l6)`; the new `a6l_einklock` runs and draws the lock picture and its minute frames; no new
+  kernel warning against the v21 first boot (1 and 1), no module load problem, no denial for the new properties.
+  `debug.a6l.eink.lock_idle_min` set to 3 for the attended test of the pause rule (cleared by a reboot; to set
+  back to 0 before the current run). No suspend has run on v22 yet: LCD, touch and e-ink after a wake-up, the
+  pause rule and the current with L6 off are all still to check.
+- **`v22-combined`: what it is** (commits `1fdce29`, `5f16a03`, `f47601a`). Vendor only:
   vendor `fcd381cb` = `0feca730` (v21) with three files replaced; boot stays `903db5a0`. (A first staging, vendor
   `a42ddffe` without the rail test, was replaced before any flash.)
   - `lib/modules/a6l_sleepmeter.ko` (`b8707627`) and its line in `etc/a6l/modules/misc.txt` (image only):
