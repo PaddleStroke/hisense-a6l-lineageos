@@ -297,9 +297,16 @@ static int sm_one_regulator(struct device *dev, void *data)
 		uv = ops->list_voltage(rdev, ops->get_voltage_sel(rdev));
 	else if (rdev->desc && rdev->desc->fixed_uV)
 		uv = rdev->desc->fixed_uV;
-	seq_buf_printf(c->s, "  %-30s %8d uV enables=%u consumers=%u%s%s\n", rdev_get_name(rdev), uv, rdev->use_count,
+	seq_buf_printf(c->s, "  %-30s %8d uV enables=%u consumers=%u%s%s", rdev_get_name(rdev), uv, rdev->use_count,
 		       rdev->open_count, rdev->constraints && rdev->constraints->always_on ? " always-on" : "",
 		       rdev->constraints && rdev->constraints->boot_on ? " boot-on" : "");
+	if (ops && ops->get_mode) {	/* 29 Nov 2026: 1 = fast (forced PWM / high power), 2 = normal, 4 = idle, 8 = standby */
+		unsigned int mode = ops->get_mode(rdev);
+
+		seq_buf_printf(c->s, " mode=%s", mode == REGULATOR_MODE_FAST ? "fast" : mode == REGULATOR_MODE_NORMAL ? "normal" :
+			       mode == REGULATOR_MODE_IDLE ? "idle" : mode == REGULATOR_MODE_STANDBY ? "standby" : "?");
+	}
+	seq_buf_printf(c->s, " @%s\n", dev->parent ? dev_name(dev->parent) : "-");
 	c->on++;
 	return 0;
 }
@@ -396,6 +403,7 @@ static void sm_report_lcd_bias(struct seq_buf *s)
 {
 	static const struct { const char *name; unsigned int base; } blk[] = {
 		{ "lab (VSP)", 0xde00 }, { "ibb (VSN)", 0xdc00 }, { "wled", 0xd800 },
+		{ "bob", 0xa000 },	/* 3.3 V buck-boost: an RPM resource on stock, not described on this port */
 	};
 	struct regmap *map = sm_pmic_map();
 	unsigned int i, en, st;
@@ -438,6 +446,106 @@ static void sm_lcd_bias_on(void)
 	msleep(10);
 	regmap_write(sm_pmic, SM_IBB_EN, sm_ibb_saved);
 	msleep(10);
+}
+
+/*
+ * PMIC rails in the A/B test (29 Nov 2026). Run t61 on v21: with every radio off the phone still draws 26.7 mA asleep,
+ * and the pins explain 3.5 mA. Rails that the bootloader switched on and no driver of this port describes stay on for
+ * good; the first of them is PM660L L6 at 2.8 V, the LCD panel's analog supply on stock (mdss_dsi vdda-3p3).
+ * ab_rails="pmic@3/l6" names such rails, and pseudo pin 2000 + n in ab_sets switches rail n off for the length of a
+ * suspend through the qcom_spmi regulator device that reads it back. Only a rail nobody holds (no consumer, no enable
+ * request) and only an SPMI regulator is touched; it is switched on again in early resume.
+ */
+#define SM_PIN_RAIL0		2000
+#define SM_RAILS		4
+
+static char *ab_rails = "";
+module_param(ab_rails, charp, 0444);
+MODULE_PARM_DESC(ab_rails, "PMIC rails 'pmic@3/l6,...' for the A/B test: pseudo pin 2000 + n in ab_sets switches rail n off for a suspend");
+
+struct sm_rail {
+	char pmic[16], name[16];
+	struct regulator_dev *rdev;
+};
+
+static struct sm_rail sm_rails[SM_RAILS];
+static unsigned int sm_rail_n;
+static bool sm_rails_resolved;
+
+static bool sm_is_rail(unsigned int pin)
+{
+	return pin >= SM_PIN_RAIL0 && pin < SM_PIN_RAIL0 + SM_RAILS;
+}
+
+static int sm_rail_match(struct device *dev, void *data)
+{
+	struct regulator_dev *rdev = container_of(dev, struct regulator_dev, dev);
+	struct device *par = dev->parent;
+	unsigned int i;
+
+	if (!par || !par->driver || !par->driver->name || !strstr(par->driver->name, "spmi-regulator"))
+		return 0;
+	for (i = 0; i < sm_rail_n; i++)
+		if (!sm_rails[i].rdev && strstr(dev_name(par), sm_rails[i].pmic) && !strcmp(rdev_get_name(rdev), sm_rails[i].name))
+			sm_rails[i].rdev = rdev;
+	return 0;
+}
+
+static void sm_rails_resolve(void)
+{
+	const struct class *cls = NULL;
+
+	if (sm_rails_resolved || !sm_rail_n)
+		return;
+	sm_rails_resolved = true;
+	if (!bus_for_each_dev(&platform_bus_type, NULL, &cls, sm_find_regulator_class))
+		bus_for_each_dev(&i2c_bus_type, NULL, &cls, sm_find_regulator_class);
+	if (cls)
+		class_for_each_device(cls, NULL, NULL, sm_rail_match);
+}
+
+/* true when the rail was on, unheld, and is now off (the caller switches it on again) */
+static bool sm_rail_off(unsigned int n)
+{
+	struct regulator_dev *r = n < sm_rail_n ? sm_rails[n].rdev : NULL;
+	const struct regulator_ops *ops = r && r->desc ? r->desc->ops : NULL;
+
+	if (!ops || !ops->is_enabled || !ops->enable || !ops->disable || r->use_count || r->open_count)
+		return false;
+	if (ops->is_enabled(r) <= 0)
+		return false;
+	return !ops->disable(r);
+}
+
+static void sm_rail_on(unsigned int n)
+{
+	struct regulator_dev *r = sm_rails[n].rdev;
+
+	if (r->desc->ops->enable(r))
+		pr_warn("a6l_sleepmeter: rail %s/%s did not switch on again\n", sm_rails[n].pmic, sm_rails[n].name);
+}
+
+static void sm_rails_parse(void)
+{
+	char *copy, *rest, *one;
+
+	if (!ab_rails || !*ab_rails)
+		return;
+	copy = kstrdup(ab_rails, GFP_KERNEL);
+	rest = copy;
+	while (rest && (one = strsep(&rest, ",")) && sm_rail_n < SM_RAILS) {
+		char *slash = strchr(one, '/');
+
+		if (!slash || slash == one || !slash[1])
+			continue;
+		*slash = 0;
+		strscpy(sm_rails[sm_rail_n].pmic, one, sizeof(sm_rails[0].pmic));
+		strscpy(sm_rails[sm_rail_n].name, slash + 1, sizeof(sm_rails[0].name));
+		sm_rail_n++;
+	}
+	kfree(copy);
+	if (sm_rail_n)
+		pr_info("a6l_sleepmeter: %u PMIC rail(s) in the A/B test (ab_rails=%s)\n", sm_rail_n, ab_rails);
 }
 
 /* ---------------- A/B test: one pin set driven low for the length of a suspend ---------------- */
@@ -538,6 +646,12 @@ static void sm_ab_enter(void)
 			sm_ab_cut += a->cut[i];
 			continue;
 		}
+		if (sm_is_rail(a->pin[i])) {
+			sm_rails_resolve();
+			a->cut[i] = sm_rail_off(a->pin[i] - SM_PIN_RAIL0);
+			sm_ab_cut += a->cut[i];
+			continue;
+		}
 		a->cut[i] = a->desc[i] && gpiod_get_direction(a->desc[i]) == 0 &&
 			    gpiod_get_raw_value_cansleep(a->desc[i]) == 1;
 		if (a->cut[i]) {
@@ -560,6 +674,8 @@ static void sm_ab_leave(void)
 				if (a->pin[i] == SM_PIN_LCD_BIAS) {
 					usleep_range(5000, 6000);	/* the supply enabled just before (listed after it) settles first */
 					sm_lcd_bias_on();
+				} else if (sm_is_rail(a->pin[i])) {
+					sm_rail_on(a->pin[i] - SM_PIN_RAIL0);
 				} else {
 					gpiod_set_raw_value_cansleep(a->desc[i], 1);
 				}
@@ -1066,9 +1182,14 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 				   sm_ph_ms[k] / 1000, sm_ph_ms[k] ? div64_s64(sm_ph_sum[k], (s64)sm_ph_ms[k]) : 0);
 		for (i = 0; k && i < sm_ab[k - 1].n; i++)
 			n += sysfs_emit_at(buf, n, "%s%u%s", i ? "," : "", sm_ab[k - 1].pin[i],
-					   sm_ab[k - 1].desc[i] || sm_ab[k - 1].pin[i] == SM_PIN_LCD_BIAS ? "" : "(none)");
+					   sm_ab[k - 1].desc[i] || sm_ab[k - 1].pin[i] == SM_PIN_LCD_BIAS ||
+					   (sm_is_rail(sm_ab[k - 1].pin[i]) && sm_ab[k - 1].pin[i] - SM_PIN_RAIL0 < sm_rail_n &&
+					    sm_rails[sm_ab[k - 1].pin[i] - SM_PIN_RAIL0].rdev) ? "" : "(none)");
 		n += sysfs_emit_at(buf, n, "%s\n", k ? "" : "none (plain suspend)");
 	}
+	for (i = 0; i < sm_rail_n; i++)
+		n += sysfs_emit_at(buf, n, "rail %u = %s/%s%s\n", SM_PIN_RAIL0 + i, sm_rails[i].pmic, sm_rails[i].name,
+				   sm_rails[i].rdev ? "" : sm_rails_resolved ? " (not found)" : " (not looked up yet)");
 	if (sm_al.n) {
 		n += sysfs_emit_at(buf, n, "always_low suspends=%u last_cut=%u pins=", sm_al_suspends, sm_al_cut);
 		for (i = 0; i < sm_al.n; i++)
@@ -1176,6 +1297,7 @@ static int __init sm_init(void)
 		return PTR_ERR(sm_pdev);
 	}
 	sm_ab_parse();
+	sm_rails_parse();
 	sm_rec_init();
 	register_pm_notifier(&sm_pm_nb);
 	schedule_delayed_work(&sm_attach_work, HZ);
