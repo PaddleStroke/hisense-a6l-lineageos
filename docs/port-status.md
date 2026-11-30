@@ -340,6 +340,31 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **Supply map, 30 Nov (desk work, no flash): no single culprit found for the 20 mA.**
+  `firmware/extracted/sleep-wake-20261124/stock-supplies.txt` (from `map-stock-supplies.py`) lists every stock
+  regulator with the nodes that name it; `t71-report.txt` is the meter's report at a suspend entry on v23.
+  - This port's device tree gives the kernel nine RPM regulators: PM660 S4, L8, L10, L11, L13 and PM660L L1, L3,
+    L4, L7. Everything else that reads enabled at suspend entry is outside the kernel's reach: PM660 S1-S5, L1
+    (1.26 V), L14 (1.8 V), L19 (3.2 V, low-power mode); PM660L S1-S5, L6 (2.8 V), L9, L10, the BOB.
+  - Same as stock, so not a difference by on/off state: no stock node uses PM660 L14, L12, L15, L17, L2, L3, L7,
+    S5, S6 or PM660L L8, S1, S2; PM660L L6 is only named by the unused `vdda-3p3-supply`.
+  - Different from stock: PM660 L19 (stock: Bluetooth supply, and for Wi-Fi a pin-controlled copy that follows
+    the WCN3990; here on with both radios off); PM660 L1 (stock: DSI and camera interface 1.2 V, released with
+    them; here on); the BOB (stock: camera analog supply and Bluetooth only). Their loads with the chips off
+    should be small; not measured.
+  - Stock consumers worth knowing: PM660 L11 = both touch controllers' bus supply and both panels' I/O; PM660
+    L13 = hall sensor, TMD3702, STK3338, A96T346 key sensor, TFA9894 logic; PM660L L3 = A96T346, STK3338 and the
+    rear touch; PM660L L7 = USB 3.3 V, microphone bias; PM660 L10 = USB 1.8 V and the multimedia clock block.
+  - `HS-PHY not in L2` at each suspend is not evidence of a live USB transceiver: in device mode the dwc3 core
+    has already shut the PHY down (`dwc3_core_exit` -> `phy_exit` -> `qusb2_phy_exit`) when the glue reads that
+    bit. Read in the plain 7.2 sources, not checked against the installed overlays.
+  - The gauge's sample before a suspend equals the one in suspend (20.0 against 20.0-20.5 mA in t69, taken about
+    1 s after a wake-up): it refreshes slowly, and its absolute accuracy at 20 mA is not verified. Differences
+    between test sets are sound; the absolute figure needs a long run judged by the battery level (20 mA for 24 h
+    is 480 mAh, about 13 % of 3800 mAh).
+  - Next image (v24, to build): test sets made of RPM sleep-set requests, the way stock talks to the PMICs,
+    instead of direct PMIC writes: PM660 L19 off, PM660 L1 off, one per set, first pass attended. If the current
+    does not move, the rail is held by another master and is as on stock.
 - **`v23-combined` built and staged (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
   `fcd381cb` with two files replaced; boot stays `903db5a0`; the e-ink lock clock stays the v22 one (`c1c501c8`).
   - `etc/a6l/modules/misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (no `ab_rails`, no `ab_sets`): the
