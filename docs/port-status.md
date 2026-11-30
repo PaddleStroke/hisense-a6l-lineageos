@@ -329,7 +329,17 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - With the clock paused the phone still wakes every 660.5 s (11 min) for about 1 s; the source is not
     identified (Android reports `Wakeup reason unknown` 47 times). LCD touch works (82 touch frames counted before
     the run).
-  - Not done yet: the warm reset on both PMICs (`adb reboot a6lwarm`, a restart: ask first).
+  - **Warm reset on both PMICs: tried, memory is still lost (t70, 30 Nov 15:18, `adb reboot a6lwarm`, plugged).**
+    Back on adb in 28 s. `memory kept across the last restart: no (marker 0x3e4c3e43)`, pstore empty. Same record
+    as with the PM660 alone on 26 Nov: PM660 PON_REASON1 0x10, OFF_REASON 0x40 (fault sequence), FAULT_REASON1
+    0x01 (GP_FAULT0), WARM_RESET_REASON1 0x00; PM660L OFF_REASON 0x40, FAULT_REASON2 0x08 (FAULT_N). So the
+    PM660L setting was not the cause: with the PM660 on warm reset the PS_HOLD drop ends in a PM660 fault and a
+    power cycle, whatever the PM660L is set to. Cause unknown; a crash still leaves no log. The write did reach
+    the PM660L: its PS_HOLD_RST_CTL reads 0x01 after the restart (0x04 before; CTL2 0x00, so disabled as before
+    and without effect on a normal restart or power-off), which also shows the boot loader does not rewrite it.
+  - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
+    2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
+    just before (so did three earlier boots without the failure). Touch works afterwards.
 - **`v23-combined` built and staged (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
   `fcd381cb` with two files replaced; boot stays `903db5a0`; the e-ink lock clock stays the v22 one (`c1c501c8`).
   - `etc/a6l/modules/misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (no `ab_rails`, no `ab_sets`): the
@@ -423,8 +433,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
 - **OPEN.** (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
-  about 20 mA asleep with the e-ink clock paused). Still to judge: the warm reset on both PMICs (a restart: ask
-  first); the current with the e-ink clock live (to tell the pins from the pause); the 660 s wake-up. The freeze
+  about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
+  the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
+  both PMICs ends in a PM660 fault and a power cycle): another way to get a crash log is needed. The freeze
   at boot of 29 Nov 10:28 was seen once: watch for it, and for the LCD touch failing its first probe (30 Nov,
   recovered by itself).
   (1) The 20 mA that neither the pins nor the radios explain: PM660L L6 cannot be switched off (v22); what it
