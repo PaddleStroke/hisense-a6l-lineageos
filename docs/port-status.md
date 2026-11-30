@@ -300,7 +300,20 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Stock never switches L6 either: `pm660l_l6` has one reference (`mdss_dsi` `vdda-3p3-supply`) and no supply
     entry names it, so it stays as the bootloader left it. **PM660L L6 must stay on; its test is dropped.** What
     hangs on it is not known.
-- **`v23-combined` BUILT AND STAGED, not flashed (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
+- **`v23-combined` FLASHED on the spare (30 Nov 10:15) and it sleeps without restarting, plugged (t68).**
+  - Boot (t67): meter line `ab_always=74,56,42`, `warm_both=1`, both PON regmaps found, PM660 PON 0x11 / OFF 0x80
+    (clean restart), e-ink lock clock running. The LCD touch (`edt_ft5x06 1-0038`) failed its first probe at 8.4 s
+    (`touchscreen probe failed`, right after an `rcg didn't update` warning of the DSI pixel clock) and probed at
+    9.0 s; never seen in the earlier first boots; both touch inputs present. 3 `clk-rcg2` warnings, as in the v17,
+    v20 and 29 Nov 22:00 boots (1 in v18, v19, v21, v22).
+  - Sleep while plugged (t68, SLEEP key over adb at 10:21:23, read at 10:32): 11 suspends of 58-59 s, one per
+    e-ink minute, 619 s asleep of 635, uptime continuous (787 s at 10:31:58), the three pins cut in all 11, lock
+    frames 1-11 `OK`. No 2 s suspend loop this time. `mdss_ahb_clk status stuck at 'on'` once per suspend, as on
+    v21. Plugged, so no current figure.
+  - adb while it sleeps plugged: the phone enumerates for 1-2 s at each minute wake-up; `adb wait-for-device`
+    followed at once by `input keyevent 224` catches it (`t68-wake-read.sh`); a plain retry loop does not.
+  - Not done yet: sleep unplugged, the current over 40 min or more, the 24 h rule, the warm reset on both PMICs.
+- **`v23-combined` built and staged (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
   `fcd381cb` with two files replaced; boot stays `903db5a0`; the e-ink lock clock stays the v22 one (`c1c501c8`).
   - `etc/a6l/modules/misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (no `ab_rails`, no `ab_sets`): the
     LCD supply enable and the e-ink level shifter and power low in every suspend, nothing else switched.
@@ -392,8 +405,10 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (0) Flash and judge `v23-combined` (ask first): no restart at suspend, current with the three pins low,
-  the 24 h rule, the warm reset on both PMICs. The freeze at boot of 10:28 was seen once: watch for it.
+- **OPEN.** (0) `v23-combined` is on the spare and sleeps plugged without restarting (30 Nov). Still to judge:
+  sleep unplugged and the current with the three pins low (40 min or more), the 24 h rule, the warm reset on both
+  PMICs (a restart: ask first). The freeze at boot of 29 Nov 10:28 was seen once: watch for it, and for the LCD
+  touch failing its first probe (30 Nov, recovered by itself).
   (1) The 24 mA that neither the pins nor the radios explain: PM660L L6 cannot be switched off (v22); what it
   feeds is unknown. The other rails left on from boot (PM660 L14, the BOB) must not be switched blind in the same
   way: find their loads first (stock sources, board), and only test attended, one at a time. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
