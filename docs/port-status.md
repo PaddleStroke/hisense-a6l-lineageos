@@ -312,7 +312,24 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     v21. Plugged, so no current figure.
   - adb while it sleeps plugged: the phone enumerates for 1-2 s at each minute wake-up; `adb wait-for-device`
     followed at once by `input keyevent 224` catches it (`t68-wake-read.sh`); a plain retry loop does not.
-  - Not done yet: sleep unplugged, the current over 40 min or more, the 24 h rule, the warm reset on both PMICs.
+  - **Unplugged run t69 (30 Nov 10:48:57 -> 15:01:10, 4 h 12 min, airplane mode, no SIM): no restart, about
+    20 mA asleep.** 48 suspends counted, 15,634 s asleep (Android: 1 min 51 s awake of 4 h 12 min), the three pins
+    cut in every one, `system vmin` 55 times for 15,635 s. The last 32 samples (11:00 -> 15:01) read 19.5-20.5 mA
+    but one (137.7 mA at 13:23, taken during a wake-up): median 20.0 mA, time-weighted mean without that sample
+    20.1 mA (with it 25.4; the meter's own `avg_ua` 24.6 includes the plugged part). v21: 27.1 mA plain, 26.7 in
+    airplane mode. The pins were worth 3.5 mA in the v21 A/B; the other 3 mA or so is not attributed: in this run
+    the e-ink clock was paused from 10:53 (no minute wake-up), and the samples from before the pause fell out of
+    the 32-entry history. No independent check: the gauge has no charge counter and the level stayed at 99 %
+    (4,334 -> 4,324 mV).
+  - **The 24 h rule works** (test value `debug.a6l.eink.lock_idle_min 3`, set back to 0 after the run): 10:53:00
+    `unused for 0.1 h (no wake-up, no charger): clock paused, last picture says when it was updated`, frame 32
+    shown; then no minute wake-up; at the replug `in use again (Android awake or charger): clock live`, frame for
+    15:01 and the 15:02 minute frame `OK`. One `WARN timerfd_settime: Operation Canceled` at the resume (the timer
+    was armed again by the next pass; to tidy). The real 24 h value is untested as such.
+  - With the clock paused the phone still wakes every 660.5 s (11 min) for about 1 s; the source is not
+    identified (Android reports `Wakeup reason unknown` 47 times). LCD touch works (82 touch frames counted before
+    the run).
+  - Not done yet: the warm reset on both PMICs (`adb reboot a6lwarm`, a restart: ask first).
 - **`v23-combined` built and staged (29 Nov 22:15; commit `981cc27`).** Vendor `3a521498` = v22
   `fcd381cb` with two files replaced; boot stays `903db5a0`; the e-ink lock clock stays the v22 one (`c1c501c8`).
   - `etc/a6l/modules/misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (no `ab_rails`, no `ab_sets`): the
@@ -405,11 +422,12 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (0) `v23-combined` is on the spare and sleeps plugged without restarting (30 Nov). Still to judge:
-  sleep unplugged and the current with the three pins low (40 min or more), the 24 h rule, the warm reset on both
-  PMICs (a restart: ask first). The freeze at boot of 29 Nov 10:28 was seen once: watch for it, and for the LCD
-  touch failing its first probe (30 Nov, recovered by itself).
-  (1) The 24 mA that neither the pins nor the radios explain: PM660L L6 cannot be switched off (v22); what it
+- **OPEN.** (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
+  about 20 mA asleep with the e-ink clock paused). Still to judge: the warm reset on both PMICs (a restart: ask
+  first); the current with the e-ink clock live (to tell the pins from the pause); the 660 s wake-up. The freeze
+  at boot of 29 Nov 10:28 was seen once: watch for it, and for the LCD touch failing its first probe (30 Nov,
+  recovered by itself).
+  (1) The 20 mA that neither the pins nor the radios explain: PM660L L6 cannot be switched off (v22); what it
   feeds is unknown. The other rails left on from boot (PM660 L14, the BOB) must not be switched blind in the same
   way: find their loads first (stock sources, board), and only test attended, one at a time. (2) If vlow/vmin stay 0 with the ADSP asleep: start the CDSP so
   it can report its own shutdown, or find what else the RPM waits for. (3) Wake by hall sensor, e-ink key and
