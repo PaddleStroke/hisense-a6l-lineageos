@@ -90,7 +90,14 @@ if [ "$1" = installed ]; then
     tr -d '\r' < "$D/audfix/a6l-sm8250-be-wakelock-bclk-release.patch" |
         patch -s --no-backup-if-mismatch "$work/card/sm8250.c"
     printf 'obj-m := snd-soc-sm8250.o\nsnd-soc-sm8250-y := sm8250.o\n' > "$work/card/Kbuild"
-    for m in tmd ipa mbhc cam osm qrtr dig card; do
+    # fuel gauge (1 Dec 2026): the percentage follows the gauge's battery SoC, not the monotonic SoC alone
+    mkdir -p "$work/fg"
+    cp "$base/drivers/power/supply/pmi8998_fg.c" "$work/fg/"
+    tr -d '\r' < "$D/power/fg/pmi8998_fg-a6l-battery-soc.patch" |
+        patch -s --no-backup-if-mismatch "$work/fg/pmi8998_fg.c"
+    printf 'obj-m := pmi8998_fg.o\n' > "$work/fg/Kbuild"
+    names="$names pmi8998_fg"
+    for m in tmd ipa mbhc cam osm qrtr dig card fg; do
         extra=
         case $m in
             cam) extra="KBUILD_EXTRA_SYMBOLS=$VMA/custom/camfix2/Module.symvers" ;;   # v4l2-cci.ko (installed camfix2 group)

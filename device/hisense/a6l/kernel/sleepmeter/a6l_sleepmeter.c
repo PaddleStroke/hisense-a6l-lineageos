@@ -77,13 +77,15 @@
 #include <linux/regulator/machine.h>
 #include <linux/seq_buf.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/smd-rpm.h>
 #include <linux/spi/spi.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
-#define SM_HISTORY	32
+#define SM_HISTORY	2048	/* a day of one-minute suspends and more; "history" shows the newest SM_HISTORY_PAGE */
+#define SM_HISTORY_PAGE	32
 #define SM_REPORT_SIZE	(48 * 1024)
 
 static char *battery = "qcom-battery";
@@ -180,6 +182,8 @@ struct sm_sample {
 	int ua_before;		/* battery current just before the suspend (system still awake) */
 	u8 phase;		/* 0 = plain suspend, k = set k of ab_sets was driven low */
 	u8 cut;			/* pins actually driven low for this suspend */
+	u8 cap;			/* battery percentage as the gauge reports it at resume (255 = not read) */
+	u16 mah;		/* the gauge's charge counter at resume, mAh (65535 = not read) */
 };
 
 static DEFINE_MUTEX(sm_lock);
@@ -434,6 +438,15 @@ static void sm_report_lcd_bias(struct seq_buf *s)
 			seq_buf_printf(s, "  %-10s enable=0x%02x status=0x%02x %s\n", blk[i].name, en, st,
 				       en & SM_BIAS_ON ? "ON" : "off");
 	}
+	/* the BOB's control registers raw: 0x45 is its mode (stock asks the RPM for mode 2, auto) */
+	seq_buf_puts(s, "  bob 0xa040-0xa04f:");
+	for (i = 0; i < 16; i++) {
+		if (regmap_read(map, 0xa040 + i, &en))
+			seq_buf_puts(s, " ee");
+		else
+			seq_buf_printf(s, " %02x", en);
+	}
+	seq_buf_puts(s, "\n");
 }
 
 /* Stock order: VSN off, then VSP. Returns true when something was switched off (and must be switched on again). */
@@ -565,6 +578,187 @@ static void sm_rails_parse(void)
 		pr_info("a6l_sleepmeter: %u PMIC rail(s) in the A/B test (ab_rails=%s)\n", sm_rail_n, ab_rails);
 }
 
+/*
+ * RPM sleep-set requests in the A/B test (1 Dec 2026, v24). The L6 test of v22 wrote a PMIC register behind the RPM's
+ * back and took the phone down. This one only talks to the RPM, as stock's rpm-smd-regulator does: it changes what the
+ * application processor ASKS FOR while it sleeps, and the RPM stays the arbiter (a rail another master or the RPM
+ * itself needs stays on, and then the current does not move).
+ * ab_rpm="ldoa:19:swen=0/swen=1+uv=3200000/swen=1+uv=3200000,..." = resource:id:test/plain/active, each a list of
+ * key=value joined by '+'. "active" (optional) is sent once to the active set, "plain" to the sleep set at the same
+ * time and again after each test suspend, "test" to the sleep set for the one suspend of the item's turn. Pseudo pin
+ * 3000 + n in ab_sets selects item n. Resource and key names are the RPM's own 4-character codes (ldoa, ldob, smpa,
+ * bobb; swen, uv, ma, bobm).
+ */
+#define SM_PIN_RPM0		3000
+#define SM_RPMS			6
+#define SM_RPM_KVPS		3
+
+static char *ab_rpm = "";
+module_param(ab_rpm, charp, 0444);
+MODULE_PARM_DESC(ab_rpm, "RPM sleep-set A/B items 'res:id:test/plain/active,...' (key=value+key=value); pseudo pin 3000 + n in ab_sets");
+
+static char *rpm_dev = "rpm-requests:regulators";
+module_param(rpm_dev, charp, 0444);
+MODULE_PARM_DESC(rpm_dev, "name fragment of a platform device whose parent holds the RPM handle");
+
+struct sm_rpm_kvp {
+	__le32 key;
+	__le32 nbytes;
+	__le32 value;
+};
+
+struct sm_rpm_req {
+	unsigned int n;
+	struct sm_rpm_kvp kvp[SM_RPM_KVPS];
+};
+
+struct sm_rpm_item {
+	char res[8];
+	u32 type, id;
+	struct sm_rpm_req test, plain, active;
+	u32 sent_test, sent_plain, errors;
+	int last_err;
+};
+
+static struct sm_rpm_item sm_rpms[SM_RPMS];
+static unsigned int sm_rpm_n;
+static struct qcom_smd_rpm *sm_rpm_handle;
+static bool sm_rpm_looked, sm_rpm_primed;
+
+static bool sm_is_rpm(unsigned int pin)
+{
+	return pin >= SM_PIN_RPM0 && pin < SM_PIN_RPM0 + SM_RPMS;
+}
+
+/* "swen" -> 0x6e657773: the name's bytes in memory order, as the RPM reads them */
+static u32 sm_rpm_code(const char *s)
+{
+	u32 v = 0;
+	unsigned int i;
+
+	for (i = 0; i < 4 && s[i]; i++)
+		v |= (u32)(u8)s[i] << (8 * i);
+	return v;
+}
+
+static void sm_rpm_parse_req(char *text, struct sm_rpm_req *r)
+{
+	char *kv;
+
+	while (text && (kv = strsep(&text, "+")) && r->n < SM_RPM_KVPS) {
+		char *eq = strchr(kv, '=');
+		u32 val;
+
+		if (!eq || eq == kv || eq - kv > 4)
+			continue;
+		*eq = 0;
+		if (kstrtou32(eq + 1, 0, &val))
+			continue;
+		r->kvp[r->n].key = cpu_to_le32(sm_rpm_code(kv));
+		r->kvp[r->n].nbytes = cpu_to_le32(sizeof(u32));
+		r->kvp[r->n].value = cpu_to_le32(val);
+		r->n++;
+	}
+}
+
+static void sm_rpm_parse(void)
+{
+	char *copy, *rest, *one;
+
+	if (!ab_rpm || !*ab_rpm)
+		return;
+	copy = kstrdup(ab_rpm, GFP_KERNEL);
+	rest = copy;
+	while (rest && (one = strsep(&rest, ",")) && sm_rpm_n < SM_RPMS) {
+		struct sm_rpm_item *it = &sm_rpms[sm_rpm_n];
+		char *res = strsep(&one, ":"), *id = strsep(&one, ":"), *test = strsep(&one, "/"), *plain = strsep(&one, "/");
+
+		u32 idv;
+
+		if (!res || !*res || strlen(res) > 4 || !id || kstrtou32(id, 0, &idv) || !test || !plain)
+			continue;
+		memset(it, 0, sizeof(*it));
+		strscpy(it->res, res, sizeof(it->res));
+		it->type = sm_rpm_code(res);
+		it->id = idv;
+		sm_rpm_parse_req(test, &it->test);
+		sm_rpm_parse_req(plain, &it->plain);
+		sm_rpm_parse_req(one, &it->active);
+		if (it->test.n && it->plain.n)	/* never a test request without the request that undoes it */
+			sm_rpm_n++;
+	}
+	kfree(copy);
+	if (sm_rpm_n)
+		pr_info("a6l_sleepmeter: %u RPM sleep-set item(s) in the A/B test (ab_rpm=%s)\n", sm_rpm_n, ab_rpm);
+}
+
+static int sm_rpm_child(struct device *dev, void *data)
+{
+	if (!dev->parent || !strstr(dev_name(dev), rpm_dev))
+		return 0;
+	sm_rpm_handle = dev_get_drvdata(dev->parent);
+	return sm_rpm_handle != NULL;
+}
+
+static int sm_rpm_send(struct sm_rpm_item *it, int state, struct sm_rpm_req *r)
+{
+	int ret;
+
+	if (!r->n)
+		return 0;
+	if (!sm_rpm_looked) {
+		bus_for_each_dev(&platform_bus_type, NULL, NULL, sm_rpm_child);
+		sm_rpm_looked = true;
+	}
+	if (!sm_rpm_handle)
+		return -ENODEV;
+	ret = qcom_rpm_smd_write(sm_rpm_handle, state, it->type, it->id, r->kvp, r->n * sizeof(r->kvp[0]));
+	if (ret) {
+		it->errors++;
+		it->last_err = ret;
+	}
+	return ret;
+}
+
+/* Once, before the first test: say "on" in both sets, so that a later "off while asleep" is the only change. */
+static void sm_rpm_prime(void)
+{
+	unsigned int i;
+
+	if (sm_rpm_primed)
+		return;
+	sm_rpm_primed = true;
+	for (i = 0; i < sm_rpm_n; i++) {
+		struct sm_rpm_item *it = &sm_rpms[i];
+		int e1 = sm_rpm_send(it, QCOM_SMD_RPM_ACTIVE_STATE, &it->active);
+		int e2 = sm_rpm_send(it, QCOM_SMD_RPM_SLEEP_STATE, &it->plain);
+
+		pr_info("a6l_sleepmeter: RPM item %u %s:%u primed: active %d (%u keys), sleep %d (%u keys)\n", SM_PIN_RPM0 + i,
+			it->res, it->id, e1, it->active.n, e2, it->plain.n);
+	}
+}
+
+/* true when the test request went out (the caller sends the plain one again at resume) */
+static bool sm_rpm_test(unsigned int n)
+{
+	struct sm_rpm_item *it = n < sm_rpm_n ? &sm_rpms[n] : NULL;
+
+	if (!it || sm_rpm_send(it, QCOM_SMD_RPM_SLEEP_STATE, &it->test))
+		return false;
+	it->sent_test++;
+	return true;
+}
+
+static void sm_rpm_plain(unsigned int n)
+{
+	struct sm_rpm_item *it = &sm_rpms[n];
+
+	if (sm_rpm_send(it, QCOM_SMD_RPM_SLEEP_STATE, &it->plain))
+		pr_warn("a6l_sleepmeter: RPM item %s:%u: the plain sleep-set request failed (%d)\n", it->res, it->id, it->last_err);
+	else
+		it->sent_plain++;
+}
+
 /* ---------------- A/B test: one pin set driven low for the length of a suspend ---------------- */
 
 static int sm_ab_match(struct gpio_chip *gc, const void *data)
@@ -653,6 +847,8 @@ static void sm_ab_enter(void)
 		sm_al_suspends++;
 	if (!sm_ab_n)
 		return;
+	if (sm_rpm_n)
+		sm_rpm_prime();
 	sm_ab_phase = sm_ab_turn++ % (sm_ab_n + 1);
 	if (!sm_ab_phase)
 		return;
@@ -660,6 +856,11 @@ static void sm_ab_enter(void)
 	for (i = 0; i < a->n; i++) {
 		if (a->pin[i] == SM_PIN_LCD_BIAS) {
 			a->cut[i] = sm_lcd_bias_off();
+			sm_ab_cut += a->cut[i];
+			continue;
+		}
+		if (sm_is_rpm(a->pin[i])) {
+			a->cut[i] = sm_rpm_test(a->pin[i] - SM_PIN_RPM0);
 			sm_ab_cut += a->cut[i];
 			continue;
 		}
@@ -691,6 +892,8 @@ static void sm_ab_leave(void)
 				if (a->pin[i] == SM_PIN_LCD_BIAS) {
 					usleep_range(5000, 6000);	/* the supply enabled just before (listed after it) settles first */
 					sm_lcd_bias_on();
+				} else if (sm_is_rpm(a->pin[i])) {
+					sm_rpm_plain(a->pin[i] - SM_PIN_RPM0);
 				} else if (sm_is_rail(a->pin[i])) {
 					sm_rail_on(a->pin[i] - SM_PIN_RAIL0);
 				} else {
@@ -869,7 +1072,7 @@ static int sm_suspend_late(struct device *dev)
 static int sm_resume_early(struct device *dev)
 {
 	struct sm_sample *e;
-	int ua = 0, uv = 0, err;
+	int ua = 0, uv = 0, cap = 255, uah = -1, err;
 	s64 ms;
 
 	mutex_lock(&sm_lock);
@@ -885,6 +1088,10 @@ static int sm_resume_early(struct device *dev)
 		goto out;
 	}
 	sm_read(POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv);
+	if (sm_read(POWER_SUPPLY_PROP_CAPACITY, &cap))
+		cap = 255;
+	if (sm_read(POWER_SUPPLY_PROP_CHARGE_COUNTER, &uah))
+		uah = -1;
 	ms = ktime_to_ms(ktime_sub(ktime_get_boottime(), sm_suspend_boot));
 	if (ms < 0)
 		ms = 0;
@@ -900,6 +1107,8 @@ static int sm_resume_early(struct device *dev)
 	e->ua_before = sm_ua_before;
 	e->phase = sm_ab_phase;
 	e->cut = sm_ab_cut;
+	e->cap = clamp(cap, 0, 255);
+	e->mah = uah < 0 ? 65535 : min(uah / 1000, 65534);
 
 	if (ms >= READ_ONCE(min_ms)) {
 		sm_ph_n[sm_ab_phase]++;
@@ -1227,6 +1436,7 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 		for (i = 0; k && i < sm_ab[k - 1].n; i++)
 			n += sysfs_emit_at(buf, n, "%s%u%s", i ? "," : "", sm_ab[k - 1].pin[i],
 					   sm_ab[k - 1].desc[i] || sm_ab[k - 1].pin[i] == SM_PIN_LCD_BIAS ||
+					   (sm_is_rpm(sm_ab[k - 1].pin[i]) && sm_ab[k - 1].pin[i] - SM_PIN_RPM0 < sm_rpm_n) ||
 					   (sm_is_rail(sm_ab[k - 1].pin[i]) && sm_ab[k - 1].pin[i] - SM_PIN_RAIL0 < sm_rail_n &&
 					    sm_rails[sm_ab[k - 1].pin[i] - SM_PIN_RAIL0].rdev) ? "" : "(none)");
 		n += sysfs_emit_at(buf, n, "%s\n", k ? "" : "none (plain suspend)");
@@ -1234,6 +1444,10 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 	for (i = 0; i < sm_rail_n; i++)
 		n += sysfs_emit_at(buf, n, "rail %u = %s/%s%s\n", SM_PIN_RAIL0 + i, sm_rails[i].pmic, sm_rails[i].name,
 				   sm_rails[i].rdev ? "" : sm_rails_resolved ? " (not found)" : " (not looked up yet)");
+	for (i = 0; i < sm_rpm_n; i++)
+		n += sysfs_emit_at(buf, n, "rpm %u = %s:%u handle=%s primed=%d test_sent=%u plain_sent=%u errors=%u last_err=%d\n",
+				   SM_PIN_RPM0 + i, sm_rpms[i].res, sm_rpms[i].id, sm_rpm_handle ? "yes" : "no", sm_rpm_primed,
+				   sm_rpms[i].sent_test, sm_rpms[i].sent_plain, sm_rpms[i].errors, sm_rpms[i].last_err);
 	if (sm_al.n) {
 		n += sysfs_emit_at(buf, n, "always_low suspends=%u last_cut=%u pins=", sm_al_suspends, sm_al_cut);
 		for (i = 0; i < sm_al.n; i++)
@@ -1251,17 +1465,53 @@ static ssize_t history_show(struct device *dev, struct device_attribute *attr, c
 	ssize_t n;
 
 	mutex_lock(&sm_lock);
-	n = sysfs_emit(buf, "utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut (newest first)\n");
-	for (i = 0; i < sm_count; i++) {
+	n = sysfs_emit(buf, "utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah (newest first; newest %u of %u, all in history_all)\n",
+		       min(sm_count, (unsigned int)SM_HISTORY_PAGE), sm_count);
+	for (i = 0; i < sm_count && i < SM_HISTORY_PAGE; i++) {
 		const struct sm_sample *e = &sm_hist[(sm_head + SM_HISTORY - 1 - i) % SM_HISTORY];
 
-		n += sysfs_emit_at(buf, n, "%lld %u %d %d %d %u %u\n", e->wall, e->dur_ms, e->ua, e->uv, e->ua_before,
-				   e->phase, e->cut);
+		n += sysfs_emit_at(buf, n, "%lld %u %d %d %d %u %u %u %u\n", e->wall, e->dur_ms, e->ua, e->uv, e->ua_before,
+				   e->phase, e->cut, e->cap, e->mah);
 	}
 	mutex_unlock(&sm_lock);
 	return n;
 }
 static DEVICE_ATTR_RO(history);
+
+/* The whole ring as text; rebuilt at each read from offset 0. */
+#define SM_HALL_SIZE	(SM_HISTORY * 80 + 160)
+static char *sm_hall;
+static size_t sm_hall_len;
+
+static ssize_t history_all_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	unsigned int i;
+	ssize_t n;
+
+	mutex_lock(&sm_lock);
+	if (!sm_hall)
+		sm_hall = kvmalloc(SM_HALL_SIZE, GFP_KERNEL);
+	if (!sm_hall) {
+		mutex_unlock(&sm_lock);
+		return -ENOMEM;
+	}
+	if (!off) {
+		sm_hall_len = scnprintf(sm_hall, SM_HALL_SIZE,
+					"utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah (newest first, %u entries)\n",
+					sm_count);
+		for (i = 0; i < sm_count; i++) {
+			const struct sm_sample *e = &sm_hist[(sm_head + SM_HISTORY - 1 - i) % SM_HISTORY];
+
+			sm_hall_len += scnprintf(sm_hall + sm_hall_len, SM_HALL_SIZE - sm_hall_len, "%lld %u %d %d %d %u %u %u %u\n",
+						 e->wall, e->dur_ms, e->ua, e->uv, e->ua_before, e->phase, e->cut, e->cap, e->mah);
+		}
+	}
+	n = memory_read_from_buffer(buf, count, &off, sm_hall, sm_hall_len);
+	mutex_unlock(&sm_lock);
+	return n;
+}
+static const BIN_ATTR_RO(history_all, 0);
 
 static ssize_t report_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
 			   loff_t off, size_t count)
@@ -1293,7 +1543,8 @@ static DEVICE_ATTR_RO(rpm);
 
 static struct attribute *sm_attrs[] = { &dev_attr_summary.attr, &dev_attr_history.attr, &dev_attr_rpm.attr,
 					&dev_attr_pon.attr, &dev_attr_restart.attr, NULL };
-static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, &bin_attr_pstore_raw, &bin_attr_kmsg, NULL };
+static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, &bin_attr_pstore_raw, &bin_attr_kmsg,
+							    &bin_attr_history_all, NULL };
 static const struct attribute_group sm_group = {
 	.name = "a6l_sleep",
 	.attrs = sm_attrs,
@@ -1342,6 +1593,7 @@ static int __init sm_init(void)
 	}
 	sm_ab_parse();
 	sm_rails_parse();
+	sm_rpm_parse();
 	sm_rec_init();
 	register_pm_notifier(&sm_pm_nb);
 	schedule_delayed_work(&sm_attach_work, HZ);
@@ -1364,6 +1616,8 @@ static void __exit sm_exit(void)
 	sm_psy = NULL;
 	kvfree(sm_report);
 	sm_report = NULL;
+	kvfree(sm_hall);
+	sm_hall = NULL;
 	mutex_unlock(&sm_lock);
 }
 module_exit(sm_exit);

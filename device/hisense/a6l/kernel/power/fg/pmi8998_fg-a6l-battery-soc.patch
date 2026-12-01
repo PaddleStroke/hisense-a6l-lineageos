@@ -1,0 +1,396 @@
+--- a/pmi8998_fg.c	2026-12-01 16:31:17.135679767 +0100
++++ b/pmi8998_fg.c	2026-12-01 16:31:17.138036166 +0100
+@@ -1,11 +1,15 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
+ 
++#include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/devm-helpers.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of_device.h>
+ #include <linux/of_irq.h>
+@@ -41,6 +45,38 @@
+ #define BATT_TEMP_LSB_MASK		GENMASK(7, 0)
+ #define BATT_TEMP_MSB_MASK		GENMASK(2, 0)
+ 
++/*
++ * A6L (1 Dec 2026): the percentage stayed at 99 for 19.6 h on battery while about 10 % of the charge left the cell.
++ * The value reported so far is the gauge's "monotonic SoC" register alone. After a full charge that register stays
++ * at its maximum until the gauge's own battery SoC falls below the FULL_SOC reference in its memory; downstream
++ * (qpnp-fg-gen3.c, fg_configure_full_soc) rewrites that reference when the charger leaves "full", this driver never
++ * did. Rather than write the gauge's memory, read its battery SoC (SRAM word 91, read only, the same one-word IMA
++ * sequence as fg-memif.c) and report min(monotonic SoC, battery SoC scaled to its value at the last "full").
++ * The file a6l_fg next to the battery's properties shows every value involved, to check this explanation.
++ */
++#define MEM_INTF_CFG			0x450
++#define MEM_INTF_IMA_CTL		0x451
++#define MEM_INTF_IMA_OPR_STS		0x454
++#define MEM_INTF_BEAT_COUNT		0x457
++#define MEM_ACCESS_REQ			BIT(7)
++#define IACS_SLCT			BIT(5)
++#define IMA_CTL_MASK			GENMASK(7, 6)
++#define IACS_RDY			BIT(1)
++#define BEAT_COUNT_MASK			GENMASK(3, 0)
++
++#define SRAM_BATT_SOC_WORD		91	/* 32 bits; the upper 16 are the battery SoC, 0xffff = 100 % */
++#define SRAM_FULL_SOC_WORD		93	/* bytes 2-3 */
++#define SRAM_MONOTONIC_SOC_WORD		94	/* bytes 2-3 */
++#define SRAM_CC_SOC_WORD		95
++
++static bool a6l_bsoc = true;
++module_param(a6l_bsoc, bool, 0444);
++MODULE_PARM_DESC(a6l_bsoc, "report min(monotonic SoC, battery SoC) instead of the monotonic SoC alone");
++
++static unsigned int a6l_design_uah = 3800000;
++module_param(a6l_design_uah, uint, 0444);
++MODULE_PARM_DESC(a6l_design_uah, "design capacity in uAh, for the charge counter");
++
+ struct pmi8998_fg_chip {
+ 	struct device *dev;
+ 	unsigned int base;
+@@ -51,6 +87,16 @@
+ 	struct power_supply *chg_psy;
+ 	int status;
+ 	struct delayed_work status_changed_work;
++
++	struct mutex sram_lock;
++	struct delayed_work a6l_poll_work;
++	unsigned long bsoc_jiffies;
++	u16 bsoc;		/* last battery SoC read */
++	bool bsoc_valid;
++	u16 full_ref;		/* battery SoC when the charger last said "full"; 0 = not seen since boot */
++	int last_cap;		/* last percentage reported, -1 = none */
++	u8 last_msoc_raw;
++	u32 sram_reads, sram_errors, sram_retries, bsoc_used, bsoc_rejected, floor_used, changes;
+ };
+ 
+ /************************
+@@ -143,7 +189,7 @@
+  * @param val Pointer to store value at
+  * @return int 0 on success, negative errno on error
+  */
+-static int pmi8998_fg_get_capacity(struct pmi8998_fg_chip *chip, int *val)
++static int pmi8998_fg_get_msoc(struct pmi8998_fg_chip *chip, int *val, u8 *raw)
+ {
+ 	u8 cap[2];
+ 	int ret;
+@@ -157,11 +203,105 @@
+ 	if (cap[0] != cap[1])
+ 		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
+ 
+-	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
++	if (raw)
++		*raw = cap[0];
++	/* as downstream fg_get_msoc(): the top value is 100, not 99 */
++	if (cap[0] == 0xff)
++		*val = 100;
++	else if (cap[0] == 0)
++		*val = 0;
++	else
++		*val = DIV_ROUND_UP((cap[0] - 1) * 98, 0xff - 2) + 1;
+ 
+ 	return 0;
+ }
+ 
++static int pmi8998_fg_clear_ima(struct pmi8998_fg_chip *chip, bool check_hw_sts);
++
++static int a6l_fg_iacs_ready(struct pmi8998_fg_chip *chip)
++{
++	int tries = 40, ret;
++	u8 sts;
++
++	usleep_range(30, 35);
++	while (tries--) {
++		ret = pmi8998_fg_read(chip, &sts, MEM_INTF_IMA_OPR_STS, 1);
++		if (ret)
++			return ret;
++		if (sts & IACS_RDY)
++			return 0;
++		usleep_range(5000, 7000);
++	}
++	return -EBUSY;
++}
++
++/*
++ * One 4-byte word of the gauge's memory, read only (fg-memif.c: fg_interleaved_mem_read in single mode). The only
++ * registers written are the access request, the read/single mode bits and the word address. sram_lock held.
++ */
++static int a6l_fg_sram_read_word(struct pmi8998_fg_chip *chip, u8 word, u8 *val)
++{
++	u8 addr[2] = { word, 0 }, beat0 = 0, beat1 = 0;
++	int ret, rel, attempt;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		ret = pmi8998_fg_masked_write(chip, MEM_INTF_CFG, MEM_ACCESS_REQ | IACS_SLCT,
++					      MEM_ACCESS_REQ | IACS_SLCT);
++		if (!ret)
++			ret = pmi8998_fg_masked_write(chip, MEM_INTF_IMA_CTL, IMA_CTL_MASK, 0);
++		if (!ret)
++			ret = a6l_fg_iacs_ready(chip);
++		if (!ret)
++			ret = pmi8998_fg_write(chip, addr, MEM_INTF_ADDR_LSB, 2);
++		if (!ret)
++			ret = a6l_fg_iacs_ready(chip);
++		if (!ret)
++			ret = pmi8998_fg_read(chip, &beat0, MEM_INTF_BEAT_COUNT, 1);
++		if (!ret)
++			ret = pmi8998_fg_read(chip, val, MEM_INTF_RD_DATA0, 4);
++		if (!ret)
++			ret = pmi8998_fg_clear_ima(chip, false);	/* -EAGAIN: an exception was found and cleared */
++		if (!ret)
++			ret = a6l_fg_iacs_ready(chip);
++		if (!ret)
++			ret = pmi8998_fg_read(chip, &beat1, MEM_INTF_BEAT_COUNT, 1);
++		rel = pmi8998_fg_masked_write(chip, MEM_INTF_CFG, MEM_ACCESS_REQ | IACS_SLCT, 0);
++		chip->sram_reads++;
++		if (!ret && !rel && (beat0 & BEAT_COUNT_MASK) == (beat1 & BEAT_COUNT_MASK))
++			return 0;
++		chip->sram_retries++;
++		if (rel)
++			ret = rel;
++		else if (!ret)
++			ret = -EAGAIN;		/* the gauge updated its memory during the read */
++		if (ret != -EAGAIN)
++			break;
++	}
++	chip->sram_errors++;
++	return ret;
++}
++
++/* Battery SoC, upper 16 bits of word 91; cached for 2 s so that one property dump costs one memory access. */
++static int a6l_fg_get_bsoc(struct pmi8998_fg_chip *chip, u16 *bsoc)
++{
++	u8 w[4];
++	int ret = 0;
++
++	mutex_lock(&chip->sram_lock);
++	if (!chip->bsoc_valid || time_after(jiffies, chip->bsoc_jiffies + 2 * HZ)) {
++		ret = a6l_fg_sram_read_word(chip, SRAM_BATT_SOC_WORD, w);
++		if (!ret) {
++			chip->bsoc = w[2] | w[3] << 8;
++			chip->bsoc_jiffies = jiffies;
++			chip->bsoc_valid = true;
++		}
++	}
++	if (!ret)
++		*bsoc = chip->bsoc;
++	mutex_unlock(&chip->sram_lock);
++	return ret;
++}
++
+ /*************************
+  * BATTERY STATUS, GEN3
+  * ***********************/
+@@ -250,6 +390,129 @@
+ 	return 0;
+ }
+ 
++/*
++ * A lower bound from the voltage alone, for a 4.4 V cell while it is not being charged (a load only lowers the
++ * voltage, so the bound stays one). It keeps a wrong battery SoC from ever showing a nearly empty battery.
++ */
++static int a6l_fg_floor_from_voltage(int uv)
++{
++	if (uv >= 4200000)
++		return 70;
++	if (uv >= 4000000)
++		return 40;
++	if (uv >= 3800000)
++		return 15;
++	if (uv >= 3700000)
++		return 5;
++	return 0;
++}
++
++/* Remaining capacity: min(monotonic SoC, battery SoC / battery SoC at the last "full"); 100 while the charger says "full". */
++static int pmi8998_fg_get_capacity(struct pmi8998_fg_chip *chip, int *val)
++{
++	int msoc, b, ua = 0, uv = 0, floor, ret;
++	u16 bsoc, ref;
++	u8 raw;
++
++	ret = pmi8998_fg_get_msoc(chip, &msoc, &raw);
++	if (ret)
++		return ret;
++	chip->last_msoc_raw = raw;
++	*val = msoc;
++	if (!a6l_bsoc || a6l_fg_get_bsoc(chip, &bsoc))
++		return 0;
++
++	if (chip->chg_psy && chip->status == POWER_SUPPLY_STATUS_FULL) {
++		if (bsoc >= 0x8000)
++			chip->full_ref = bsoc;
++		*val = 100;
++		return 0;
++	}
++
++	ref = chip->full_ref ? chip->full_ref : 0xffff;
++	b = min(100, (int)DIV_ROUND_CLOSEST((u32)bsoc * 100, (u32)ref));
++	if (b >= msoc)
++		return 0;
++	if (msoc - b > 60) {		/* not the top-of-charge effect this is for: a bad read, keep the gauge's value */
++		chip->bsoc_rejected++;
++		return 0;
++	}
++
++	/* never below the voltage's own lower bound while discharging, and never 0 unless the gauge agrees */
++	if (!pmi8998_fg_get_current(chip, &ua) && ua <= 0 && !pmi8998_fg_get_voltage(chip, &uv)) {
++		floor = min(a6l_fg_floor_from_voltage(uv), msoc);
++		if (b < floor) {
++			b = floor;
++			chip->floor_used++;
++		}
++	}
++	if (b < 1 && msoc > 3)
++		b = 1;
++	chip->bsoc_used++;
++	*val = b;
++	return 0;
++}
++
++static ssize_t a6l_fg_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct pmi8998_fg_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
++	static const u8 words[] = { 12, 13, 14, 79, 91, 93, 94, 95, 96, 117 };
++	static const u16 regs[] = { 0x006, 0x007, 0x008, 0x009, 0x00a, 0x010, 0x052, 0x056 };
++	int cap = -1, msoc = -1, ua = 0, uv = 0;
++	unsigned int i;
++	ssize_t n = 0;
++	u8 raw = 0, w[4];
++
++	pmi8998_fg_get_msoc(chip, &msoc, &raw);
++	pmi8998_fg_get_capacity(chip, &cap);
++	pmi8998_fg_get_current(chip, &ua);
++	pmi8998_fg_get_voltage(chip, &uv);
++	n += sysfs_emit_at(buf, n, "capacity=%d msoc=%d msoc_raw=0x%02x bsoc=0x%04x (%u.%02u %%) full_ref=0x%04x status=%d ua=%d uv=%d a6l_bsoc=%d\n",
++			   cap, msoc, raw, chip->bsoc, chip->bsoc * 100 / 0xffff, chip->bsoc * 10000 / 0xffff % 100,
++			   chip->full_ref, chip->status, ua, uv, a6l_bsoc);
++	n += sysfs_emit_at(buf, n, "sram reads=%u retries=%u errors=%u bsoc_used=%u bsoc_rejected=%u floor_used=%u changes=%u last_cap=%d\n",
++			   chip->sram_reads, chip->sram_retries, chip->sram_errors, chip->bsoc_used, chip->bsoc_rejected,
++			   chip->floor_used,
++			   chip->changes, chip->last_cap);
++	n += sysfs_emit_at(buf, n, "registers:");
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		if (pmi8998_fg_read(chip, w, regs[i], 1))
++			n += sysfs_emit_at(buf, n, " %03x=ee", regs[i]);
++		else
++			n += sysfs_emit_at(buf, n, " %03x=%02x", regs[i], w[0]);
++	}
++	n += sysfs_emit_at(buf, n, "\nsram words (bytes 0-3): 12/13 thresholds, 14 recharge, 79 profile, 91 battery SoC, 93 full SoC, 94 monotonic SoC, 95/96 CC SoC, 117 capacity\n");
++	mutex_lock(&chip->sram_lock);
++	for (i = 0; i < ARRAY_SIZE(words); i++) {
++		int ret = a6l_fg_sram_read_word(chip, words[i], w);
++
++		if (ret)
++			n += sysfs_emit_at(buf, n, "  word %3u: error %d\n", words[i], ret);
++		else
++			n += sysfs_emit_at(buf, n, "  word %3u: %02x %02x %02x %02x\n", words[i], w[0], w[1], w[2], w[3]);
++	}
++	mutex_unlock(&chip->sram_lock);
++	return n;
++}
++static DEVICE_ATTR_RO(a6l_fg);
++
++static struct attribute *a6l_fg_attrs[] = { &dev_attr_a6l_fg.attr, NULL };
++ATTRIBUTE_GROUPS(a6l_fg);
++
++/* Android only hears of a change through an event: check once a minute while awake, and right after a resume. */
++static void a6l_fg_poll(struct work_struct *work)
++{
++	struct pmi8998_fg_chip *chip = container_of(work, struct pmi8998_fg_chip, a6l_poll_work.work);
++	int cap;
++
++	if (!pmi8998_fg_get_capacity(chip, &cap) && cap != chip->last_cap) {
++		chip->last_cap = cap;
++		chip->changes++;
++		power_supply_changed(chip->batt_psy);
++	}
++	schedule_delayed_work(&chip->a6l_poll_work, 60 * HZ);
++}
++
+ /**
+  * @brief pmi8998_fg_get_temp_threshold() - Get configured temperature thresholds
+  *
+@@ -301,6 +564,7 @@
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_PRESENT,
+@@ -361,6 +625,15 @@
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		ret = pmi8998_fg_get_capacity(chip, &val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER: {
++		/* what the gauge's battery SoC says is left, in uAh of the design capacity */
++		u16 bsoc;
++
++		ret = a6l_fg_get_bsoc(chip, &bsoc);
++		if (!ret)
++			val->intval = div_u64((u64)bsoc * a6l_design_uah, 0xffff);
++		break;
++	}
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		ret = pmi8998_fg_get_current(chip, &val->intval);
+ 		break;
+@@ -613,6 +886,9 @@
+ 	}
+ 
+ 	supply_config.drv_data = chip;
++	supply_config.attr_grp = a6l_fg_groups;
++	mutex_init(&chip->sram_lock);
++	chip->last_cap = -1;
+ 
+ 	chip->batt_psy = devm_power_supply_register(chip->dev,
+ 						    &batt_psy_desc, &supply_config);
+@@ -662,9 +938,33 @@
+ 		}
+ 	}
+ 
++	ret = devm_delayed_work_autocancel(chip->dev, &chip->a6l_poll_work, a6l_fg_poll);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&chip->a6l_poll_work, 10 * HZ);
++	dev_info(chip->dev, "A6L_FG: capacity = min(monotonic SoC, battery SoC): %s\n", a6l_bsoc ? "on" : "off");
++
++	return 0;
++}
++
++static int a6l_fg_suspend(struct device *dev)
++{
++	struct pmi8998_fg_chip *chip = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&chip->a6l_poll_work);
++	return 0;
++}
++
++static int a6l_fg_resume(struct device *dev)
++{
++	struct pmi8998_fg_chip *chip = dev_get_drvdata(dev);
++
++	schedule_delayed_work(&chip->a6l_poll_work, 0);
+ 	return 0;
+ }
+ 
++static DEFINE_SIMPLE_DEV_PM_OPS(a6l_fg_pm_ops, a6l_fg_suspend, a6l_fg_resume);
++
+ static const struct of_device_id fg_match_id_table[] = {
+ 	{ .compatible = "qcom,pmi8998-fg" },
+ 	{ /* sentinel */ }
+@@ -676,6 +976,7 @@
+ 	.driver = {
+ 		.name = "pmi8998-fg",
+ 		.of_match_table = fg_match_id_table,
++		.pm = pm_sleep_ptr(&a6l_fg_pm_ops),
+ 	},
+ };
+ 
