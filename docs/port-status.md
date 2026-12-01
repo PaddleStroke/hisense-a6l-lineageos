@@ -340,6 +340,27 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **Long unplugged run t72 on v23 (30 Nov 18:15:38 -> 1 Dec 13:51:35, 19 h 36 min, airplane mode): no restart;
+  20.3 mA asleep with the e-ink clock live; the battery percentage never moved.**
+  - 1,201 suspends in the run, 68,198 s asleep of 70,557 (96.7 %), `system vmin` for 68,146 s, pins cut in every
+    suspend, every lock frame `OK` (frame 1454 at 15:31). Uptime continuous since the 15:18 boot.
+  - Gauge: `avg_ua` 20.3 mA over the run, last 32 samples 20.0-21.0 mA (median 20.5). So the clock being live or
+    paused changes the current asleep by under 0.5 mA: the 7 mA gained since v21 (27.1) is not the pause. Not
+    explained beyond the 3.5 mA of the pin A/B.
+  - Cost of the e-ink clock: Android counts 40 min awake of 19 h 36 min (3.4 %, about 2 s per minute); the gauge
+    reads 160-280 mA at the end of those wake-ups. Rough estimate: 5-9 mA on average on top of the 20 mA, a
+    quarter of the total. Not measured directly.
+  - 24 h rule: not reached (19.6 h), so the real 24 h delay is still untested.
+  - **The percentage stayed at 99 % from unplug to replug** while the resting voltage fell from 4,340 to
+    4,239 mV, and the recharge was still drawing 160 mA at 4.40 V after 100 minutes on a 500 mA port. So the
+    battery did lose charge (roughly 10 %, which fits 20-27 mA; neither the voltage nor the partly logged
+    recharge gives better than about one third) and the percentage is wrong. The driver (`pmi8998_fg.c`) reports
+    the PMIC gauge's own `BATT_MONOTONIC_SOC`; the `soc-delta` interrupt never fired. Android recorded a battery
+    update only at the unplug and at the replug (and earlier only at boots), nothing in between, awake or asleep.
+    Earlier the value did move (99 to 95 in the 8.9 h v21 night; 97 to 93 across a restart on 29 Nov). Cause not
+    known. A phone that shows 99 % for a day is not usable daily: to investigate.
+  - `t72-*` on the laptop; `t72-recharge.log` logs the end of the recharge (the first 100 minutes were not
+    logged: healthd writes to the kernel log only at plug events).
 - **Supply map, 30 Nov (desk work, no flash): no single culprit found for the 20 mA.**
   `firmware/extracted/sleep-wake-20261124/stock-supplies.txt` (from `map-stock-supplies.py`) lists every stock
   regulator with the nodes that name it; `t71-report.txt` is the meter's report at a suspend entry on v23.
