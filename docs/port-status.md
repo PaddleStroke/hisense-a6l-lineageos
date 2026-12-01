@@ -340,6 +340,42 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **`v24-combined` BUILT AND STAGED, not flashed (1 Dec 16:35; commit `ce987c1`).** Vendor `c5ec0742` = v23
+  `3a521498` with three files replaced; boot stays `903db5a0`. Revert kit `v24-combined-revert` goes back to v23.
+  - `pmi8998_fg.ko` `c5225afd` (`kernel/power/fg/pmi8998_fg-a6l-battery-soc.patch`): the percentage is
+    min(monotonic SoC, battery SoC), 100 while the charger says full. The battery SoC is the upper 16 bits of the
+    gauge's memory word 91, read with the one-word IMA sequence of downstream `fg-memif.c` (PM660:
+    `use_ima_single_mode`); the reference for 100 % is the battery SoC at the last "full" (0xffff before one is
+    seen). Nothing is written to the gauge's memory. Guards: the battery SoC is ignored when it is more than 60
+    points under the monotonic SoC; while discharging the result is never under a bound from the voltage (4.2 V:
+    70, 4.0 V: 40, 3.8 V: 15, 3.7 V: 5); never 0 unless the gauge agrees. Also: `charge_counter` (battery SoC x
+    3800 mAh), a check every minute and at each resume that sends an event when the percentage changes, and the
+    file `qcom-battery/a6l_fg` (monotonic SoC, battery SoC, registers 0x4006-0x4056, memory words 12, 13, 14, 79,
+    91, 93, 94, 95, 96, 117).
+  - Why: downstream rewrites FULL_SOC (word 93) and MONOTONIC_SOC (word 94) when the charger leaves "full"
+    (`fg_configure_full_soc`, "Once SOC masking condition is cleared ..."); this driver never did. The working
+    explanation (not verified) is that the monotonic SoC stays at its maximum until the battery SoC falls under
+    the FULL_SOC reference. `a6l_fg` and the meter's history will say: if the battery SoC falls while the
+    monotonic SoC stays at 0xff, it holds; if the battery SoC is flat too, the gauge is not integrating in sleep
+    and this change does nothing.
+  - `a6l_sleepmeter.ko` `90ea4323`: history of 2,048 suspends with the percentage and the charge counter
+    (`a6l_sleep/history_all`; `history` shows the newest 32); A/B items that are RPM sleep-set requests
+    (`ab_rpm=resource:id:test/plain/active`, pseudo pins 3000 + n), sent with `qcom_rpm_smd_write` through the
+    regulators' own RPM handle; the BOB's registers 0xa040-0xa04f in the report (0x45 is its mode; stock asks the
+    RPM for mode 2, auto, and this port asks for nothing).
+  - `misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42
+    ab_rpm=ldoa:19:swen=0/swen=1+uv=3200000/swen=1+uv=3200000,ldoa:1:swen=0/swen=1+uv=1250000/swen=1+uv=1250000
+    ab_sets=3000;3001`: suspends rotate plain, PM660 L19 released while asleep, PM660 L1 released while asleep.
+    At the first suspend both are asked "on" in both sets; a test suspend asks "off" in the sleep set only, and
+    "on" again at resume. The RPM decides: nothing is written to a PMIC.
+  - To check after the flash, attended and plugged first: boot (gauge values plausible, percentage near 100, no
+    shutdown), three suspends (one of each kind) without a restart, Wi-Fi after the L19 suspend and the LCD after
+    the L1 one. Then an unplugged run of some hours in airplane mode: the percentage must fall, and the per-set
+    currents say whether L19 or L1 matter. If the percentage misbehaves: `flash-v24-revert.sh`.
+  - Recharge after t72: finished about 15:57 (2 h 06 min on a 500 mA port); the logged last 24 minutes put 47 mAh
+    back; the first 100 minutes at 161 mA or more make it 315 mAh at least. While "full" and plugged the gauge
+    reads 9 to 11 mA of discharge (8.3-8.8 in the plugged sleeps of t68): if that is an offset of the gauge and
+    not a real current, the true current asleep is nearer 11 mA than 20. Not resolved.
 - **Long unplugged run t72 on v23 (30 Nov 18:15:38 -> 1 Dec 13:51:35, 19 h 36 min, airplane mode): no restart;
   20.3 mA asleep with the e-ink clock live; the battery percentage never moved.**
   - 1,201 suspends in the run, 68,198 s asleep of 70,557 (96.7 %), `system vmin` for 68,146 s, pins cut in every
@@ -478,7 +514,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
+- **OPEN.** (00) Flash and judge `v24-combined` (ask first): the battery percentage must follow the discharge;
+  the two RPM test sets; the BOB's mode register. (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
   both PMICs ends in a PM660 fault and a power cycle): another way to get a crash log is needed. The freeze
