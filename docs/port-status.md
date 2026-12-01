@@ -340,7 +340,29 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
-- **`v24-combined` BUILT AND STAGED, not flashed (1 Dec 16:35; commit `ce987c1`).** Vendor `c5ec0742` = v23
+- **`v24-combined` FLASHED on the spare (1 Dec 18:16, with the owner's yes); boot and plugged sleeps good
+  (t74, t75).** Not yet judged: the percentage on battery and the per-set currents (unplugged run t76; totals
+  before it in `t76-summary-before.txt`, `t76-a6l_fg-before.txt`, read with `t76-read.sh`).
+  - Boot: no module load problem, same warning counts as the v23 first boot, LCD touch probed at once. Gauge
+    memory reads work (73 reads, 0 retries, 0 errors). Percentage 100 while "full" (v23 showed 99: raw 0xff).
+  - Gauge values while "full" and plugged: monotonic SoC raw 0xff, MONOTONIC_SOC word 94 = ff ff ff ff, battery
+    SoC 0xfde3 -> 0xfd5e in 10 minutes (99.17 -> 98.97 %; the battery gives 85-155 mA with the screen on while on
+    a 500 mA port), and FULL_SOC (word 93, bytes 2-3) follows the battery SoC down (0xfde2 -> 0xfd63) although
+    nothing writes it from this driver. So the battery SoC does integrate, and the gauge itself keeps its "full"
+    reference glued to it; whether that goes on once the charger is gone is what t76 shows.
+  - t75 (18:18-18:25, plugged, Wi-Fi on for the test): 10 suspends (4 plain, 3 with PM660 L19 released, 3 with
+    PM660 L1 released), no restart; RPM handle found, both items primed, 3 test and 3 plain requests each, 0
+    errors. Wi-Fi was still associated and scanning afterwards; the LCD came back (also on the owner's power
+    key press after an L1 suspend). Currents while plugged: 8.45 / 8.41 / 8.51 mA: no difference at the gauge's
+    0.49 mA step, to be judged unplugged.
+  - BOB registers at suspend: `70 0d 20 0e 00 02 80 00 80 00 20 0e e0 0c c0 0d`: 0xa045 = 0x02, which reads as
+    mode 2 (auto), the mode stock asks for; so the BOB's mode is not a lead (reading of the register map, not
+    checked against a PMIC document).
+  - `mdss_ahb_clk status stuck at 'on'` at 10 of 11 suspends: not new (v21 147/161, v23 11/11 in t68, 146/165
+    in t72), still not acted on; a display bus clock that does not stop is a candidate for the sleep current.
+  - The laptop dropped off the network for about 3 minutes just before the flash (no restart of the laptop);
+    the first start attempt did nothing.
+- **`v24-combined` built and staged (1 Dec 16:35; commit `ce987c1`).** Vendor `c5ec0742` = v23
   `3a521498` with three files replaced; boot stays `903db5a0`. Revert kit `v24-combined-revert` goes back to v23.
   - `pmi8998_fg.ko` `c5225afd` (`kernel/power/fg/pmi8998_fg-a6l-battery-soc.patch`): the percentage is
     min(monotonic SoC, battery SoC), 100 while the charger says full. The battery SoC is the upper 16 bits of the
@@ -514,8 +536,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (00) Flash and judge `v24-combined` (ask first): the battery percentage must follow the discharge;
-  the two RPM test sets; the BOB's mode register. (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
+- **OPEN.** (00) `v24-combined` is on the spare (1 Dec 18:16), boot and plugged sleeps good. To judge with the
+  unplugged run t76: the battery percentage must follow the discharge; the currents of the two RPM test sets.
+  Then: `mdss_ahb_clk` that does not stop at suspend. (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
   both PMICs ends in a PM660 fault and a power cycle): another way to get a crash log is needed. The freeze
