@@ -360,6 +360,16 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     first minute). That the phone leaves the USB bus at each suspend is older than v25.
   - Plugged, only 13 of the 21 suspends reached `system vmin` (761 of 1,194 s); to compare unplugged.
   - Next: unplugged run t80 (`t80-before-run.sh` done at 19:30, `t80-read.sh` after the replug).
+  - **By hand (the owner, 2 Dec evening): both touchscreens work after a wake-up.**
+  - **NEW, not explained: LCD lit but black.** Unplugged asleep; about 5 minutes later the owner found the LCD
+    backlight on with a black picture. Unlocking and locking again put the backlight off. Not reported on
+    earlier images (nobody looked at the phone during t76). Not read at the time: the phone was left unplugged
+    for the night. After the replug `t81-capture-backlit.sh` saves what survives the night: Android's battery
+    history (screen on/off, brightness, plug), the meter's history (a backlight left on in suspend shows as
+    100 mA or more in those suspends, and awake periods show as gaps), logcat if it reaches back. The kernel
+    log ring (about 1 MB, 6-7 h of minute cycles) will no longer hold the moment. Not known: whether Android
+    held the screen in its "doze" state (lit, black) or the backlight stayed on behind a screen Android
+    believed off; whether v25 has anything to do with it.
 - **`v25-combined` BUILT AND STAGED (2 Dec 11:40; commit `c8cd127`).** Vendor `f1d55d0b` = v24
   `c5ec0742` with four files replaced; boot stays `903db5a0`. Revert kit `v25-combined-revert` goes back to v24.
   - `pmi8998_fg.ko` `4ed558e5`: the charger's status is read when asked (`a6l_fg_status`), looked at again 3 s
