@@ -340,7 +340,27 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
-- **`v25-combined` BUILT AND STAGED, not flashed (2 Dec 11:40; commit `c8cd127`).** Vendor `f1d55d0b` = v24
+- **`v25-combined` FLASHED on the spare (2 Dec 19:05, boot 19:06:48) and judged plugged (t78, t79).**
+  - Flash: launcher 0, `FLASH_OK`, booted, no module load problem; first-boot warnings 3 -> 1 (the one left is
+    `mdp_clk_src: rcg didn't update its configuration` at display start, already there on v24).
+  - **Charging status: fixed for "Full"** (battery "Full", charger "Full", Android status 5 at 100 %; v24 said
+    "Not charging"). "Charging" during a recharge: to be seen after the next unplugged run.
+  - **21 plugged sleeps, no restart.** The silent part of each resume went from 0.34-0.35 s to 0.02 s; the rear
+    touch's resume callback takes 8 ms. Time out of suspend per e-ink minute: **median 1,287 ms** (min 190,
+    max 1,405) against 1,819 ms on v24 (t76, unplugged): 0.5 s less. Both touch drivers bound (1-0038 LCD,
+    3-0038 rear), no error message; **touch by hand not tried yet (the owner).**
+  - **Profile of the 21 cycles (mean per cycle):** entering suspend 91 ms, of which `sync_filesystems` 81 ms;
+    device suspend 22 ms; `dpm_resume_early` 33 ms, of which **the sleep meter's own resume 31 ms** (to
+    lighten in the next image); `dpm_resume` 20 ms (rear touch 8, 4-000c 6, the amplifier 2-0034 6, USB 4).
+    The kernel takes about 0.17 s of the 1.29 s; the rest is the e-ink update (`a6l_epdd` 1.21-1.23 s).
+  - **Test method changed:** asleep and plugged, the spare is on the laptop's USB about 1.1 s per minute and in
+    half of the wake-ups the first enumeration fails (`device descriptor read/64, error -71`: 13 in 20 minutes,
+    0 in 25 minutes on v24), which leaves adb 0.1-0.9 s. `adb wait-for-device` followed by a command no longer
+    gets through (t79 gave up after 15 minutes); sending the WAKEUP key without pause does (`t79-catch.sh`:
+    first minute). That the phone leaves the USB bus at each suspend is older than v25.
+  - Plugged, only 13 of the 21 suspends reached `system vmin` (761 of 1,194 s); to compare unplugged.
+  - Next: unplugged run t80 (`t80-before-run.sh` done at 19:30, `t80-read.sh` after the replug).
+- **`v25-combined` BUILT AND STAGED (2 Dec 11:40; commit `c8cd127`).** Vendor `f1d55d0b` = v24
   `c5ec0742` with four files replaced; boot stays `903db5a0`. Revert kit `v25-combined-revert` goes back to v24.
   - `pmi8998_fg.ko` `4ed558e5`: the charger's status is read when asked (`a6l_fg_status`), looked at again 3 s
     after a charger event, and an event is sent when it changes; `a6l_fg` shows `status_refreshed`. Why: the
@@ -617,10 +637,11 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (00) Flash and judge `v25-combined` (ask first; best once the recharge log has reached "full"):
-  battery status, both touchscreens, the suspend/resume profile, the time awake per e-ink minute. `v24-combined`
-  is on the spare (1 Dec 18:16): the percentage follows the discharge (t76), about 14-15 mA on average of which
-  about 7 mA is the e-ink clock. To decide with the owner: a faster e-ink refresh mode for the minute updates.
+- **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06): status "Full" right, wake-up 0.5 s shorter, no
+  restart in 21 plugged sleeps. Next: both touchscreens by hand (the owner), unplugged run t80 (drain against
+  the 14-15 mA of v24, status "Charging" at the replug), then lighten the sleep meter's resume (31 ms) and look
+  at `sync_filesystems` (81 ms per suspend). To decide with the owner: a faster e-ink refresh mode for the
+  minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
