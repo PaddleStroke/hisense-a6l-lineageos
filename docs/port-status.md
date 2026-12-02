@@ -340,9 +340,48 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **t76: 15.6 h unplugged on v24 (1 Dec 19:01 -> 2 Dec 10:37, airplane mode, Wi-Fi off, e-ink clock live).**
+  No restart (uptime continuous), 950 suspends, 983 e-ink frames, none failed.
+  - **The battery percentage now follows the discharge: 100 -> 94 %**, one step at 20:06, 23:01, 02:02, 04:41,
+    07:13, 09:37; Android's battery history has the same steps at the same minutes (the change events work).
+    The gauge's monotonic SoC stayed at raw 0xff for the whole run (word 94 = ff ff ff ff) while the battery SoC
+    fell 0xfd31 -> 0xee15, and FULL_SOC (word 93) kept following the battery SoC on battery too: that is why the
+    stock value never moved. 815 memory reads, 0 retries, 0 errors; no reading rejected, the voltage bound never
+    used.
+  - **Releasing PM660 L19 or PM660 L1 in the RPM sleep set changes nothing:** plain 20.12 mA (314 suspends,
+    17,920 s), L19 released 20.10 mA (317, 18,308 s), L1 released 20.10 mA (317, 18,077 s); medians 20.02 mA for
+    all three. 320 test requests each, 0 errors. Not verified: that the rails really dropped (the RPM may keep
+    them for another master). `system vmin` covers the suspended time (54,546 s of 54,626 s).
+  - **Two measures of the drain disagree.** The current sensor reads 20.1 mA asleep (that alone is about 305 mAh
+    over the 15.1 h asleep, before the 32 minutes awake). The gauge's charge count fell 3,757 -> 3,536 mAh:
+    221 mAh, 14.2 mA on average over everything (Android: "Discharge: 223 mAh", same source). One of them is off
+    by 6 mA or more. An offset of about 9 mA in the current reading (it shows 8.3-8.8 mA of discharge asleep
+    while "full" and plugged) would make the two agree: about 11 mA asleep plus the clock's wake-ups. The
+    recharge after t72 (at least 315 mAh for 19.6 h) does not settle it. Logged recharge running from 10:39
+    (`t76-recharge.sh`, `t76-recharge.log`: current, charge count and battery SoC every 10 s).
+  - The gauge's coulomb counter (CC_SOC, words 95/96, full scale 0x3fffffff) sides with the current sensor, as
+    it must (same sensor): 0x370df210 at 18:27 -> 0x30296a83 at 10:38 = 10.77 % (about 420 mAh at the gauge's
+    3,913 mAh, 26 mA on average), against 5.97 % for the battery SoC over the same time. Between two readings
+    with the screen on (18:17 -> 18:25) the two agree (0.18 % and 0.20 %). So the gauge's own algorithm, which
+    corrects the count with the battery voltage, discards 45 % of what the sensor counted at low current. The
+    voltage agrees with the smaller figure (4,365 -> 4,287 mV at rest, about 6 % at the top of a 4.4 V cell).
+  - Awake share: 1,853 s between suspends (about 1.9 s per e-ink minute) at 219 mA on average (median 206) =
+    113 mAh = **7 mA on average for the e-ink clock's minute wake-ups**, where a sensor offset hardly matters.
+    If the charge count is right, that is half of the whole drain and the phone asleep takes about 7 mA.
+  - First 11 minutes of the recharge (10:39-10:50, screen on, 500 mA port): 38.5 mAh into the battery by the
+    current, +27 mAh by the charge count (battery SoC 0xedfc -> 0xefda, which was still falling during the first
+    minute): the battery SoC is slow in this direction too, so no verdict before the recharge is complete.
+  - By the charge count: 0.38 % per hour, about 11 days from full to empty in airplane mode with the e-ink clock
+    running. By the current sensor it would be about 6 days.
+  - Seen at the replug: `qcom-battery` says "Not charging" while `pm660-charger` says "Charging" and current
+    flows into the battery (Android: status 4, USB powered). The gauge driver keeps the charger's status from
+    its last notification (base driver behaviour, not changed in v24); to fix: read the charger's status when
+    asked.
+  - BOB registers in this report: `00 0d 00 0d 00 02 80 ...` (mode still 2). `mdss_ahb_clk status stuck at 'on'`
+    154 times in the kept part of the kernel log.
 - **`v24-combined` FLASHED on the spare (1 Dec 18:16, with the owner's yes); boot and plugged sleeps good
-  (t74, t75).** Not yet judged: the percentage on battery and the per-set currents (unplugged run t76; totals
-  before it in `t76-summary-before.txt`, `t76-a6l_fg-before.txt`, read with `t76-read.sh`).
+  (t74, t75).** Judged on battery by t76, above (totals before it in `t76-summary-before.txt`,
+  `t76-a6l_fg-before.txt`, read with `t76-read.sh`).
   - Boot: no module load problem, same warning counts as the v23 first boot, LCD touch probed at once. Gauge
     memory reads work (73 reads, 0 retries, 0 errors). Percentage 100 while "full" (v23 showed 99: raw 0xff).
   - Gauge values while "full" and plugged: monotonic SoC raw 0xff, MONOTONIC_SOC word 94 = ff ff ff ff, battery
@@ -536,9 +575,11 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (00) `v24-combined` is on the spare (1 Dec 18:16), boot and plugged sleeps good. To judge with the
-  unplugged run t76: the battery percentage must follow the discharge; the currents of the two RPM test sets.
-  Then: `mdss_ahb_clk` that does not stop at suspend. (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
+- **OPEN.** (00) `v24-combined` is on the spare (1 Dec 18:16): the battery percentage follows the discharge
+  (t76); PM660 L19 and L1 are not the drain. Next: which drain figure is right (20 mA by the current sensor,
+  14 mA by the charge count; recharge log `t76-recharge.log`); `mdss_ahb_clk` that does not stop at suspend;
+  the battery status that stays "Not charging" after a replug; take the two RPM test sets out of the rotation.
+  (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
   both PMICs ends in a PM660 fault and a power cycle): another way to get a crash log is needed. The freeze
