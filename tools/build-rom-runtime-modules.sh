@@ -53,7 +53,7 @@ for name in qcom_smbx-a6l-fcc-jeita qcom_smbx-a6l-hvdcp; do
     tr -d '\r' < "$D/power/smbx/$name.patch" |
         patch -s --no-backup-if-mismatch "$work/qcom_smbx.c"
 done
-for name in a6l-edt-ft5x06-ft8719-tddi a6l-edt-ft5x06-ft8719-charger-mode; do
+for name in a6l-edt-ft5x06-ft8719-tddi a6l-edt-ft5x06-ft8719-charger-mode a6l-edt-ft5x06-resume-async; do
     tr -d '\r' < "$D/$name.patch" |
         patch -s --no-backup-if-mismatch "$work/edt-ft5x06.c"
 done

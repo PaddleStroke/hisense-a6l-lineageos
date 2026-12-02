@@ -1,0 +1,122 @@
+From: A6L bring-up
+Subject: [PATCH] Input: edt-ft5x06 - A6L: do not wait for the controller inside the resume
+
+Run t76 (2 Dec 2026): a controller with a reset pin (on the A6L the rear, e-ink side touchscreen) is powered up
+in every resume and the resume then sleeps 300 ms. The phone resumes once a minute for the e-ink clock: 0.35 s
+of each 1.75 s awake, and 0.3 s on every screen-on. a6l_resume_async (default on): the resume returns after
+releasing the reset; the wait, the register restore and the interrupt enable run in a work item 300 ms later;
+a suspend that comes first cancels it. Applies after a6l-edt-ft5x06-ft8719-charger-mode.patch.
+
+--- a/drivers/input/touchscreen/edt-ft5x06.c	2026-12-02 11:34:04.328825771 +0100
++++ b/drivers/input/touchscreen/edt-ft5x06.c	2026-12-02 11:34:04.331519330 +0100
+@@ -154,6 +154,9 @@
+ 	unsigned int crc_errors;
+ 	unsigned int header_errors;
+ 
++	/* A6L: the controller start-up wait after a resume, outside the resume callback (a6l_resume_async) */
++	struct delayed_work a6l_resume_work;
++
+ 	/* A6L FT8719 TDDI handling, see "A6L" below; all of it is unused when a6l is false */
+ 	bool a6l;
+ 	bool a6l_following;		/* registered as a drm_panel follower of the LCD */
+@@ -1702,6 +1705,8 @@
+ 	regulator_disable(data->iovcc);
+ }
+ 
++static void edt_a6l_resume_work_fn(struct work_struct *work);
++
+ static int edt_ft5x06_ts_probe(struct i2c_client *client)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+@@ -1807,6 +1812,7 @@
+ 	 * the EDT_PMODE_POWEROFF test since this is the deepest possible sleep
+ 	 * mode.
+ 	 */
++	INIT_DELAYED_WORK(&tsdata->a6l_resume_work, edt_a6l_resume_work_fn);
+ 	if (tsdata->reset_gpio)
+ 		tsdata->suspend_mode = EDT_PMODE_POWEROFF;
+ 	else if (tsdata->wake_gpio)
+@@ -1940,14 +1946,40 @@
+ {
+ 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+ 
++	cancel_delayed_work_sync(&tsdata->a6l_resume_work);
+ 	edt_ft5x06_ts_teardown_debugfs(tsdata);
+ }
+ 
++/*
++ * A6L (2 Dec 2026, run t76): a controller with a reset pin is powered up in every resume and the resume then waits
++ * 300 ms for its firmware. On the A6L that is the rear (e-ink side) touchscreen, and the phone resumes once a minute
++ * to redraw the e-ink clock: 0.35 s of every 1.75 s awake, and 0.3 s added to every screen-on. With a6l_resume_async
++ * the resume powers the controller up and returns; the wait, the register restore and the interrupt enable run in a
++ * work item 300 ms later. A suspend that comes first cancels it and powers the controller off again as it is
++ * (interrupt still disabled, no hibernate command to a controller that is not up yet).
++ */
++static bool a6l_resume_async = true;
++module_param(a6l_resume_async, bool, 0644);
++MODULE_PARM_DESC(a6l_resume_async, "A6L: wait for the controller after a resume in a work item, not in the resume (0: upstream behaviour)");
++
++static void edt_a6l_resume_work_fn(struct work_struct *work)
++{
++	struct edt_ft5x06_ts_data *tsdata = container_of(to_delayed_work(work), struct edt_ft5x06_ts_data,
++							 a6l_resume_work);
++
++	edt_ft5x06_restore_reg_parameters(tsdata);
++	enable_irq(tsdata->client->irq);
++
++	if (tsdata->factory_mode)
++		edt_ft5x06_factory_mode(tsdata);
++}
++
+ static int edt_ft5x06_ts_suspend(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+ 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
++	bool unfinished;
+ 	int ret;
+ 
+ 	if (device_may_wakeup(dev))
+@@ -1956,11 +1988,16 @@
+ 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
+ 		return 0;
+ 
+-	/* Enter hibernate mode. */
+-	ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
+-			   PMOD_REGISTER_HIBERNATE);
+-	if (ret)
+-		dev_warn(dev, "Failed to set hibernate mode\n");
++	/* true: the resume's work item had not run yet, the controller is powered but its interrupt is still off */
++	unfinished = cancel_delayed_work_sync(&tsdata->a6l_resume_work);
++
++	if (!unfinished) {
++		/* Enter hibernate mode. */
++		ret = regmap_write(tsdata->regmap, PMOD_REGISTER_OPMODE,
++				   PMOD_REGISTER_HIBERNATE);
++		if (ret)
++			dev_warn(dev, "Failed to set hibernate mode\n");
++	}
+ 
+ 	if (tsdata->suspend_mode == EDT_PMODE_HIBERNATE)
+ 		return 0;
+@@ -1971,7 +2008,8 @@
+ 	 * settings. Disable the irq to avoid adjusting each host till the
+ 	 * device is back in a full functional state.
+ 	 */
+-	disable_irq(tsdata->client->irq);
++	if (!unfinished)
++		disable_irq(tsdata->client->irq);
+ 
+ 	gpiod_set_value_cansleep(reset_gpio, 1);
+ 	usleep_range(1000, 2000);
+@@ -2030,6 +2068,10 @@
+ 
+ 		usleep_range(1000, 2000);
+ 		gpiod_set_value_cansleep(reset_gpio, 0);
++		if (a6l_resume_async) {
++			schedule_delayed_work(&tsdata->a6l_resume_work, msecs_to_jiffies(300));
++			return 0;
++		}
+ 		msleep(300);
+ 
+ 		edt_ft5x06_restore_reg_parameters(tsdata);

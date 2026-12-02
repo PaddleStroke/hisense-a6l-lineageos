@@ -1,5 +1,5 @@
---- a/pmi8998_fg.c	2026-12-01 16:31:17.135679767 +0100
-+++ b/pmi8998_fg.c	2026-12-01 16:31:17.138036166 +0100
+--- a/pmi8998_fg.c	2026-12-02 11:34:04.181958807 +0100
++++ b/pmi8998_fg.c	2026-12-02 11:34:04.184277353 +0100
 @@ -1,11 +1,15 @@
  // SPDX-License-Identifier: GPL-2.0-only
  /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
@@ -55,7 +55,7 @@
  struct pmi8998_fg_chip {
  	struct device *dev;
  	unsigned int base;
-@@ -51,6 +87,16 @@
+@@ -51,6 +87,19 @@
  	struct power_supply *chg_psy;
  	int status;
  	struct delayed_work status_changed_work;
@@ -69,10 +69,13 @@
 +	int last_cap;		/* last percentage reported, -1 = none */
 +	u8 last_msoc_raw;
 +	u32 sram_reads, sram_errors, sram_retries, bsoc_used, bsoc_rejected, floor_used, changes;
++	int last_status;	/* last status an event was sent for */
++	u32 status_refreshed;	/* times the charger's status differed from the copy of its last notification */
++	bool a6l_poll_ready;
  };
  
  /************************
-@@ -143,7 +189,7 @@
+@@ -143,7 +192,7 @@
   * @param val Pointer to store value at
   * @return int 0 on success, negative errno on error
   */
@@ -81,7 +84,7 @@
  {
  	u8 cap[2];
  	int ret;
-@@ -157,11 +203,105 @@
+@@ -157,11 +206,105 @@
  	if (cap[0] != cap[1])
  		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
  
@@ -188,7 +191,7 @@
  /*************************
   * BATTERY STATUS, GEN3
   * ***********************/
-@@ -250,6 +390,129 @@
+@@ -250,6 +393,154 @@
  	return 0;
  }
  
@@ -209,6 +212,24 @@
 +	return 0;
 +}
 +
++/*
++ * The charger's status as it is now. The copy taken at the charger's last notification goes stale: the charger
++ * notifies when the cable comes in, when it still reads "charging disabled", and not when charging starts a moment
++ * later (2 Dec 2026: "Not charging" for a whole recharge while the charger said "Charging"). Its status is a
++ * register read, it never calls back into this supply.
++ */
++static int a6l_fg_status(struct pmi8998_fg_chip *chip)
++{
++	union power_supply_propval v;
++
++	if (chip->chg_psy && !power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS, &v) &&
++	    v.intval != chip->status) {
++		chip->status = v.intval;
++		chip->status_refreshed++;
++	}
++	return chip->status;
++}
++
 +/* Remaining capacity: min(monotonic SoC, battery SoC / battery SoC at the last "full"); 100 while the charger says "full". */
 +static int pmi8998_fg_get_capacity(struct pmi8998_fg_chip *chip, int *val)
 +{
@@ -224,7 +245,7 @@
 +	if (!a6l_bsoc || a6l_fg_get_bsoc(chip, &bsoc))
 +		return 0;
 +
-+	if (chip->chg_psy && chip->status == POWER_SUPPLY_STATUS_FULL) {
++	if (chip->chg_psy && a6l_fg_status(chip) == POWER_SUPPLY_STATUS_FULL) {
 +		if (bsoc >= 0x8000)
 +			chip->full_ref = bsoc;
 +		*val = 100;
@@ -272,10 +293,10 @@
 +	n += sysfs_emit_at(buf, n, "capacity=%d msoc=%d msoc_raw=0x%02x bsoc=0x%04x (%u.%02u %%) full_ref=0x%04x status=%d ua=%d uv=%d a6l_bsoc=%d\n",
 +			   cap, msoc, raw, chip->bsoc, chip->bsoc * 100 / 0xffff, chip->bsoc * 10000 / 0xffff % 100,
 +			   chip->full_ref, chip->status, ua, uv, a6l_bsoc);
-+	n += sysfs_emit_at(buf, n, "sram reads=%u retries=%u errors=%u bsoc_used=%u bsoc_rejected=%u floor_used=%u changes=%u last_cap=%d\n",
++	n += sysfs_emit_at(buf, n, "sram reads=%u retries=%u errors=%u bsoc_used=%u bsoc_rejected=%u floor_used=%u changes=%u last_cap=%d status_refreshed=%u\n",
 +			   chip->sram_reads, chip->sram_retries, chip->sram_errors, chip->bsoc_used, chip->bsoc_rejected,
 +			   chip->floor_used,
-+			   chip->changes, chip->last_cap);
++			   chip->changes, chip->last_cap, chip->status_refreshed);
 +	n += sysfs_emit_at(buf, n, "registers:");
 +	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 +		if (pmi8998_fg_read(chip, w, regs[i], 1))
@@ -305,20 +326,27 @@
 +static void a6l_fg_poll(struct work_struct *work)
 +{
 +	struct pmi8998_fg_chip *chip = container_of(work, struct pmi8998_fg_chip, a6l_poll_work.work);
-+	int cap;
++	int cap, status = a6l_fg_status(chip);
++	bool changed = false;
 +
 +	if (!pmi8998_fg_get_capacity(chip, &cap) && cap != chip->last_cap) {
 +		chip->last_cap = cap;
 +		chip->changes++;
-+		power_supply_changed(chip->batt_psy);
++		changed = true;
 +	}
++	if (status != chip->last_status) {
++		chip->last_status = status;
++		changed = true;
++	}
++	if (changed)
++		power_supply_changed(chip->batt_psy);
 +	schedule_delayed_work(&chip->a6l_poll_work, 60 * HZ);
 +}
 +
  /**
   * @brief pmi8998_fg_get_temp_threshold() - Get configured temperature thresholds
   *
-@@ -301,6 +564,7 @@
+@@ -301,6 +592,7 @@
  	POWER_SUPPLY_PROP_STATUS,
  	POWER_SUPPLY_PROP_TECHNOLOGY,
  	POWER_SUPPLY_PROP_CAPACITY,
@@ -326,7 +354,16 @@
  	POWER_SUPPLY_PROP_CURRENT_NOW,
  	POWER_SUPPLY_PROP_VOLTAGE_NOW,
  	POWER_SUPPLY_PROP_PRESENT,
-@@ -361,6 +625,15 @@
+@@ -324,7 +616,7 @@
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		/* Get status from charger if available */
+ 		if (chip->chg_psy &&
+-		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
++		    a6l_fg_status(chip) != POWER_SUPPLY_STATUS_UNKNOWN) {
+ 			val->intval = chip->status;
+ 		} else {
+ 			/*
+@@ -361,6 +653,15 @@
  	case POWER_SUPPLY_PROP_CAPACITY:
  		ret = pmi8998_fg_get_capacity(chip, &val->intval);
  		break;
@@ -342,7 +379,17 @@
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
  		ret = pmi8998_fg_get_current(chip, &val->intval);
  		break;
-@@ -613,6 +886,9 @@
+@@ -528,6 +829,9 @@
+ 		chip->status = propval.intval;
+ 
+ 		power_supply_changed(chip->batt_psy);
++		/* charging starts a moment after the cable event: look again soon, and send an event if it changed */
++		if (chip->a6l_poll_ready)
++			mod_delayed_work(system_wq, &chip->a6l_poll_work, 3 * HZ);
+ 
+ 		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
+ 			/*
+@@ -613,6 +917,9 @@
  	}
  
  	supply_config.drv_data = chip;
@@ -352,19 +399,21 @@
  
  	chip->batt_psy = devm_power_supply_register(chip->dev,
  						    &batt_psy_desc, &supply_config);
-@@ -662,9 +938,33 @@
+@@ -662,9 +969,35 @@
  		}
  	}
  
 +	ret = devm_delayed_work_autocancel(chip->dev, &chip->a6l_poll_work, a6l_fg_poll);
 +	if (ret)
 +		return ret;
++	chip->last_status = POWER_SUPPLY_STATUS_UNKNOWN;
++	chip->a6l_poll_ready = true;
 +	schedule_delayed_work(&chip->a6l_poll_work, 10 * HZ);
 +	dev_info(chip->dev, "A6L_FG: capacity = min(monotonic SoC, battery SoC): %s\n", a6l_bsoc ? "on" : "off");
 +
-+	return 0;
-+}
-+
+ 	return 0;
+ }
+ 
 +static int a6l_fg_suspend(struct device *dev)
 +{
 +	struct pmi8998_fg_chip *chip = dev_get_drvdata(dev);
@@ -378,15 +427,15 @@
 +	struct pmi8998_fg_chip *chip = dev_get_drvdata(dev);
 +
 +	schedule_delayed_work(&chip->a6l_poll_work, 0);
- 	return 0;
- }
- 
++	return 0;
++}
++
 +static DEFINE_SIMPLE_DEV_PM_OPS(a6l_fg_pm_ops, a6l_fg_suspend, a6l_fg_resume);
 +
  static const struct of_device_id fg_match_id_table[] = {
  	{ .compatible = "qcom,pmi8998-fg" },
  	{ /* sentinel */ }
-@@ -676,6 +976,7 @@
+@@ -676,6 +1009,7 @@
  	.driver = {
  		.name = "pmi8998-fg",
  		.of_match_table = fg_match_id_table,

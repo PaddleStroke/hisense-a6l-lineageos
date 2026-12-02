@@ -48,6 +48,7 @@
  *                         ramoops crash records hold data
  *   a6l_sleep/pstore_raw  those record zones, raw (compressed dumps: decode on the PC)
  *   a6l_sleep/kmsg        the tail of the kernel log, only when loaded with klog=1 (diagnostic images)
+ *   a6l_sleep/profile     (2 Dec 2026) time spent in each suspend/resume phase and in the slow device callbacks
  * On a kernel panic the PMICs are switched to a warm reset (panic_warm, default on; both of them since 29 Nov,
  * warm_both) so that the dump ramoops writes survives; `adb reboot a6lwarm` does the same warm reset on purpose, to
  * test it attended. The marker also holds where in a suspend the boot was (step) and its suspend count.
@@ -77,6 +78,8 @@
 #include <linux/regulator/machine.h>
 #include <linux/seq_buf.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
+#include <linux/tracepoint.h>
 #include <linux/soc/qcom/smd-rpm.h>
 #include <linux/spi/spi.h>
 #include <linux/suspend.h>
@@ -1043,10 +1046,247 @@ static void sm_take_report(void)
 	mutex_unlock(&sm_lock);
 }
 
+/* ---------------- where the time of a suspend and of a resume goes (2 Dec 2026) ---------------- */
+
+/*
+ * Run t76: the phone wakes once a minute for the e-ink clock and stays out of suspend 1.75 s each time, 0.4 s of it
+ * in the kernel's resume with one silent gap of 0.35 s; that is 7 mA on average. A user build has no pm_print_times
+ * and no tracefs, so the power tracepoints are hooked from here: "suspend_resume" marks the phases (dpm_resume,
+ * thaw_processes, ...) and "device_pm_callback_start/end" every device callback. `a6l_sleep/profile` lists the phases
+ * and the device callbacks that took prof_min_us or more: total, longest and count since boot, largest total first.
+ * The clock used stops with the timekeeping, so "machine_suspend" is the time around the sleep, not the sleep.
+ */
+#define SM_PROF_OPEN	24
+#define SM_PROF_ROWS	64
+#define SM_PROF_NAME	44
+#define SM_PROF_OPS	24
+
+static bool prof = true;
+module_param(prof, bool, 0444);
+MODULE_PARM_DESC(prof, "time the suspend/resume phases and device callbacks (a6l_sleep/profile)");
+static unsigned int prof_min_us = 3000;
+module_param(prof_min_us, uint, 0644);
+MODULE_PARM_DESC(prof_min_us, "device callbacks shorter than this are not listed");
+
+struct sm_prof_open {
+	bool used;
+	const struct device *dev;	/* NULL: a phase */
+	const char *label;		/* the callback kind, or the phase */
+	int event;
+	u64 t0;
+};
+
+struct sm_prof_row {
+	char name[SM_PROF_NAME];
+	char ops[SM_PROF_OPS];
+	int event;
+	u32 calls;
+	u64 total_ns, max_ns;
+};
+
+static DEFINE_RAW_SPINLOCK(sm_prof_lock);
+static struct sm_prof_open sm_prof_open[SM_PROF_OPEN];
+static struct sm_prof_row sm_prof_rows[SM_PROF_ROWS];
+static u32 sm_prof_nrows, sm_prof_lost_open, sm_prof_lost_rows, sm_prof_cycles;
+static struct tracepoint *sm_tp_dev_start, *sm_tp_dev_end, *sm_tp_phase;
+static bool sm_prof_on;
+
+static void sm_prof_begin(const struct device *dev, const char *label, int event)
+{
+	u64 now = ktime_get_mono_fast_ns();
+	unsigned long flags;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	for (i = 0; i < SM_PROF_OPEN; i++) {
+		if (sm_prof_open[i].used)
+			continue;
+		sm_prof_open[i].used = true;
+		sm_prof_open[i].dev = dev;
+		sm_prof_open[i].label = label;
+		sm_prof_open[i].event = event;
+		sm_prof_open[i].t0 = now;
+		break;
+	}
+	if (i == SM_PROF_OPEN)
+		sm_prof_lost_open++;
+	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+}
+
+/* sm_prof_lock held */
+static void sm_prof_account(const char *name, const char *ops, int event, u64 ns)
+{
+	struct sm_prof_row *r;
+	unsigned int i;
+
+	for (i = 0; i < sm_prof_nrows; i++) {
+		r = &sm_prof_rows[i];
+		if (r->event == event && !strncmp(r->name, name, SM_PROF_NAME - 1) &&
+		    !strncmp(r->ops, ops, SM_PROF_OPS - 1))
+			break;
+	}
+	if (i == sm_prof_nrows) {
+		if (sm_prof_nrows == SM_PROF_ROWS) {
+			sm_prof_lost_rows++;
+			return;
+		}
+		r = &sm_prof_rows[sm_prof_nrows++];
+		strscpy(r->name, name, sizeof(r->name));
+		strscpy(r->ops, ops, sizeof(r->ops));
+		r->event = event;
+	}
+	r->calls++;
+	r->total_ns += ns;
+	if (ns > r->max_ns)
+		r->max_ns = ns;
+}
+
+static void sm_prof_finish(const struct device *dev, const char *phase)
+{
+	u64 now = ktime_get_mono_fast_ns(), ns;
+	struct sm_prof_open *o;
+	unsigned long flags;
+	unsigned int i;
+
+	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	for (i = 0; i < SM_PROF_OPEN; i++) {
+		o = &sm_prof_open[i];
+		if (!o->used || o->dev != dev)
+			continue;
+		if (!dev && strcmp(o->label, phase))
+			continue;
+		o->used = false;
+		ns = now - o->t0;
+		if (!dev)
+			sm_prof_account(o->label, "phase", o->event, ns);
+		else if (ns >= (u64)prof_min_us * 1000)
+			sm_prof_account(dev_name(dev), o->label[0] ? o->label : "complete/prepare", o->event, ns);
+		break;
+	}
+	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+}
+
+/* End of a suspend cycle: nothing can still be running, so an entry left open (an aborted phase) is dropped. */
+static void sm_prof_cycle_done(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	memset(sm_prof_open, 0, sizeof(sm_prof_open));
+	sm_prof_cycles++;
+	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+}
+
+static void sm_probe_dev_start(void *data, struct device *dev, const char *pm_ops, int event)
+{
+	sm_prof_begin(dev, pm_ops, event);
+}
+
+static void sm_probe_dev_end(void *data, struct device *dev, int error)
+{
+	sm_prof_finish(dev, NULL);
+}
+
+static void sm_probe_phase(void *data, const char *action, int val, bool start)
+{
+	if (start)
+		sm_prof_begin(NULL, action, val);
+	else
+		sm_prof_finish(NULL, action);
+}
+
+static void sm_prof_find(struct tracepoint *tp, void *priv)
+{
+	if (!strcmp(tp->name, "device_pm_callback_start"))
+		sm_tp_dev_start = tp;
+	else if (!strcmp(tp->name, "device_pm_callback_end"))
+		sm_tp_dev_end = tp;
+	else if (!strcmp(tp->name, "suspend_resume"))
+		sm_tp_phase = tp;
+}
+
+static void sm_prof_init(void)
+{
+	if (!prof)
+		return;
+	for_each_kernel_tracepoint(sm_prof_find, NULL);
+	if (!sm_tp_dev_start || !sm_tp_dev_end || !sm_tp_phase) {
+		pr_warn("a6l_sleepmeter: power tracepoints not found, no profile\n");
+		return;
+	}
+	if (tracepoint_probe_register(sm_tp_dev_start, sm_probe_dev_start, NULL))
+		return;
+	if (tracepoint_probe_register(sm_tp_dev_end, sm_probe_dev_end, NULL)) {
+		tracepoint_probe_unregister(sm_tp_dev_start, sm_probe_dev_start, NULL);
+		return;
+	}
+	if (tracepoint_probe_register(sm_tp_phase, sm_probe_phase, NULL)) {
+		tracepoint_probe_unregister(sm_tp_dev_end, sm_probe_dev_end, NULL);
+		tracepoint_probe_unregister(sm_tp_dev_start, sm_probe_dev_start, NULL);
+		return;
+	}
+	sm_prof_on = true;
+	pr_info("a6l_sleepmeter: timing the suspend/resume phases and device callbacks (a6l_sleep/profile)\n");
+}
+
+static void sm_prof_exit(void)
+{
+	if (!sm_prof_on)
+		return;
+	tracepoint_probe_unregister(sm_tp_phase, sm_probe_phase, NULL);
+	tracepoint_probe_unregister(sm_tp_dev_end, sm_probe_dev_end, NULL);
+	tracepoint_probe_unregister(sm_tp_dev_start, sm_probe_dev_start, NULL);
+	tracepoint_synchronize_unregister();
+	sm_prof_on = false;
+}
+
+static int sm_prof_cmp(const void *a, const void *b)
+{
+	const struct sm_prof_row *x = a, *y = b;
+
+	return x->total_ns < y->total_ns ? 1 : x->total_ns > y->total_ns ? -1 : 0;
+}
+
+static ssize_t profile_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sm_prof_row *rows;
+	u32 n, cycles, lost_open, lost_rows;
+	unsigned long flags;
+	unsigned int i;
+	ssize_t len;
+
+	if (!sm_prof_on)
+		return sysfs_emit(buf, "off (prof=0, or the power tracepoints were not found)\n");
+	rows = kmalloc_array(SM_PROF_ROWS, sizeof(*rows), GFP_KERNEL);
+	if (!rows)
+		return -ENOMEM;
+	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	n = sm_prof_nrows;
+	memcpy(rows, sm_prof_rows, n * sizeof(*rows));
+	cycles = sm_prof_cycles;
+	lost_open = sm_prof_lost_open;
+	lost_rows = sm_prof_lost_rows;
+	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+	sort(rows, n, sizeof(*rows), sm_prof_cmp, NULL);
+	len = sysfs_emit(buf, "suspend cycles=%u rows=%u lost_open=%u lost_rows=%u prof_min_us=%u\n"
+			 "total_ms mean_us max_us calls event kind name (event 0x2 suspend, 0x10 resume; largest total first)\n",
+			 cycles, n, lost_open, lost_rows, prof_min_us);
+	for (i = 0; i < n && len < PAGE_SIZE - 120; i++)
+		len += sysfs_emit_at(buf, len, "%llu %llu %llu %u 0x%x %s | %s\n", div_u64(rows[i].total_ns, 1000000),
+				     div_u64(div_u64(rows[i].total_ns, rows[i].calls), 1000),
+				     div_u64(rows[i].max_ns, 1000), rows[i].calls, rows[i].event, rows[i].ops,
+				     rows[i].name);
+	kfree(rows);
+	return len;
+}
+static DEVICE_ATTR_RO(profile);
+
 static int sm_pm_notify(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	if (event == PM_SUSPEND_PREPARE)
 		sm_take_report();
+	else if (event == PM_POST_SUSPEND)
+		sm_prof_cycle_done();
 	return NOTIFY_DONE;
 }
 
@@ -1542,7 +1782,7 @@ static ssize_t rpm_show(struct device *dev, struct device_attribute *attr, char 
 static DEVICE_ATTR_RO(rpm);
 
 static struct attribute *sm_attrs[] = { &dev_attr_summary.attr, &dev_attr_history.attr, &dev_attr_rpm.attr,
-					&dev_attr_pon.attr, &dev_attr_restart.attr, NULL };
+					&dev_attr_pon.attr, &dev_attr_restart.attr, &dev_attr_profile.attr, NULL };
 static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, &bin_attr_pstore_raw, &bin_attr_kmsg,
 							    &bin_attr_history_all, NULL };
 static const struct attribute_group sm_group = {
@@ -1595,6 +1835,7 @@ static int __init sm_init(void)
 	sm_rails_parse();
 	sm_rpm_parse();
 	sm_rec_init();
+	sm_prof_init();
 	register_pm_notifier(&sm_pm_nb);
 	schedule_delayed_work(&sm_attach_work, HZ);
 	return 0;
@@ -1605,6 +1846,7 @@ static void __exit sm_exit(void)
 {
 	cancel_delayed_work_sync(&sm_attach_work);
 	unregister_pm_notifier(&sm_pm_nb);
+	sm_prof_exit();
 	sm_rec_exit();
 	platform_device_unregister(sm_pdev);
 	platform_driver_unregister(&sm_driver);
