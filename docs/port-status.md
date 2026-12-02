@@ -340,6 +340,42 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **`v25-combined` BUILT AND STAGED, not flashed (2 Dec 11:40; commit `c8cd127`).** Vendor `f1d55d0b` = v24
+  `c5ec0742` with four files replaced; boot stays `903db5a0`. Revert kit `v25-combined-revert` goes back to v24.
+  - `pmi8998_fg.ko` `4ed558e5`: the charger's status is read when asked (`a6l_fg_status`), looked at again 3 s
+    after a charger event, and an event is sent when it changes; `a6l_fg` shows `status_refreshed`. Why: the
+    charger notifies when the cable comes in, while it still reads "charging disabled", and not when charging
+    starts a moment later; the copy stayed "Not charging" for the whole recharge of 2 Dec.
+  - `edt-ft5x06.ko` `87be0d9a` (`kernel/a6l-edt-ft5x06-resume-async.patch`, third touch patch): the rear
+    touchscreen (`edt,edt-ft5406`, reset pin, so the driver's power-off mode) was powered up in every resume
+    and the resume slept 300 ms: the silent 0.34-0.35 s of each resume in t76. Now the resume returns after
+    releasing the reset; the wait, the register restore and the interrupt enable run in a work item 300 ms later
+    (`a6l_resume_async`, default on, 0 = as before); a suspend that comes first cancels it and powers the
+    controller off as it is. The LCD touch (FT8719, no reset pin) never waited and is not changed.
+  - `a6l_sleepmeter.ko` `86d3ec16`: `a6l_sleep/profile`, from the power tracepoints (`suspend_resume`,
+    `device_pm_callback_start/end`, found by name with `for_each_kernel_tracepoint`): per phase and per device
+    callback of 3 ms or more, total, mean, longest, count.
+  - `misc.txt`: `a6l_sleepmeter.ko klog=1 ab_always=74,56,42` (the two RPM test sets are out).
+  - One e-ink minute wake-up in t76 (1.75 s out of suspend): kernel resume 0.40 s (0.35 s of it the rear touch),
+    then 0.12 s until the e-ink daemon starts, DSI bring-up 0.19 s, VCOM 0.12 s, rails on 0.79 s (the REGAL
+    waveform, 848 ms at 20 degrees), suspend 0.02-0.11 s. Expected gain of v25: 0.34 s per wake-up, about
+    0.5 mA on average, and 0.3 s on every screen-on. The larger part is the waveform: a faster mode ("fast", 23
+    frames instead of 39, fewer greys; or A2, 10 frames, black and white) would change how the clock looks:
+    the owner's choice, not done.
+  - `mdss_ahb_clk status stuck at 'on'`: left alone. `system vmin` covers all the suspended time, so the clock
+    is not what holds the current.
+  - To check after the flash (`look-v25-boot.sh` = t78, `t79-sleep-v25.sh`): battery status equal to the
+    charger's; rear and LCD touch work after a wake-up (the owner, by hand: e-ink side touch); the profile; the
+    time out of suspend per minute (v24: median 1,819 ms). If a touchscreen misbehaves: `flash-v25-revert.sh`.
+- **Recharge after t76 (2 Dec 10:39 ->, logged every 10 s): the smaller drain figure is the right one.** After
+  60 minutes 200.9 mAh had gone into the battery by the current and 194 mAh by the charge count (battery SoC
+  92.96 -> 98.08 %, 0.9 % short of the value at the unplug, current tapering from 250 to 165 mA at 4.40 V): the
+  whole recharge will be about 235-245 mAh, against 221 mAh used by the charge count and about 420 mAh by the
+  current sensor and coulomb counter during the run. So at 20 mA of discharge the current reading is about
+  12 mA too high (at 200 mA of charge it agrees with the charge count within 3 %), **the run really took about
+  14-15 mA on average, half of it the e-ink clock's minute wake-ups, and the phone asleep takes about 7-8 mA.**
+  All sleep currents measured since 24 Nov (27 mA on v21, 20 mA on v23/v24) carry this offset; differences
+  between them stand. Final total when the charger says full: `t76-recharge.sh sum`.
 - **t76: 15.6 h unplugged on v24 (1 Dec 19:01 -> 2 Dec 10:37, airplane mode, Wi-Fi off, e-ink clock live).**
   No restart (uptime continuous), 950 suspends, 983 e-ink frames, none failed.
   - **The battery percentage now follows the discharge: 100 -> 94 %**, one step at 20:06, 23:01, 02:02, 04:41,
@@ -575,10 +611,10 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (00) `v24-combined` is on the spare (1 Dec 18:16): the battery percentage follows the discharge
-  (t76); PM660 L19 and L1 are not the drain. Next: which drain figure is right (20 mA by the current sensor,
-  14 mA by the charge count; recharge log `t76-recharge.log`); `mdss_ahb_clk` that does not stop at suspend;
-  the battery status that stays "Not charging" after a replug; take the two RPM test sets out of the rotation.
+- **OPEN.** (00) Flash and judge `v25-combined` (ask first; best once the recharge log has reached "full"):
+  battery status, both touchscreens, the suspend/resume profile, the time awake per e-ink minute. `v24-combined`
+  is on the spare (1 Dec 18:16): the percentage follows the discharge (t76), about 14-15 mA on average of which
+  about 7 mA is the e-ink clock. To decide with the owner: a faster e-ink refresh mode for the minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
