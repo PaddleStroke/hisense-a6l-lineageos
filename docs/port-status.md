@@ -375,7 +375,13 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   12 mA too high (at 200 mA of charge it agrees with the charge count within 3 %), **the run really took about
   14-15 mA on average, half of it the e-ink clock's minute wake-ups, and the phone asleep takes about 7-8 mA.**
   All sleep currents measured since 24 Nov (27 mA on v21, 20 mA on v23/v24) carry this offset; differences
-  between them stand. Final total when the charger says full: `t76-recharge.sh sum`.
+  between them stand.
+  **Final (charger "Full" at 12:05:28, 86 min; `t76-recharge-split.sh`):** 254.2 mAh in by the current, charge
+  count 3,532 -> 3,769 mAh (+237; 12 mAh above the 3,757 of before the run, so 225-241 mAh to get back to the
+  start: 14.4-15.5 mA over the 15.6 h). Then 227 minutes full, plugged, screen on: the current read -9.2 mA
+  throughout (-34.7 mAh) while the charge count moved by 1 mAh: at zero current the reading is about 9 mA on
+  the discharge side. v24 said "Not charging" from the first to the last sample (Android status 4 at 100 %,
+  charger "Full"): the v25 fix.
 - **t76: 15.6 h unplugged on v24 (1 Dec 19:01 -> 2 Dec 10:37, airplane mode, Wi-Fi off, e-ink clock live).**
   No restart (uptime continuous), 950 suspends, 983 e-ink frames, none failed.
   - **The battery percentage now follows the discharge: 100 -> 94 %**, one step at 20:06, 23:01, 02:02, 04:41,
