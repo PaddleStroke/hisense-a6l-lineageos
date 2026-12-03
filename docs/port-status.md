@@ -685,12 +685,46 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
+- **`v26-combined` built and staged, not flashed (3 Dec 21:20; sources `e42c59c`).** Vendor **`be848b5b`** =
+  v25 `f1d55d0b` with two files replaced (audit: 1,517 file records, only these two differ); boot stays `903db5a0`.
+  Kit and `v26-combined-revert` (back to `f1d55d0b`) verified on the laptop; `flash-v26.sh` and
+  `flash-v26-revert.sh` written there.
+  - `bin/a6l_dualux` `d580e0af` (was `677ab061`). New rule in `enforce_backlight()`: on the LCD side with Android
+    asleep (LCD connector DPMS off, read again at that moment) and `bl_power` not 4, the daemon blanks the
+    backlight, says so in logcat and in the kernel log (`LCD backlight on with Android asleep ... blanked (#n)`),
+    and keeps the restore pending for the wake-up; the pending unblank reads DPMS again before writing. This
+    closes the t81 hole after the fact (the unblank at the end of an appearance hold can still land after the
+    composer's blank; it is undone within one loop turn, 250 ms at most, once DPMS is off).
+    Tests: 7 new unit cases in `test_backlight_retry.c` (27 checks) and the 2 Dec sequence in `e2e_appearance.py`
+    (asleep on e-ink, request LCD, wake, acknowledge, DPMS off: backlight must be 4, then 0 at the next wake-up);
+    `run-tests.sh` 15 of 15; the new end-to-end case fails on the daemon as it was (`dualux-tests-v26.sh`).
+  - How it was built: a replay of the user build's four ninja commands (two compiles, link, strip) on the Android
+    tree's unchanged sources gives the installed binary byte for byte (`677ab061`; the tree's dualux sources are
+    the repository's, unlike the e-ink clock's), then the same replay with the new `a6l_dualux.c`
+    (`dualux-cmds.sh`, `dualux-replay.sh`, `build-dualux-v26.sh`). Same size (68,520 bytes), same shared libraries.
+  - `a6l_sleepmeter.ko` `3f9d9972`: the level of the LCD backlight when a suspend is entered is the last column of
+    `history` / `history_all` (0 = off, 65535 = not read), `summary` has `backlight ... suspends_entered_lit=`,
+    the report prints the device's raw state, the kernel log gets `suspending with the LCD backlight on`. Read
+    only (new kernel symbols used: `backlight_device_get_by_name`, `put_device`; no module dependency). The
+    profiler restarts an entry whose end never came (`restarted=` in the header): the 5,101 s `sync_filesystems`
+    sample of t80 was a suspend given up during the sync, paired with the end of the next sync 85 minutes later.
+  - **The meter's 31 ms in early resume is not overhead**: it is `ab_settle_ms` = 25 ms waited after gpio74,
+    gpio56 and gpio42 are driven high again (the device tree gives the two e-ink supplies a 20 ms start-up delay,
+    and the rear touch and the e-ink PMIC sit behind them), plus the rounding of `msleep()` at HZ=250. v26 only
+    removes the rounding (`usleep_range`, 25 ms). Removing the wait itself needs the e-ink supplies switched by
+    their user (`a6l_epdd`) instead of being on whenever the phone is awake: a later change, about 0.1 mA.
+  - Recharge after t80 (final): 481.7 mAh in by the current in 99 min, charge count 3,326 -> 3,773 mAh, status
+    `Full` at the end. So the run started at 3,586 of 3,773 mAh: the "100 %" of its start was 95 %.
+  - To check after the flash: both touchscreens and the switch by hand; the 2 Dec sequence several times (asleep
+    on the e-ink side, power, power again within a second), then `summary` (`suspends_entered_lit` must stay 0)
+    and the kernel log for the daemon's line; a night unplugged; `pm660-charger/current_max` right after the boot
+    (the cable will be in: the drain-while-plugged case).
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
-  21.3 h without restart, 14.7 mA average. Next image (v26, ask first): the backlight rule in `a6l_dualux`
-  (the lit black LCD), the profiler's unmatched start, a lighter sleep meter resume (31 ms), the backlight
-  state in the meter's report. To look at: the battery draining while plugged after a boot with the cable in
-  (and the false "100 %" it gives), `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop
-  port. To decide with the owner: a faster e-ink refresh mode for the minute updates.
+  21.3 h without restart, 14.7 mA average. `v26-combined` is staged (ask before flashing): the backlight rule
+  in `a6l_dualux`, the backlight in the meter's history, the profiler's unmatched start. To look at: the
+  battery draining while plugged after a boot with the cable in (and the false "100 %" it gives),
+  `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
+  the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
