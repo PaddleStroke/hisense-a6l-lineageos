@@ -340,6 +340,44 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - LCD touch (`edt_ft5x06 1-0038`) failed its first probe again at this boot (9.2 s) and probed 0.6 s later: 2 of
     2 v23 boots, 0 of the 9 earlier first boots kept, same kernel. Both boots had the `pclk0_clk_src` warnings
     just before (so did three earlier boots without the failure). Touch works afterwards.
+- **t80: 21.3 h unplugged on v25 (2 Dec 20:54:17 -> 3 Dec 18:12:40, airplane mode, e-ink clock live); t81: the
+  lit black LCD explained.**
+  - No restart (uptime continuous, 83,234 s); 1,324 suspends; `system vmin` 1,401 times, 75,275 s.
+  - **Charging status: fixed.** At the replug: battery "Charging", charger "Charging", Android status 2.
+  - **Drain: 14.7 mA average by the charge count** (3,586 -> 3,272 mAh in 21.31 h; v24 in t76: 14.2 mA). Current
+    in suspend 20.6 mA by the sensor (v24: 20.1; same offset). **No measurable gain from v25**: the expected
+    0.5 mA is below what a charge count in steps of 1 % can show, and the run includes the two minutes with the
+    backlight on. Percentage 100 -> 91 in nine steps, Android saw each.
+  - Time out of suspend per e-ink minute: p10 1,406, **median 1,495**, p90 1,653 ms (v24 in t76: 1,819). The
+    1,287 ms of the plugged test was at 31 degrees; at 18-21 degrees the waveform takes 848 ms instead of 742.
+  - Profile over 1,383 cycles: `sync_filesystems` about 113 ms per suspend (one sample of 5,101 s is a fault of
+    the profiler: a start with no end, the 84 minutes awake before the unplug; to fix), sleep meter resume 31 ms,
+    device suspend 21 ms, device resume 21 ms.
+  - **The lit black LCD (2 Dec 20:54:22 -> 20:56:24): the backlight stayed on while Android and the kernel had
+    the LCD off.** The four suspends of that period took 64-65 mA instead of 20 (meter history); Android's log
+    shows the same screen-off sequence as the next one, which went well. What preceded it: e-ink key presses
+    (20:53:46-59, phone asleep on the e-ink side), unplug 20:54:17, power key 20:54:21.3 (wake-up + switch back
+    to the LCD, so the appearance change runs: `configuration_changed` and activity restarts are in that window
+    only), power key again 1.1 s later. **Cause, from the code (`a6l_dualux.c` `enforce_backlight`, composer
+    patches 0002/0003), not reproduced:** during the appearance change the daemon holds the backlight off
+    (`bl_power` 4) and unblanks it itself when the change is done, if "Android is awake". Awake is read from the
+    LCD connector's DPMS, which stays "On" for the 0.3-0.5 s between Android's decision to sleep and the end of
+    the composer's power-off; the composer has already blanked and will not do it again. An unblank that falls
+    in that window lights the backlight (at the stored 21 %) on a panel that is going off, and nothing blanks it
+    until the next wake-up. Pressing power a second time one second after waking on the sleeping e-ink side
+    hits that window, because the appearance change takes about a second. Old code (September), not v25.
+    **Fix to make:** in the daemon, Android asleep on the LCD side with `bl_power` not 4 = blank it and log it.
+  - One isolated suspend at 111 mA (2 Dec 23:20:32, 30.7 s, no Android event): not explained.
+  - **Plugged but draining after a boot with the cable in (old, also on v24):** between the v25 boot and the
+    unplug (19:07 -> 20:54, awake 84 minutes with stay-awake) the battery lost 171 mAh (3,757 -> 3,586) while
+    the charger said "Full" and the type was SDP; the current read -80 to -200 mA. The v24 boot shows the same
+    current (-155 mA). After a real plug-in the USB port carries the phone (-9 mA, 2 Dec 12:05-15:51). Probably
+    the input current limit left at its boot value: to read at the next reboot (`current_max`). Consequence:
+    **the "100 %" of this run was a battery really at about 94 %** (the full reference follows the battery
+    while the charger says "Full"), so the percentages of t80 are about 6 % optimistic at the top.
+  - At the replug the charger reports the laptop port as DCP and takes 0.9-1.0 A (`current_max` 1.05-1.125 A,
+    VBUS 4.7 V); on 2 Dec the recharge on the same laptop ran at 250 mA. Not looked into.
+  - Recharge log started 18:16 (`t80-recharge.sh`).
 - **`v25-combined` FLASHED on the spare (2 Dec 19:05, boot 19:06:48) and judged plugged (t78, t79).**
   - Flash: launcher 0, `FLASH_OK`, booted, no module load problem; first-boot warnings 3 -> 1 (the one left is
     `mdp_clk_src: rcg didn't update its configuration` at display start, already there on v24).
@@ -647,11 +685,12 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     3 minutes of silence (the ADSP has slept in between: the case that failed on 26 Nov), a voice recording, and
     a wired headset if one is at hand (internal codec after an ADSP sleep; the spare's earpiece is broken). Calls
     cannot be tried on the spare (no SIM). If the sound is lost: `flash-v20-revert.sh`.
-- **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06): status "Full" right, wake-up 0.5 s shorter, no
-  restart in 21 plugged sleeps. Next: both touchscreens by hand (the owner), unplugged run t80 (drain against
-  the 14-15 mA of v24, status "Charging" at the replug), then lighten the sleep meter's resume (31 ms) and look
-  at `sync_filesystems` (81 ms per suspend). To decide with the owner: a faster e-ink refresh mode for the
-  minute updates.
+- **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
+  21.3 h without restart, 14.7 mA average. Next image (v26, ask first): the backlight rule in `a6l_dualux`
+  (the lit black LCD), the profiler's unmatched start, a lighter sleep meter resume (31 ms), the backlight
+  state in the meter's report. To look at: the battery draining while plugged after a boot with the cable in
+  (and the false "100 %" it gives), `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop
+  port. To decide with the owner: a faster e-ink refresh mode for the minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,
   about 20 mA asleep with the e-ink clock paused). Still to judge: the current with the e-ink clock live (to tell
   the pins from the pause); the 660 s wake-up. Keeping memory across a crash does not work (warm reset on one or
