@@ -9,7 +9,7 @@ def put(path,v):path.parent.mkdir(parents=True,exist_ok=True);path.write_text(st
 def get(path):return path.read_text().strip() if path.exists() else ''
 def prop(k):return get(p/k)
 for path,v in [(b/'max_brightness',4095),(b/'brightness',4095),(b/'bl_power',0),(b/'scale','linear'),(f/'max_brightness',255),(f/'brightness',0),(d/'modes','1080x2340'),(d/'dpms','On'),(p/'sys.a6l.dualux.theme_sync',1)]:put(path,v)
-log=(w/'daemon.log').open('w');proc=subprocess.Popen([sys.argv[2],'--sysroot',str(r),'--prop-dir',str(p),'--key-dev','none','--power-dev','none','--front-dev','none','--fake-uinput',str(w/'keys'),'--exit-after','20'],stdout=log,stderr=subprocess.STDOUT)
+log=(w/'daemon.log').open('w');proc=subprocess.Popen([sys.argv[2],'--sysroot',str(r),'--prop-dir',str(p),'--key-dev','none','--power-dev','none','--front-dev','none','--fake-uinput',str(w/'keys'),'--exit-after','30'],stdout=log,stderr=subprocess.STDOUT)
 checks=0
 def check(c,msg):
  global checks
@@ -57,6 +57,20 @@ try:
  check(prop('vendor.dualux.prepare')==g,'prepare begun asleep: deadline restarted at wake-up, no fail-open 3 s after the request')
  put(p/'sys.a6l.dualux.ready',g);wait(lambda:prop('vendor.dualux.prepare')=='')
  check(get(b/'bl_power')=='0','app acknowledgement after the wake-up lights the LCD normally')
+ # sleep-wake v26 (t81, 2 Dec 2026): asleep on the e-ink, power key (wake-up + back to the LCD, lights held), then a
+ # second power key a second later: the composer blanks (bl_power is already 4) and DPMS stays "On" for 0.3-0.5 s more;
+ # the app's acknowledgement lands in that gap and the daemon unblanks. Once DPMS is off the backlight must be off.
+ put(p/'sys.a6l.dualux.req','7 eink');wait(lambda:prop('vendor.dualux.prepare').endswith(' eink'));h=prop('vendor.dualux.prepare')
+ put(p/'sys.a6l.dualux.ready',h);put(p/'vendor.eink.ready',h);wait(lambda:prop('vendor.dualux.prepare')=='')
+ put(d/'dpms','Off');wait(lambda:prop('vendor.dualux.state')=='eink-asleep')
+ put(p/'sys.a6l.dualux.req','8 lcd');wait(lambda:prop('vendor.dualux.prepare').endswith(' lcd'));k=prop('vendor.dualux.prepare')
+ put(d/'dpms','On');time.sleep(.3);check(get(b/'bl_power')=='4','woken on the LCD: lights held until the app is ready')
+ put(p/'sys.a6l.dualux.ready',k);wait(lambda:get(b/'bl_power')=='0')            # the unblank that lost the race
+ put(d/'dpms','Off');wait(lambda:get(b/'bl_power')=='4',1)
+ log.flush();check('was on with Android asleep' in get(w/'daemon.log'),'asleep on the LCD: a backlight left on is blanked, and logged')
+ time.sleep(.6);check(get(b/'bl_power')=='4','and stays blanked while asleep')
+ put(d/'dpms','On');wait(lambda:get(b/'bl_power')=='0',1)
+ check(get(f/'brightness')=='0','next wake-up: LCD lit again by the pending restore')
  print('APPEARANCE_E2E PASS',checks)
 finally:
  proc.terminate();proc.wait(timeout=3);log.close()

@@ -49,6 +49,10 @@
  *   a6l_sleep/pstore_raw  those record zones, raw (compressed dumps: decode on the PC)
  *   a6l_sleep/kmsg        the tail of the kernel log, only when loaded with klog=1 (diagnostic images)
  *   a6l_sleep/profile     (2 Dec 2026) time spent in each suspend/resume phase and in the slow device callbacks
+ * LCD backlight (3 Dec 2026): on 2 Dec the LCD stayed lit and black through four suspends (65 mA instead of 20) and
+ * only the current showed it. The level of the backlight when a suspend is entered is now the last column of
+ * `history` (0 = off, 65535 = not read), `summary` counts the suspends entered with it on, the report prints the
+ * device's raw state and the kernel log gets a line each time. Read only: the dual-screen daemon is what blanks it.
  * On a kernel panic the PMICs are switched to a warm reset (panic_warm, default on; both of them since 29 Nov,
  * warm_both) so that the dump ramoops writes survives; `adb reboot a6lwarm` does the same warm reset on purpose, to
  * test it attended. The marker also holds where in a suspend the boot was (step) and its suspend count.
@@ -56,6 +60,7 @@
  * Usage: toggle one thing (airplane mode, Wi-Fi, the e-ink clock, a boot image without pd_ignore_unused, ...), let
  * the phone sleep for a minute, wake it and read `history`.
  */
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -187,6 +192,7 @@ struct sm_sample {
 	u8 cut;			/* pins actually driven low for this suspend */
 	u8 cap;			/* battery percentage as the gauge reports it at resume (255 = not read) */
 	u16 mah;		/* the gauge's charge counter at resume, mAh (65535 = not read) */
+	u16 bl;			/* LCD backlight level when the suspend was entered (0 = off, 65535 = not read) */
 };
 
 static DEFINE_MUTEX(sm_lock);
@@ -912,8 +918,11 @@ static void sm_ab_leave(void)
 		}
 	if (!(sm_ab_phase && sm_ab_cut) && !sm_al_cut)
 		return;
-	if (ab_settle_ms)
-		msleep(min(ab_settle_ms, 200U));
+	if (ab_settle_ms) {	/* the wait asked for, not that plus a timer tick or two (msleep(25): 28 to 32 ms at HZ=250) */
+		unsigned int us = min(ab_settle_ms, 200U) * 1000;
+
+		usleep_range(us, us + 500);
+	}
 }
 
 /* ---------------- RPM sleep statistics: does the SoC itself ever reach its low-power states? ---------------- */
@@ -1009,6 +1018,40 @@ static void sm_report_wakeups(struct seq_buf *s)
 	wakeup_sources_read_unlock(idx);
 }
 
+/* ---------------- LCD backlight: is it on when a suspend is entered? (read only) ---------------- */
+
+static char *lcd_backlight = "backlight";
+module_param(lcd_backlight, charp, 0444);
+MODULE_PARM_DESC(lcd_backlight, "name of the LCD backlight device whose level is recorded at each suspend, empty = none");
+
+static struct backlight_device *sm_bl;
+static u32 sm_lit_suspends;
+static int sm_bl_suspend = -1;
+
+/* The level a suspend is entered with: 0 when off or blanked, -1 when there is no such device (yet). */
+static int sm_bl_level(void)
+{
+	if (!lcd_backlight[0])
+		return -1;
+	if (!sm_bl)
+		sm_bl = backlight_device_get_by_name(lcd_backlight);
+	return sm_bl ? backlight_get_brightness(sm_bl) : -1;
+}
+
+static void sm_report_backlight(struct seq_buf *s)
+{
+	int level = sm_bl_level();
+
+	seq_buf_printf(s, "[LCD backlight %s]\n", lcd_backlight);
+	if (level < 0) {
+		seq_buf_puts(s, "  (no such backlight device)\n");
+		return;
+	}
+	seq_buf_printf(s, "  level=%d (brightness=%d of %d, power=%d, state=0x%x) %s; suspends entered with it on: %u\n", level,
+		       sm_bl->props.brightness, sm_bl->props.max_brightness, sm_bl->props.power, sm_bl->props.state,
+		       level ? "ON" : "off", sm_lit_suspends);
+}
+
 static void sm_take_report(void)
 {
 	struct seq_buf s;
@@ -1032,6 +1075,7 @@ static void sm_take_report(void)
 	sm_report_regulators(&s);
 	sm_report_gpios(&s);
 	sm_report_lcd_bias(&s);
+	sm_report_backlight(&s);
 	sm_report_rpm(&s);
 	sm_report_wakeups(&s);
 	if (seq_buf_has_overflowed(&s))
@@ -1087,7 +1131,7 @@ struct sm_prof_row {
 static DEFINE_RAW_SPINLOCK(sm_prof_lock);
 static struct sm_prof_open sm_prof_open[SM_PROF_OPEN];
 static struct sm_prof_row sm_prof_rows[SM_PROF_ROWS];
-static u32 sm_prof_nrows, sm_prof_lost_open, sm_prof_lost_rows, sm_prof_cycles;
+static u32 sm_prof_nrows, sm_prof_lost_open, sm_prof_lost_rows, sm_prof_cycles, sm_prof_restarted;
 static struct tracepoint *sm_tp_dev_start, *sm_tp_dev_end, *sm_tp_phase;
 static bool sm_prof_on;
 
@@ -1098,6 +1142,21 @@ static void sm_prof_begin(const struct device *dev, const char *label, int event
 	unsigned int i;
 
 	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	/*
+	 * A start without its end: run t80 gave one "sync_filesystems" of 5,101 s. A suspend given up while syncing
+	 * leaves the phase open and, as it never reached the notifiers, nothing dropped it; the end of the next sync
+	 * 85 minutes later was paired with it. The same thing started again restarts its entry instead.
+	 */
+	for (i = 0; i < SM_PROF_OPEN; i++) {
+		if (!sm_prof_open[i].used || sm_prof_open[i].dev != dev || (!dev && strcmp(sm_prof_open[i].label, label)))
+			continue;
+		sm_prof_open[i].label = label;
+		sm_prof_open[i].event = event;
+		sm_prof_open[i].t0 = now;
+		sm_prof_restarted++;
+		raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+		return;
+	}
 	for (i = 0; i < SM_PROF_OPEN; i++) {
 		if (sm_prof_open[i].used)
 			continue;
@@ -1250,7 +1309,7 @@ static int sm_prof_cmp(const void *a, const void *b)
 static ssize_t profile_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct sm_prof_row *rows;
-	u32 n, cycles, lost_open, lost_rows;
+	u32 n, cycles, lost_open, lost_rows, restarted;
 	unsigned long flags;
 	unsigned int i;
 	ssize_t len;
@@ -1266,11 +1325,12 @@ static ssize_t profile_show(struct device *dev, struct device_attribute *attr, c
 	cycles = sm_prof_cycles;
 	lost_open = sm_prof_lost_open;
 	lost_rows = sm_prof_lost_rows;
+	restarted = sm_prof_restarted;
 	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
 	sort(rows, n, sizeof(*rows), sm_prof_cmp, NULL);
-	len = sysfs_emit(buf, "suspend cycles=%u rows=%u lost_open=%u lost_rows=%u prof_min_us=%u\n"
+	len = sysfs_emit(buf, "suspend cycles=%u rows=%u lost_open=%u lost_rows=%u restarted=%u prof_min_us=%u\n"
 			 "total_ms mean_us max_us calls event kind name (event 0x2 suspend, 0x10 resume; largest total first)\n",
-			 cycles, n, lost_open, lost_rows, prof_min_us);
+			 cycles, n, lost_open, lost_rows, restarted, prof_min_us);
 	for (i = 0; i < n && len < PAGE_SIZE - 120; i++)
 		len += sysfs_emit_at(buf, len, "%llu %llu %llu %u 0x%x %s | %s\n", div_u64(rows[i].total_ns, 1000000),
 				     div_u64(div_u64(rows[i].total_ns, rows[i].calls), 1000),
@@ -1300,6 +1360,12 @@ static int sm_suspend_late(struct device *dev)
 
 	mutex_lock(&sm_lock);
 	sm_ua_before = sm_read(POWER_SUPPLY_PROP_CURRENT_NOW, &ua) ? 0 : ua;
+	sm_bl_suspend = sm_bl_level();
+	if (sm_bl_suspend > 0) {
+		sm_lit_suspends++;
+		pr_warn("a6l_sleepmeter: suspending with the LCD backlight on (level %d, power %d, #%u)\n", sm_bl_suspend,
+			sm_bl->props.power, sm_lit_suspends);
+	}
 	sm_mark_step(SM_STEP_CUTTING);
 	sm_ab_enter();
 	sm_mark_step(SM_STEP_ASLEEP);
@@ -1349,6 +1415,7 @@ static int sm_resume_early(struct device *dev)
 	e->cut = sm_ab_cut;
 	e->cap = clamp(cap, 0, 255);
 	e->mah = uah < 0 ? 65535 : min(uah / 1000, 65534);
+	e->bl = sm_bl_suspend < 0 ? 65535 : min(sm_bl_suspend, 65534);
 
 	if (ms >= READ_ONCE(min_ms)) {
 		sm_ph_n[sm_ab_phase]++;
@@ -1694,6 +1761,8 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 			n += sysfs_emit_at(buf, n, "%s%u%s", i ? "," : "", sm_al.pin[i], sm_al.desc[i] ? "" : "(none)");
 		n += sysfs_emit_at(buf, n, "\n");
 	}
+	n += sysfs_emit_at(buf, n, "backlight %s suspends_entered_lit=%u last=%d\n", sm_bl ? lcd_backlight : "(none)",
+			   sm_lit_suspends, sm_bl_suspend);
 	mutex_unlock(&sm_lock);
 	return n;
 }
@@ -1705,13 +1774,13 @@ static ssize_t history_show(struct device *dev, struct device_attribute *attr, c
 	ssize_t n;
 
 	mutex_lock(&sm_lock);
-	n = sysfs_emit(buf, "utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah (newest first; newest %u of %u, all in history_all)\n",
+	n = sysfs_emit(buf, "utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah backlight (newest first; newest %u of %u, all in history_all)\n",
 		       min(sm_count, (unsigned int)SM_HISTORY_PAGE), sm_count);
 	for (i = 0; i < sm_count && i < SM_HISTORY_PAGE; i++) {
 		const struct sm_sample *e = &sm_hist[(sm_head + SM_HISTORY - 1 - i) % SM_HISTORY];
 
-		n += sysfs_emit_at(buf, n, "%lld %u %d %d %d %u %u %u %u\n", e->wall, e->dur_ms, e->ua, e->uv, e->ua_before,
-				   e->phase, e->cut, e->cap, e->mah);
+		n += sysfs_emit_at(buf, n, "%lld %u %d %d %d %u %u %u %u %u\n", e->wall, e->dur_ms, e->ua, e->uv, e->ua_before,
+				   e->phase, e->cut, e->cap, e->mah, e->bl);
 	}
 	mutex_unlock(&sm_lock);
 	return n;
@@ -1738,13 +1807,13 @@ static ssize_t history_all_read(struct file *file, struct kobject *kobj, const s
 	}
 	if (!off) {
 		sm_hall_len = scnprintf(sm_hall, SM_HALL_SIZE,
-					"utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah (newest first, %u entries)\n",
+					"utc_s suspended_ms ua_in_suspend uv ua_before_suspend phase pins_cut capacity charge_mah backlight (newest first, %u entries)\n",
 					sm_count);
 		for (i = 0; i < sm_count; i++) {
 			const struct sm_sample *e = &sm_hist[(sm_head + SM_HISTORY - 1 - i) % SM_HISTORY];
 
-			sm_hall_len += scnprintf(sm_hall + sm_hall_len, SM_HALL_SIZE - sm_hall_len, "%lld %u %d %d %d %u %u %u %u\n",
-						 e->wall, e->dur_ms, e->ua, e->uv, e->ua_before, e->phase, e->cut, e->cap, e->mah);
+			sm_hall_len += scnprintf(sm_hall + sm_hall_len, SM_HALL_SIZE - sm_hall_len, "%lld %u %d %d %d %u %u %u %u %u\n",
+						 e->wall, e->dur_ms, e->ua, e->uv, e->ua_before, e->phase, e->cut, e->cap, e->mah, e->bl);
 		}
 	}
 	n = memory_read_from_buffer(buf, count, &off, sm_hall, sm_hall_len);
@@ -1856,6 +1925,9 @@ static void __exit sm_exit(void)
 	if (sm_psy)
 		power_supply_put(sm_psy);
 	sm_psy = NULL;
+	if (sm_bl)
+		put_device(&sm_bl->dev);
+	sm_bl = NULL;
 	kvfree(sm_report);
 	sm_report = NULL;
 	kvfree(sm_hall);

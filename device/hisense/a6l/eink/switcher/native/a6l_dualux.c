@@ -259,13 +259,28 @@ static void enforce_backlight(void) {
     if (!lcd_bl[0]) return;
     char p[700]; snprintf(p, sizeof p, "%s/bl_power", lcd_bl); int pw = rd_int(p, -1);
     if (dx_lcd_blank(&S)) { if (pw != 4) { if (!wr_int(p, 4)) { if (!blanked_by_us) LOG("LCD backlight blanked (bl_power 4)"); else LOG("LCD backlight re-blanked (composer turned it on at wake-up)"); blanked_by_us = 1; } } }
-    else if (blanked_by_us) {	/* back to the LCD: unblank only when Android is awake (asleep = the composer owns bl_power) */
+    else {	/* back to the LCD: unblank only when Android is awake (asleep = the composer owns bl_power) */
         /* r5 review fix F50 (29 Sep 2026): the restore stays PENDING until it is known to be done - a failed or unverified
          * write (or an unreadable node) is retried on the next loop iteration (<= 250 ms) instead of being forgotten;
          * while Android is asleep it waits (never overrides a deliberate Android blank) and runs once Android is awake.
          * Logging is bounded (first failure, then every 64th); a node that stays unreadable is re-discovered. */
         static unsigned unblank_fail;
-        if (!S.awake) return;
+        /* sleep-wake v26 (3 Dec 2026, t81): Android asleep (LCD DPMS off) with the backlight on is never wanted. The
+         * unblank below can land just after the composer's own blank when a sleep follows a switch back to the LCD
+         * within about a second (DPMS still reads "On" for 0.3-0.5 s after the composer blanked): the LCD then stayed
+         * lit and black through every suspend (65 mA) until the next wake-up. Whoever lit it: blank it, say so (also in
+         * the kernel log), and keep the restore pending for the wake-up in case the composer believes the backlight is
+         * already on. S.awake is this iteration's sample, so DPMS is read again: at a wake-up the composer turns DPMS
+         * on first and unblanks second, and that unblank must stand. */
+        static unsigned asleep_lit, asleep_fail;
+        if (!S.awake && pw >= 0 && pw != 4 && !read_awake()) {
+            if (!wr_int(p, 4)) { blanked_by_us = 1; asleep_fail = 0; ++asleep_lit;
+                LOG("WARN LCD backlight was on with Android asleep (bl_power %d): blanked (#%u)", pw, asleep_lit);
+                kmark("LCD backlight on with Android asleep (bl_power %d): blanked (#%u)", pw, asleep_lit); }
+            else if (!(asleep_fail++ & 63)) LOG("WARN LCD backlight is on with Android asleep (bl_power %d) and blanking failed (%s)", pw, strerror(errno));
+            return; }
+        if (!blanked_by_us) return;
+        if (!S.awake || !read_awake()) return;	/* v26: not on a sample that a sleep has overtaken */
         if (pw < 0) {
             if (!(unblank_fail++ & 63)) { LOG("WARN LCD bl_power unreadable (%s): unblank pending, re-discovering the backlight", p); find_lcd_backlight(); }
             return; }
