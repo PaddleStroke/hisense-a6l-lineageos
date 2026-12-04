@@ -6,9 +6,17 @@ qcom-vadc-common.ko
 qcom-spmi-adc5.ko
 # fuel gauge (read-only telemetry for the health HAL; DT node from a6l-charger-v75)
 pmi8998_fg.ko
-# sleep-current diagnostic (24 Nov 2026, kernel/sleepmeter): read-only; publishes
-# /sys/class/power_supply/qcom-battery/a6l_sleep/{summary,history,report}. Remove the line to drop it.
-a6l_sleepmeter.ko
+# sleep meter (24 Nov 2026, kernel/sleepmeter): publishes /sys/class/power_supply/qcom-battery/a6l_sleep/{summary,
+# history,report,stalls,...}. Since 29 Nov it also carries a fix, so the line is NOT optional any more:
+#   ab_always=74,56,42  pin-controller pins 74 (LCD supply enable), 56 and 42 (e-ink level shifter and power) are driven
+#                       low in every suspend and high again, in reverse order, in early resume: 1.6 + 1.9 mA of the
+#                       sleep current (t60), and the backlight was off at all 681 sleeps of the first v26 night. This
+#                       belongs in the panel and e-ink drivers and the device tree one day; until then it is here.
+#   klog=1              the kernel log's tail in a6l_sleep/kmsg, readable from adb shell without root: how a user build
+#                       is debugged while sleep faults are open (20 s stalls entering suspend, the 29 Nov freeze).
+#                       To drop once they are closed.
+# Not here on purpose: stall_test=1 (test images only: a self-test stall recorded at the first suspend of each boot).
+a6l_sleepmeter.ko klog=1 ab_always=74,56,42
 # vibrator (misc2, 25 Sep 2026): the motor is on TLMM GPIO79 like stock timed-gpio (the PM660 haptics block is NOT wired to
 # it; stock has no qpnp-haptic driver). a6l_gpio_vib = LED class device "vibrator" (r5 review fix F49: what VibratorOL's
 # LedVibratorDevice drives; its FF name filter rejects our input device) + input FF device "a6l_gpio_vibrator" (a6l_vib

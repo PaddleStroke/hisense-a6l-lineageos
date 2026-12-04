@@ -824,9 +824,18 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     adapter gets one detection, not two, then 9 V; no cable; `boot_apsd=0`), and the register trace with Quick
     Charge off is unchanged. Module built against the installed kernel without warnings, symbols and CRCs
     match (`trial-smbx-boot-apsd.sh`). ROM static test: 6 new checks pass (its 14 bootlog failures are the same
-    at the previous commit). Not tested on the phone: needs a vendor image (v28) with the module, `init.qcom.rc`
-    and `a6l-modules.sh`; to check there, a boot on the laptop port must log `the port is CDP, input limit
-    1500000 uA` and adb must come up as before.
+    at the previous commit). Not tested on the phone yet.
+  - **`v28-combined`, built and staged 4 Dec, NOT flashed** (kits `v28-combined` and `v28-combined-revert`, the
+    revert goes back to v27 `45adf437`; verified on the laptop). Vendor `f3080e8f` = v27 with three files
+    changed among 1,517: `lib/modules/qcom_smbx.ko` `53464a8f` (built from `133ea63`, no new warning, symbols and
+    CRCs match the installed kernel), `etc/init/hw/init.qcom.rc` `bde625e0` (+14 lines) and `bin/a6l-modules.sh`
+    `62a91a16` (+10 lines). The two scripts in the image are an older, release-transformed variant of the
+    repository's, so only the lines of the charger change were carried onto them (`repack-vendor-v28.py`; the
+    new service has no `seclabel`, like the other module services of that image). Boot, dtbo and system
+    unchanged. To check after the flash, at a boot on the laptop port (`look-v28-boot.sh`, t88): `A6L_CHG boot:
+    cable in, USB data not started: APSD run again (found at boot: ... SDP)`, then `the port is CDP, input limit
+    1500000 uA`; `usb_type` `[CDP]`, `current_max` 1500000; adb up as before; no SELinux denial for the new
+    service; the misc group still ends with `done`.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -837,15 +846,53 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   `tools/build-rom-v2-dt.sh`; the meter's parameters `klog=1 ab_always=74,56,42` (about 3.5 mA), only in the
   test images' `misc.txt`. The repository's e-ink clock (24 h rule) is newer than the one on the spare and
   untested there. So a release built today would sleep at about 100 mA, not 14: to wire in before any release.
+- **Wired, 4 Dec: a full build is now the build that sleeps.** What was only in the working folder is in the
+  tracked tools:
+  - Device tree: `tools/build-rom-v2-dt.sh` merges `a6l-psci-osi-domains`, `a6l-mpm-system-sleep` and
+    `a6l-sleep-xo-consumers`, in that order, when `A6L_INSTALLED_KERNEL_VARIANT=mpm`, and pins the result to the
+    DTB of boot `903db5a0` (`87a7ef9a`); without the variable it still gives `db567625`.
+  - Kernel: `tools/rom-v2-pipeline.sh` sets that variable to `mpm` for `A6L_KERNEL=installed` (empty = the old
+    kernel and DTB) and keeps it in the prep record; it selects Image `662f91f1` in `tools/Prepare-RomV2Boot.py`
+    and in `tools/release/stage-release-prebuilts.sh` (recovery kernel). Both refuse a sleep DTB with another
+    kernel, and the mpm kernel with a DTB without the overlays.
+  - Release: `tools/release/build-release.sh` asks for the variant, checks that Image `662f91f1` is there, ships
+    boot `903db5a0` in the OTA and the images (before: `ed338859`) and pins the recovery's kernel blob to
+    `7dbeed3a` (the kernel blob of `903db5a0`; before `acc24a2e`).
+  - Module list: tracked `rom/modules/misc.txt` now has `a6l_sleepmeter.ko klog=1 ab_always=74,56,42`.
+    `stall_test=1` stays in test images only. `klog=1` publishes the kernel log's tail to adb shell without
+    root: wanted while the sleep faults are open, to drop afterwards.
+  - **A fault found on the way:** the pipeline's check at the end of a build compared the built modules with
+    the installed set except a list of 8 deliberate rebuilds written in the script; the module build rebuilds 17
+    since November (qrtr, the two codec modules, the sound card, the fuel gauge, gt9769, the three venus
+    modules, the meter). A full build would have been refused there, after hours of compiling. The list is now
+    read from the stage's own `INSTALLED-SET PASS` record.
+  - Checked without a full build (`verify-wire-full-build.sh`, `verify-wire-entry.sh`, scratch directory only):
+    the tracked DT build gives `87a7ef9a` byte for byte; the boot tool on it gives boot `903db5a0` byte for byte
+    (the image on the spare); without the variable the old boot `ed338859` is still reproduced; the four
+    mismatched pairs are refused; module staging as a dry run passes (135 modules, 17 rebuilt) and the pipeline's
+    module check passes with the stage's list and fails with the old one; the release prebuilts give
+    `7dbeed3a`; the SELinux prep handles the new charger service like the others (same text as in the v28
+    image); `build-release.sh check` passes. Static test: 11 new checks pass, the same 14 bootlog failures as
+    before. Vendor v28 against the repository (`audit-v28-vs-repo.py`): the only thing in the image that a full
+    build would not put there is `stall_test=1`; all 17 modules that differ from the installed set are rebuilt
+    from tracked sources.
+  - Not covered by this: no full build has run (several hours; `build-release.sh` has still never run past
+    `check`), and the Image `662f91f1` is an input pinned by hash, not rebuilt (its link is not byte-
+    reproducible; it lives in WSL under `/home/a6l/sleep-wake-20261124/kernel-mpm/result` and inside boot
+    `903db5a0`). A full build also brings what the repository has and the spare does not run yet: the newer
+    `init.qcom.rc` and `a6l-modules.sh`, the `/cache` mount for OTA, camera autofocus feature, the e-ink
+    clock's 24 h rule.
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
   21.3 h without restart, 14.7 mA average. `v26-combined` is on the spare since 3 Dec 21:51 (t82-t84): no
   suspend entered with the backlight on in 10.7 h, 13.4 mA average. **First: the 20 s stalls entering suspend
   that restart the dual-screen daemon (new with v26), and the battery SoC going down while charging (4 Dec).**
   For the stalls: `v27-combined` is on the spare since 4 Dec 09:42 (the meter keeps the kernel's list of tasks
   that refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze): after the next night,
-  read `summary` and `stalls`, and the daemon's `main loop away` lines. Next image (v28): the charger fix
-  for a boot with the cable in (written and built 4 Dec, see above). Before any release: wire the new
-  kernel, the sleep overlays and the meter's parameters into the tracked build (audit above). To look at:
+  read `summary` and `stalls`, and the daemon's `main loop away` lines. `v28-combined` (the charger fix
+  for a boot with the cable in) is built and staged since 4 Dec and waits for the go to flash; then t88
+  (`look-v28-boot.sh`), the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged. The new
+  kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
+  first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
   the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,

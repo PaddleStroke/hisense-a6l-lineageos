@@ -145,6 +145,18 @@ def main():
     base = out / 'rom-v2.dtb'; shutil.copyfile(V75_DTB, base)
     assert run('fdtget', base, '/chosen', 'hisense,a6l-image').strip() == b'rom-v2'
     assert run('fdtget', base, '/chosen', 'hisense,a6l-controls').strip() == b'v71'
+    # sleep (4 Dec 2026): the DTB with the sleep overlays (tools/build-rom-v2-dt.sh, A6L_INSTALLED_KERNEL_VARIANT=mpm) and
+    # the kernel with the MPM wake-up controller built in go together. The overlays on another kernel name an interrupt
+    # controller that kernel has no driver for; the mpm kernel without them boots but sleeps at about 100 mA.
+    mpm_dt = subprocess.run(['fdtget', str(base), '/interrupt-controller-mpm', 'compatible'],
+                            capture_output=True).stdout.strip() == b'qcom,mpm'
+    mpm_kernel = A6L_KERNEL == 'installed' and os.environ.get('A6L_INSTALLED_KERNEL_VARIANT', '') == 'mpm'
+    if mpm_dt and not mpm_kernel:
+        raise SystemExit('ROM_V2_BOOT_REFUSED: the DTB has the sleep overlays (MPM wake-up controller) but the kernel is '
+                         'not A6L_KERNEL=installed A6L_INSTALLED_KERNEL_VARIANT=mpm')
+    if mpm_kernel and not mpm_dt and os.environ.get('A6L_DT_NO_SLEEP') != '1':
+        raise SystemExit('ROM_V2_BOOT_REFUSED: the mpm kernel with a DTB without the sleep overlays (build the DTB with '
+                         'A6L_INSTALLED_KERNEL_VARIANT=mpm; A6L_DT_NO_SLEEP=1 for a deliberate A/B image)')
     # --- ramdisk --------------------------------------------------------------------------------------------------
     init = PROD / 'ramdisk/init'
     info = run('file', '-L', init).decode()

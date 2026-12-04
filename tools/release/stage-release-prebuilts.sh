@@ -33,6 +33,14 @@ case "${A6L_KERNEL:-v67}" in
        VERMAGIC='7.2.3-a6l-probe+ SMP preempt mod_unload modversions aarch64';;
   installed)
        IMG=$VMA/out/arch/arm64/boot/Image; IMG_SHA=884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc
+       # sleep (4 Dec 2026): A6L_INSTALLED_KERNEL_VARIANT=mpm (the pipeline's default for this kernel) = Image 662f91f1,
+       # the same objects relinked with the MPM wake-up controller built in (kernel/mpm/build-kernel-mpm.sh). Its export
+       # CRCs are identical, so the first-stage module, Module.symvers and the ABI check below are unchanged.
+       case "${A6L_INSTALLED_KERNEL_VARIANT:-}" in
+         "") ;;
+         mpm) IMG=${A6L_MPM_KERNEL_IMAGE:-/home/a6l/sleep-wake-20261124/kernel-mpm/result/Image}; IMG_SHA=662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba;;
+         *) echo "A6L_INSTALLED_KERNEL_VARIANT must be unset or mpm"; exit 2;;
+       esac
        SDHCI=$VMA/modules/sdhci-msm.ko; SIMPLEFB=$VND/a6l_simplefb.ko; SYMVERS=$VMA/out/Module.symvers
        VERMAGIC='7.2.3-a6l-probe+ SMP preempt mod_unload modversions aarch64'
        [ "$(sha256sum < $SDHCI | cut -c1-64)" = f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8 ] ||
@@ -43,6 +51,13 @@ case "${A6L_KERNEL:-v67}" in
 esac
 [ "$(sha256sum < $IMG | cut -c1-64)" = $IMG_SHA ] || { echo "kernel Image hash mismatch ($IMG)"; exit 1; }
 [ "$(fdtget $DT/rom-v2.dtb /chosen hisense,a6l-image)" = rom-v2 ] || { echo "not a rom-v2 DTB: $DT/rom-v2.dtb"; exit 1; }
+# the DTB with the sleep overlays and the mpm kernel go together (as tools/Prepare-RomV2Boot.py)
+MPM_DT=$(fdtget $DT/rom-v2.dtb /interrupt-controller-mpm compatible 2>/dev/null || true)
+if [ "${A6L_KERNEL:-v67}" = installed ] && [ "${A6L_INSTALLED_KERNEL_VARIANT:-}" = mpm ]; then
+  [ "$MPM_DT" = qcom,mpm ] || { echo "the mpm kernel needs the DTB with the sleep overlays ($DT/rom-v2.dtb has none)"; exit 1; }
+else
+  [ -z "$MPM_DT" ] || { echo "the DTB has the sleep overlays: they need A6L_KERNEL=installed A6L_INSTALLED_KERNEL_VARIANT=mpm"; exit 1; }
+fi
 rm -rf $P; mkdir -p $P/recovery-modules
 python3 - $IMG $DT/rom-v2.dtb $P/Image.gz-dtb <<'PY'
 import gzip, sys
@@ -57,6 +72,6 @@ cp $SIMPLEFB $P/recovery-modules/a6l_simplefb.ko
 cp $VND/edt-ft5x06.ko $P/recovery-modules/edt-ft5x06.ko
 python3 $R/tools/check-module-abi.py --vermagic "$VERMAGIC" ${SYMVERS:+--symvers $SYMVERS} $P/recovery-modules/*.ko ||
   { echo "recovery modules do not match kernel ${A6L_KERNEL:-v67} ($IMG_SHA): refused"; rm -rf $P; exit 1; }
-echo "recovery kernel ${A6L_KERNEL:-v67} Image ${IMG_SHA:0:16} DTB $(sha256sum < $DT/rom-v2.dtb | cut -c1-16)"
+echo "recovery kernel ${A6L_KERNEL:-v67}${A6L_INSTALLED_KERNEL_VARIANT:+ ($A6L_INSTALLED_KERNEL_VARIANT)} Image ${IMG_SHA:0:16} DTB $(sha256sum < $DT/rom-v2.dtb | cut -c1-16)"
 ( cd $P && sha256sum Image.gz-dtb dtbo.img recovery-modules/*.ko ) | sed 's/^/keep /'
 echo STAGE_RELEASE_PASS

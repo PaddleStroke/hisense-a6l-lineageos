@@ -196,6 +196,18 @@ exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o
 ' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
 exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
 exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+# sleep wiring (4 Dec 2026): what makes the phone sleep at about 14 mA is part of a full build, not only of test images
+exp "sleep: the meter line holds the three pins low and has no test parameter" "$(grep -v '^#' $D/modules/misc.txt | grep '^a6l_sleepmeter.ko' | tr -d '\r')" "a6l_sleepmeter.ko klog=1 ab_always=74,56,42"
+exp "sleep: the DT build merges the three overlays in order" "$(grep -c 'for n in a6l-psci-osi-domains a6l-mpm-system-sleep a6l-sleep-xo-consumers; do' $D/../../../../tools/build-rom-v2-dt.sh)" 1
+exp "sleep: the three overlays exist" "$(ls $D/../kernel/a6l-psci-osi-domains.dtso $D/../kernel/a6l-mpm-system-sleep.dtso $D/../kernel/a6l-sleep-xo-consumers.dtso 2>/dev/null | wc -l)" 3
+exp "sleep: the DT build pins the DTB of boot 903db5a0" "$(grep -c '^SLEEP_DTB=87a7ef9abcc4169d7030a2ba8b2f1a04d98eab94822a39f6176fd779c2bf4fdc' $D/../../../../tools/build-rom-v2-dt.sh)" 1
+exp "sleep: the pipeline selects the sleep kernel and DTB for the installed kernel" "$(grep -c 'export A6L_INSTALLED_KERNEL_VARIANT=${A6L_INSTALLED_KERNEL_VARIANT-mpm}' $D/../../../../tools/rom-v2-pipeline.sh)" 1
+exp "sleep: the choice is part of the prep record" "$(grep -c '^prep_settings=(.* A6L_INSTALLED_KERNEL_VARIANT)' $D/../../../../tools/rom-v2-pipeline.sh)" 1
+exp "sleep: one Image hash in the boot tool, the recovery prebuilts and the release build" "$(cat $D/../../../../tools/Prepare-RomV2Boot.py $D/../../../../tools/release/stage-release-prebuilts.sh $D/../../../../tools/release/build-release.sh | grep -c 662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba)" 3
+exp "sleep: the release ships boot 903db5a0 and its kernel blob" "$(grep -c -E 'BOOT_INST_SHA=903db5a00a005d851f303c569efea168494ebf17c35995d0a1cc6839d6f44983|sha_is \$RP/Image.gz-dtb 7dbeed3ad012f5e7014a0a507504080666c91afb3619a013d0f1869411daf4cb' $D/../../../../tools/release/build-release.sh)" 2
+exp "sleep: the release build asks for the sleep variant" "$(grep -c 'export A6L_INSTALLED_KERNEL_VARIANT=mpm A6L_MPM_KERNEL_IMAGE=' $D/../../../../tools/release/build-release.sh)" 1
+exp "sleep: the boot tool refuses the sleep DTB on another kernel" "$(grep -c 'ROM_V2_BOOT_REFUSED: the DTB has the sleep overlays' $D/../../../../tools/Prepare-RomV2Boot.py)" 1
+exp "modules: the pipeline reads the rebuilt modules from the stage record" "$(grep -c 'rebuilt on purpose: //p' $D/../../../../tools/rom-v2-pipeline.sh)/$(grep -c 'INSTALLED-SET PASS: .* modules, rebuilt on purpose: ' $D/../../../../tools/stage-rom-v2-prebuilts.sh)" 1/1
 # ---- fastcharge-rom (29 Sep 2026): QC on with the stock limits in charger.txt, guard 9 V aware, sepolicy for the new writes
 CT=$(grep -v '^ *#' $D/modules/charger.txt | awk '$1=="qcom_smbx.ko"')
 exp "fastcharge: qcom_smbx options = stock FCC/JEITA + QC 9 V / 2.0 A ICL" "$CT" "qcom_smbx.ko fcc_max_ua=2400000 jeita_hard=1 hvdcp_enable=1 hvdcp_max_uv=9000000 hvdcp_icl_ua=2000000"

@@ -8,10 +8,11 @@
 # dtbo PARTITION; the recovery path uses the recovery_dtbo embedded in recovery.img (as the V74 diagnostic recovery).
 
 # --- kernel for the build-made boot/recovery images: Image.gz-dtb staged by tools/release/stage-release-prebuilts.sh for
-# the pipeline's A6L_KERNEL (20 Nov 2026: tools/release/build-release.sh uses A6L_KERNEL=installed = Image 884deae2 + DTB
-# db567625, the kernel of boot ed338859 on the phone; its recovery modules are ABI-checked against that kernel). Only the
+# the pipeline's A6L_KERNEL (4 Dec 2026: tools/release/build-release.sh uses A6L_KERNEL=installed in its sleep variant =
+# Image 662f91f1 + DTB 87a7ef9a, the kernel of boot 903db5a0 on the spare; before: Image 884deae2 + DTB db567625 of boot
+# ed338859. Same export CRCs: the recovery modules are ABI-checked against that kernel). Only the
 # RECOVERY image uses it. The build-made boot.img (generic ramdisk without sdhci-msm) is never shipped: the OTA and the
-# images carry the A6L boot (tools/Prepare-RomV2Boot.py / boot ed338859), injected by tools/release/make-ota-from-signed.sh.
+# images carry the A6L boot (tools/Prepare-RomV2Boot.py / boot 903db5a0), injected by tools/release/make-ota-from-signed.sh.
 TARGET_NO_KERNEL := false
 TARGET_PREBUILT_KERNEL := device/hisense/a6l/rom/release/prebuilt/Image.gz-dtb
 TARGET_FORCE_PREBUILT_KERNEL := true

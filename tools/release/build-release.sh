@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # A6L OTA-capable release build (review 20 Nov 2026). Derived from the proven recipe of the 13 Oct user build
 # (firmware/extracted/user-build-20261012/build-user.sh: same environment, guards and signing) with A6L_RELEASE=1 (Lineage
-# recovery, non-A/B OTA, Updater feed) and A6L_KERNEL=installed (the kernel and modules on the phone: boot ed338859).
+# recovery, non-A/B OTA, Updater feed) and A6L_KERNEL=installed (the module set of boot ed338859) in its sleep variant
+# (4 Dec 2026): kernel Image 662f91f1 + the three sleep overlays = boot 903db5a0, on the spare since 27 Nov.
 # NOT RUN YET: no A6L_RELEASE=1 build exists and its recovery has never booted on the phone. Runs in WSL as a6l.
 #
 #   usage:  A6L_TAG=<tag> build-release.sh <phase>...     phases run in the order given; A6L_TAG is the same for all
@@ -12,7 +13,7 @@
 #             otatools), then checks the unsigned target-files for a non-A/B release                    (~1-7 h, see docs)
 #     sign    sign_target_files_apks with the release keys (as build-user.sh) + the Lineage extra recovery key mapped to
 #             releasekey; check_target_files_signatures; release-keys/user; otacerts = release certificate only
-#     ota     tools/release/make-ota-from-signed.sh with the INSTALLED boot image ed338859 (proven on the phone)
+#     ota     tools/release/make-ota-from-signed.sh with the boot image 903db5a0 (proven on the spare, 27 Nov - 4 Dec)
 #     images  fastboot-ready boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS
 #     all     = check prep build sign ota images
 #   e.g.  wsl -u a6l -e env A6L_TAG=rel1 bash /mnt/c/Users/Pierre/Desktop/A6L/tools/release/build-release.sh check
@@ -29,7 +30,14 @@ TAG=${A6L_TAG:-}
 W=${A6L_WORK:-/home/a6l/release-build}/$TAG     # big artifacts (WSL side)
 RD=$R/firmware/extracted/release-$TAG            # small receipts/logs (repo side, gitignored)
 VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
-BOOT_INST=$VMA/boot.img; BOOT_INST_SHA=ed33885970bafa8122a57361056aa797a28ea38ca1447c69e4e893eae55ce524
+# sleep (4 Dec 2026): the release is the build that sleeps: boot 903db5a0 = Image 662f91f1 (the installed objects
+# relinked with the MPM wake-up controller built in; same export CRCs, same modules) + DTB 87a7ef9a (the three sleep
+# overlays of tools/build-rom-v2-dt.sh); ramdisk and command line are those of boot ed338859, byte for byte. Made by
+# tools/Prepare-RomV2Boot.py with A6L_INSTALLED_KERNEL_VARIANT=mpm. The link of that Image is not byte-reproducible
+# (kernel/mpm/build-kernel-mpm.sh), so the Image itself is an input, pinned by hash. Before: boot ed338859 ($VMA/boot.img).
+SLEEPW=${A6L_SLEEP_KERNEL_ROOT:-/home/a6l/sleep-wake-20261124}
+MPM_IMAGE=$SLEEPW/kernel-mpm/result/Image; MPM_IMAGE_SHA=662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba
+BOOT_INST=$SLEEPW/boot-mpm4/boot.img; BOOT_INST_SHA=903db5a00a005d851f303c569efea168494ebf17c35995d0a1cc6839d6f44983
 DTBO_INST_SHA=6925112258af276ad2d16757df054bbc6e98148b5273f0a214e7d8ddd5044e7e
 SDHCI_SHA=f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8
 MESA=$R/firmware/extracted/mesa-backport-r6g-20261002
@@ -69,6 +77,7 @@ signed_tf() { echo "$W/signed-target_files.zip"; }
 # GPU CP-reset fix (installed-modules-ed338859.sha256). A6L_KERNEL_IMAGE is r5-only.
 release_env() {
   export A6L_RELEASE=1 A6L_KERNEL=installed A6L_SEPOLICY_ROM=1 A6L_SELINUX_PREP=1 A6L_SELINUX=enforcing
+  export A6L_INSTALLED_KERNEL_VARIANT=mpm A6L_MPM_KERNEL_IMAGE=$MPM_IMAGE
   export A6L_MESA_PAYLOAD=$MESA A6L_SOONG_GOMEMLIMIT=36GiB A6L_HIGHMEM=2 A6L_NINJA=ninja A6L_J=${A6L_JOBS:-8}
   export OUT_DIR=$OUTREL BUILD_USERNAME=a6l BUILD_HOSTNAME=a6l A6L_VARIANT=user
   unset A6L_DEBUG_ADBKEY A6L_FSTAB A6L_KERNEL_IMAGE A6L_MSM_PAYLOAD A6L_MSM_SHA256 A6L_AUDIO_SET A6L_BUILD_TARGETS
@@ -82,11 +91,13 @@ phase_check() {
   [ -d "$K" ] && [ "$(stat -c %a "$K")" = 700 ] || die "$K missing or not chmod 700"
   local c; for c in releasekey platform shared media networkstack sdk_sandbox bluetooth nfc; do
     [ -s "$K/$c.pk8" ] && [ -s "$K/$c.x509.pem" ] || die "missing key $K/$c.{pk8,x509.pem}"; done
-  # installed kernel inputs (boot ed338859): Image, export ABI, first-stage module, module set, the boot image itself
+  # installed kernel inputs: the objects every module is built against (Image 884deae2 of boot ed338859), the Image that
+  # is shipped (662f91f1, the same objects relinked for sleep), export ABI, first-stage module, module set, the boot image
   sha_is "$VMA/out/arch/arm64/boot/Image" 884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc || die "installed Image 884deae2 missing ($VMA/out)"
+  sha_is "$MPM_IMAGE" $MPM_IMAGE_SHA || die "sleep kernel Image 662f91f1 missing ($MPM_IMAGE; device/hisense/a6l/kernel/mpm/build-kernel-mpm.sh)"
   sha_is "$VMA/out/Module.symvers" b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 || die "installed Module.symvers b572ea92 missing"
   sha_is "$VMA/modules/sdhci-msm.ko" $SDHCI_SHA || die "installed first-stage sdhci-msm.ko f50042c3 missing"
-  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "installed boot image ed338859 missing ($BOOT_INST)"
+  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "boot image 903db5a0 missing ($BOOT_INST)"
   [ -f "$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256" ] || die "installed module manifest missing"
   ( cd "$MESA" && sha256sum -c --quiet SHA256SUMS ) || die "Mesa payload $MESA differs from its SHA256SUMS"
   grep -q '^    lineage.updater.uri=https://raw.githubusercontent.com/' "$R/device/hisense/a6l/rom/release/release.mk" ||
@@ -118,8 +129,8 @@ phase_prep() {
   local f; for f in BoardConfig-release.mk release.mk recovery/recovery.fstab recovery/init.recovery.qcom.rc; do
     cmp -s <(tr -d '\r' < "$R/device/hisense/a6l/rom/release/$f") <(tr -d '\r' < $D/rom/release/$f) ||
       die "tree rom/release/$f differs from the repository"; done
-  sha_is $RP/Image.gz-dtb acc24a2ea77203d76272e13972138c16749d68ef666913ad3d81bb1d9251c41c ||
-    die "release Image.gz-dtb is not the installed kernel + DTB (= the kernel blob of boot ed338859)"
+  sha_is $RP/Image.gz-dtb 7dbeed3ad012f5e7014a0a507504080666c91afb3619a013d0f1869411daf4cb ||
+    die "release Image.gz-dtb is not the sleep kernel + DTB (= the kernel blob of boot 903db5a0; before 4 Dec: acc24a2e of boot ed338859)"
   sha_is $RP/recovery-modules/sdhci-msm.ko $SDHCI_SHA || die "recovery sdhci-msm.ko is not the installed one"
   grep -q STAGE_RELEASE_PASS "/home/a6l/rom-v2/stage-release-$TAG.log" || die "release prebuilts not staged"
   diff -rq --exclude=prebuilt --exclude='*.orig' --exclude='*.rej' --exclude=__pycache__ "$R/device/hisense/a6l" "$D" > "$RD/device-tree-diff.txt" 2>&1 || true
@@ -229,7 +240,7 @@ PY
 # ---- phase: ota ---------------------------------------------------------------------------------------------------------
 phase_ota() {
   as_user a6l ota; check_disk ota
-  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "installed boot image ed338859 missing"
+  sha_is "$BOOT_INST" $BOOT_INST_SHA || die "boot image 903db5a0 missing ($BOOT_INST)"
   cp "$BOOT_INST" "$W/boot.img"
   rm -rf "$W/ota"
   A6L_TREE=$L A6L_OUT_DIR=$OUTREL A6L_KEYDIR=$K A6L_RELEASE_TAG=$TAG \

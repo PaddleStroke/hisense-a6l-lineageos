@@ -19,7 +19,7 @@ KERNEL_STAMP=$W/kernel-$TAG
 BUILD_STAMP=$W/artifacts-$TAG
 KIT_STAMP=$W/kit-$TAG.SHA256SUMS
 ACTIVE_PREP=$W/active-prep
-prep_settings=(A6L_KERNEL A6L_FSTAB A6L_AUDIO_SET A6L_SELINUX_PREP A6L_SEPOLICY_ROM A6L_RELEASE A6L_DEBUG_ADBKEY)
+prep_settings=(A6L_KERNEL A6L_FSTAB A6L_AUDIO_SET A6L_SELINUX_PREP A6L_SEPOLICY_ROM A6L_RELEASE A6L_DEBUG_ADBKEY A6L_INSTALLED_KERNEL_VARIANT)
 if [[ $PH != *" prep "* ]] && [ -f "$KERNEL_STAMP" ]; then
   mapfile -t staged < "$KERNEL_STAMP" || fail "read prep record"
   [ "${#staged[@]}" = "${#prep_settings[@]}" ] || fail "invalid prep record"
@@ -30,6 +30,14 @@ if [[ $PH != *" prep "* ]] && [ -f "$KERNEL_STAMP" ]; then
   done
 fi
 export A6L_KERNEL=${A6L_KERNEL:-v67}
+# sleep (4 Dec 2026): with A6L_KERNEL=installed the build is the one that sleeps on the spare since 27 Nov (boot 903db5a0):
+# kernel Image 662f91f1 (the installed objects relinked with the MPM wake-up controller, kernel/mpm/build-kernel-mpm.sh;
+# same export CRCs, so the installed module set stays valid) + the three sleep overlays (tools/build-rom-v2-dt.sh). One
+# variable selects both, in the DT build, the recovery prebuilts and the boot image: A6L_INSTALLED_KERNEL_VARIANT, default
+# mpm. Set it EMPTY for the kernel and DTB of boot ed338859 (about 100 mA asleep instead of about 14).
+if [ "$A6L_KERNEL" = installed ]; then export A6L_INSTALLED_KERNEL_VARIANT=${A6L_INSTALLED_KERNEL_VARIANT-mpm}
+else [ -z "${A6L_INSTALLED_KERNEL_VARIANT:-}" ] || fail "A6L_INSTALLED_KERNEL_VARIANT needs A6L_KERNEL=installed"; export A6L_INSTALLED_KERNEL_VARIANT=; fi
+case "$A6L_INSTALLED_KERNEL_VARIANT" in ""|mpm) ;; *) fail "A6L_INSTALLED_KERNEL_VARIANT must be empty or mpm";; esac
 android_out=${OUT_DIR:-${OUT_DIR_COMMON_BASE:+$OUT_DIR_COMMON_BASE/${L##*/}}}
 android_out=${android_out:-out}
 [[ "$android_out" = /* ]] || android_out=$L/$android_out
@@ -39,7 +47,7 @@ if [[ $PH == *" prep "* ]]; then
   rm -f "$ACTIVE_PREP" "$KERNEL_STAMP" "$BUILD_STAMP" "$BUILD_STAMP.SHA256SUMS" "$KIT_STAMP"
   echo "== $(date) prep: V75 DT"
   rm -rf $W/dt-$TAG; bash $W/build-rom-v2-dt.sh $W/dt-$TAG > $W/dt-$TAG.log 2>&1 || { tail -20 $W/dt-$TAG.log; fail dt; }
-  grep -E "A6L_VOICE_DT_CHECK|A6L_DT_CHECK|A6L_V75DT_BUILD_PASS|^ilim" $W/dt-$TAG.log
+  grep -E "A6L_VOICE_DT_CHECK|A6L_DT_CHECK|A6L_V75DT_BUILD_PASS|^ilim|^dtb pin|^sleep:" $W/dt-$TAG.log
   echo "== $(date) prep: stage prebuilts"
   bash $W/stage-rom-v2-prebuilts.sh > $W/stage-$TAG.log 2>&1 || { tail -25 $W/stage-$TAG.log; fail stage; }
   grep -E "MODULE_ORDER|^modules:|OVERRIDE|CONFLICT|STAGE_ROM_V2" $W/stage-$TAG.log | cut -c1-220
@@ -138,7 +146,13 @@ if [[ $PH == *" build "* ]]; then
     # review 20 Nov 2026: r5 and installed share the vermagic; installed = every module of the installed-set manifest
     # that the stage did not rebuild on purpose (build-rom-runtime-modules.sh installed) is byte-identical in the build.
     if [ "$built_kernel" = r5 ] && [ "$A6L_KERNEL" = installed ]; then
-      man=$D/kernel/rom-v2/installed-modules-ed338859.sha256; rebuilt=" qcom_smbx.ko edt-ft5x06.ko stk3338_a6l.ko tmd3702.ko ipa2_lite.ko snd-soc-msm8916-analog.ko imx576_a6l.ko a6l_cpufreq_osm.ko "
+      # 4 Dec 2026: the deliberate rebuilds are read from the stage's own record (its INSTALLED-SET PASS line). The copy
+      # of that list kept here named 8 modules while tools/build-rom-runtime-modules.sh rebuilds 17 (qrtr, the two
+      # codec modules, the sound card, the fuel gauge, gt9769, the three venus modules, the sleep meter were missing):
+      # a full build would have been refused right here, after hours of compiling.
+      man=$D/kernel/rom-v2/installed-modules-ed338859.sha256
+      rebuilt=" $(sed -n 's/^INSTALLED-SET PASS: .* rebuilt on purpose: //p' "$W/stage-$TAG.log" 2>/dev/null | tail -1) "
+      [ "$rebuilt" != "  " ] || fail "no INSTALLED-SET PASS record in $W/stage-$TAG.log"
       if grep -v '^#' "$man" | while read -r sum n; do [[ $rebuilt == *" $n "* ]] && continue; printf '%s  %s\n' "$sum" "$A6L_PRODUCT_OUT/vendor/lib/modules/$n"; done |
          sha256sum -c --quiet - > /dev/null 2>&1; then built_kernel=installed; fi
     fi

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # rom-v2 (agent merge, 25 Sep 2026): V75 DTB = V74 base.dtb + the merged V75 overlays, for the ROM boot image. WSL only, < 30 s.
 # usage: build-rom-v2-dt.sh <outdir>   -> <outdir>/rom-v2.dtb + dtbos + merge log + link checks
+# env: A6L_AUDIO_SET (audio4|series), A6L_INSTALLED_KERNEL_VARIANT=mpm (+ the three sleep overlays, see below),
+#      A6L_DT_EXPECT=<sha256> (a deliberate device-tree change).
 set -euo pipefail
 R=/mnt/c/Users/Pierre/Desktop/A6L; K=/home/a6l/kernel/a6l-baseline-7.2; O=/home/a6l/kernel/out-a6l-phone-v67
 DTC=$O/scripts/dtc/dtc; KD=$R/device/hisense/a6l/kernel; OUT=$1; mkdir -p $OUT/dtbo
@@ -54,9 +56,39 @@ for e in $EXTRA; do
   mv $OUT/next.dtb $OUT/cur.dtb; echo "merged $n $got"
 done
 fdtput -t s $OUT/cur.dtb /chosen hisense,a6l-cpufreq osm-20261007
-mv $OUT/cur.dtb $OUT/rom-v2.dtb
-# Installed-DTB pin: audio4 must reproduce db567625 exactly; a deliberate change sets A6L_DT_EXPECT=<new sha256>.
 INSTALLED_DTB=db567625cfbc46bed01c10759e031b7c11c9dfb90007a0ed5281f62cb8aa2fda
+# sleep (27 Nov - 4 Dec 2026, docs/port-status.md): A6L_INSTALLED_KERNEL_VARIANT=mpm (what tools/rom-v2-pipeline.sh
+# sets for A6L_KERNEL=installed) adds the three overlays of RPM-assisted system sleep, in this order, on top of the
+# DTB above:
+#   a6l-psci-osi-domains    CPU and cluster power domains for PSCI OS-initiated mode (cluster power collapse)
+#   a6l-mpm-system-sleep    the MPM wake-up controller, the system power domain and its sleep state
+#   a6l-sleep-xo-consumers  multimedia clock controller and second DSI PHY on the fixed crystal clock, so that no
+#                           driver keeps the RPM's crystal request while the phone sleeps
+# = the DTB of boot 903db5a0 (87a7ef9a), on the spare since 27 Nov (about 14 mA asleep instead of about 100).
+# They need the kernel with the MPM driver built in (Image 662f91f1, kernel/mpm/build-kernel-mpm.sh; as a module it
+# cannot work, see kernel/a6l-mpm-system-sleep.dtso): tools/Prepare-RomV2Boot.py and tools/release/
+# stage-release-prebuilts.sh refuse this DTB with any other kernel. Unset = the DTB of boot ed338859 (db567625).
+SLEEP_DTB=87a7ef9abcc4169d7030a2ba8b2f1a04d98eab94822a39f6176fd779c2bf4fdc
+case "${A6L_INSTALLED_KERNEL_VARIANT:-}" in
+  "") ;;
+  mpm)
+    if [ "${A6L_AUDIO_SET:-audio4}" = audio4 ] && [ -z "${A6L_DT_EXPECT:-}" ]; then
+      got=$(sha256sum < $OUT/cur.dtb | cut -c1-64)
+      [ "$got" = $INSTALLED_DTB ] || { echo "A6L_V75DT_PIN_FAIL the DTB before the sleep overlays is $got, not $INSTALLED_DTB"; exit 2; }
+    fi
+    for n in a6l-psci-osi-domains a6l-mpm-system-sleep a6l-sleep-xo-consumers; do
+      tr -d '\r' < $KD/$n.dtso > $OUT/dtbo/$n.dtso
+      cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I $K/include -I $K/arch/arm64/boot/dts $OUT/dtbo/$n.dtso -o $OUT/dtbo/$n.pp
+      $DTC -@ -q -I dts -O dtb -o $OUT/dtbo/$n.dtbo $OUT/dtbo/$n.pp
+      fdtoverlay -i $OUT/cur.dtb -o $OUT/next.dtb $OUT/dtbo/$n.dtbo || { echo "A6L_V75DT_MERGE_FAIL $n"; exit 2; }
+      mv $OUT/next.dtb $OUT/cur.dtb; echo "merged $n $(sha256sum < $OUT/dtbo/$n.dtbo | cut -c1-16) (sleep)"
+    done
+    INSTALLED_DTB=$SLEEP_DTB;;
+  *) echo "A6L_INSTALLED_KERNEL_VARIANT must be unset or mpm"; exit 2;;
+esac
+mv $OUT/cur.dtb $OUT/rom-v2.dtb
+# Installed-DTB pin: audio4 must reproduce the DTB on the phone exactly (db567625, or 87a7ef9a with the sleep
+# overlays); a deliberate change sets A6L_DT_EXPECT=<new sha256>.
 case "${A6L_AUDIO_SET:-audio4}" in audio4) want=${A6L_DT_EXPECT:-$INSTALLED_DTB};; *) want=${A6L_DT_EXPECT:-};; esac
 got=$(sha256sum < $OUT/rom-v2.dtb | cut -c1-64)
 if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "A6L_V75DT_PIN_FAIL rom-v2.dtb $got != $want"; exit 2; fi
@@ -76,5 +108,6 @@ echo "vibrator: $(fdtget $OUT/rom-v2.dtb /a6l-vibrator compatible) gpios=$(fdtge
 EM=/soc@0/mmc@c0c4000
 if fdtget -p $OUT/rom-v2.dtb $EM | grep -qx 'supports-cqe'; then echo "A6L_DT_CHECK_FAIL $EM has supports-cqe"; exit 2; fi
 echo "emmc: $EM supports-cqe absent (CQE off), max-frequency=$(fdtget $OUT/rom-v2.dtb $EM max-frequency) $(fdtget -p $OUT/rom-v2.dtb $EM | grep -E 'mmc-hs|cap-|no-' | tr '\n' ' ')"
+echo "sleep: variant=${A6L_INSTALLED_KERNEL_VARIANT:-none} mpm=$(fdtget $OUT/rom-v2.dtb /interrupt-controller-mpm compatible 2>/dev/null || echo absent) system-domain=$(fdtget -l $OUT/rom-v2.dtb /psci 2>/dev/null | grep -c '^power-domain-system$' || true) mmcc-xo=$(fdtget $OUT/rom-v2.dtb /soc@0/clock-controller@c8c0000 clock-names | cut -d' ' -f1)"
 ls -la $OUT/rom-v2.dtb; sha256sum $OUT/rom-v2.dtb
 echo A6L_V75DT_BUILD_PASS

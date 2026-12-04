@@ -30,6 +30,8 @@ M=$V/lib/modules; hs() { sha256sum < $1 | cut -c1-8; }
 for f in a6l_gpio_vib.ko led-class-multicolor.ko leds-qcom-lpg.ko leds-pwm.ko; do [ -e $M/$f ] && ok "r3 module $f" || no "r3 module $f missing"; done
 for f in qcom-spmi-haptics.ko a6l_pm660_haptics.ko; do [ -e $M/$f ] && no "$f shipped (VibratorOL would take the PM660 FF device)" || ok "no $f"; done
 grep -q "^a6l_gpio_vib.ko" $V/etc/a6l/modules/misc.txt && ok "misc.txt loads a6l_gpio_vib" || no "misc.txt vib"
+# sleep (4 Dec 2026): the three pins held low while asleep come from the meter's parameter
+grep -q "^a6l_sleepmeter.ko .*ab_always=74,56,42" $V/etc/a6l/modules/misc.txt && ok "misc.txt: sleep meter holds pins 74,56,42 low while asleep" || no "misc.txt: sleep meter without ab_always=74,56,42 (LCD and e-ink supplies stay on asleep)"
 # merge r4 (28 Sep): ipa4 + camfix5 replace ipa3 + camfix3
 # rom r6 (30 Sep 2026; docs/rom-r6-build-20260929.md): pins accept the v67 OR the r5-kernel build of each merged module
 pin() { case " $2 " in *" $(hs $M/$1) "*) ok "$1 = $3 ($(hs $M/$1))";; *) no "$1 sha $(hs $M/$1) (want one of $2: $3)";; esac; }

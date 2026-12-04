@@ -7,7 +7,8 @@
 #   bash tools/release/make-ota-from-signed.sh <signed-target_files.zip> <boot.img> <out-dir>
 #     <signed-target_files.zip> : from an A6L_RELEASE=1 user build (it must contain RECOVERY/ and META/ for a non-A/B OTA)
 #     <boot.img>                : the real A6L boot image (enforcing cmdline). tools/release/build-release.sh passes the
-#                                 installed boot ed338859 (= tools/Prepare-RomV2Boot.py A6L_KERNEL=installed, see there)
+#                                 boot 903db5a0 (= tools/Prepare-RomV2Boot.py A6L_KERNEL=installed
+#                                 A6L_INSTALLED_KERNEL_VARIANT=mpm: the sleep kernel and DTB, 4 Dec 2026; before: ed338859)
 # 20 Nov 2026 review fixes: zip reads no longer fail under pipefail; the 64 MiB-padded boot is reduced to its body
 # (releasetools CheckSize refuses >= 99 % of the partition); non-A/B, otacerts and recovery-copy checks added.
 #   env: A6L_TREE (Lineage tree), A6L_OUT_DIR (default out-user), A6L_KEYDIR (default /home/a6l/.android-certs),
