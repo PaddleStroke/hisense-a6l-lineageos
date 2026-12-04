@@ -755,12 +755,38 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     t80 (3 Dec, DCP, from 93 %) the same register rose with the current. Not explained; `t84-recharge.log`
     follows it to `Full`.
   - Still owed on v26 by hand: both touchscreens and the switch; the 2 Dec sequence several times.
+- **`v27-combined` built and staged, not flashed (4 Dec; sources `6860d48`).** Vendor **`45adf437`** = v26
+  `be848b5b` with three files changed (audit: only these differ); boot stays `903db5a0`. Kit and
+  `v27-combined-revert` (back to `be848b5b`) verified on the laptop; `flash-v27.sh` / `flash-v27-revert.sh` there.
+  - `bin/a6l_dualux` `86f9b44c` (was `d580e0af`): a watchdog expiry that no suspend explains gets 3 s of grace
+    instead of an immediate SIGALRM death. A loop that runs again (it was frozen through a failed entry into
+    suspend, or stuck in one long kernel call) logs `main loop away N s with no system suspend counted (it was
+    at: <stage>)` and lives; a loop still stuck dies as before. The stage tells the two t84 explanations apart:
+    "waiting for input" = the daemon was a bystander, "LCD backlight" = it was the one blocked in its write.
+    `e2e_watchdog.py`: a stop of 2.5 s with no suspend counted must be survived and logged; a loop blocked for good
+    (the LCD state file made a FIFO) must die after watchdog + grace. `run-tests.sh` 15 of 15; the new case
+    fails on the v26 daemon (`dualux-tests-v27.sh`).
+  - `a6l_sleepmeter.ko` `461ffb86`: when a suspend or resume phase (freeze_processes, sync_filesystems, the dpm
+    phases, thaw_processes) takes `stall_ms` (2,000) or more, the newest 48 KB of the kernel log are copied at the
+    end of that cycle and kept for the four latest stalls in `a6l_sleep/stalls`; `summary` counts them. On a
+    freezer timeout the kernel prints the tasks that refuse to freeze with their stacks just before, so the next
+    stall names its culprit even if it is read a day later. `stall_test=1` (set in `misc.txt` for this image)
+    keeps the first suspend after boot as stall 1, phase `self-test`, to see the recorder work. The profile
+    lists what was restarted (`restarted, by name:`). No new kernel symbol.
+  - The spare's log buffers were enlarged from adb (main 4 MiB, system 2 MiB; back to 256 KiB at a restart, set
+    again by `look-v27-boot.sh`), so the daemon's lines now last about a day.
+  - Recharge after t84, first 33 min: the gauge's battery SoC fell from `0xf36c` to `0xf034` in the first 13
+    minutes while 250-305 mA went in, then rose with the current. A one-off downward correction of about
+    100 mAh by the gauge at the start of this charge; the night's real cost is to be read from the whole log.
+  - To check after the flash: `look-v27-boot.sh` (t85), then `t86-sleep-v27.sh start 3` / `read` (the self-test
+    entry must hold kernel log lines), both touchscreens and the switch, a night unplugged, then `summary` and
+    `stalls`.
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
   21.3 h without restart, 14.7 mA average. `v26-combined` is on the spare since 3 Dec 21:51 (t82-t84): no
   suspend entered with the backlight on in 10.7 h, 13.4 mA average. **First: the 20 s stalls entering suspend
   that restart the dual-screen daemon (new with v26), and the battery SoC going down while charging (4 Dec).**
-  For the stalls: read the meter's `kmsg` within 3 h of one (the kernel names the tasks that refuse to freeze),
-  or keep that list in the meter; make the daemon's watchdog forgive a failed freeze. To look at: the
+  For the stalls: `v27-combined` is staged (ask before flashing): the meter keeps the kernel's list of tasks that
+  refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze. To look at: the
   battery draining while plugged after a boot with the cable in (and the false "100 %" it gives),
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
   the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
