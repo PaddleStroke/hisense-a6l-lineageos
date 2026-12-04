@@ -909,9 +909,56 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       against one in the v28 boot: the known display-clock ones at 7 to 8 s (`mdp_clk_src` / `pclk0_clk_src:
       rcg didn't update its configuration`), 3 also in the v17, v20, v23 and v24 first boots, 1 in the others;
       they come before the charger code runs. **The plug-in itself is not tested yet: it needs hands.**
-    - To test on the phone (hands needed): pull the cable 10 s, put it back in the laptop ->
-      `[SDP]` 500 mA, adb back within a few seconds, `A6L_CHG_GUARD usb: cable in, detection done with USB
-      data off` in the kernel log (`look-v29-replug.sh`); a wall charger -> Quick Charge as before.
+    - **v29 replug by hand, 4 Dec 16:28 (t89): the rule did not act, the guard's write to the pull-up was
+      refused.** Cable pulled about 10 s and put back in the laptop. The guard saw the unplug (`A6L_CHG_GUARD
+      usb: cable out (present=0 ...)`, 1.4 s after the phone noticed it), and 46 ms later the kernel log has
+      `avc: denied { dac_override } for comm="a6l-chg-guard.s"`: no `soft_connect disconnect` followed. At the
+      plug-in the guard said so itself: `usb: cable in with USB data up (pull-up not held by the guard): the
+      detection may be disturbed (present=1 done=0 apsd=0x00/0x00 (none))`; the detection had not finished 2 s
+      later (APSD status 0x00, 0x20, 0x00) and `usb_type` answered "Try again" at 10 s, input limit 500 mA.
+      **Cause:** since r6c (30 Sep) `init.a6l.usb.rc` gives the UDC's `soft_connect` to `system:system` with
+      mode 0220, for the gadget HAL; the guard's service is `root:root` and its SELinux domain has no
+      `dac_override`, so the file's mode refuses it. The same denial is in the kernel logs kept from v24 (512
+      times) and v25 (741 times): on these builds the guard never took the pull-up off, on wall chargers
+      either (Q4 to Q9), and nothing said so because the guard's output did not reach the log before v29 and a
+      refused write was not logged. The new log channel is what showed it.
+    - **Second thing in that replug: adb did not come back, because the phone was asleep.** Unplugged, the
+      stay-awake setting no longer holds the screen; the phone entered suspend 10 s after the unplug, in the
+      same 100 ms as the plug-in. The plug-in does not turn the screen on, so the phone went back to sleep
+      within seconds, and the laptop sees it for under a second once a minute (the e-ink clock's minute
+      wake-up; kernel time advanced 15 s in 8 minutes). This is the known open point "USB while asleep" (adb
+      drops at every suspend), not v29. A wake-up key over adb could not be sent in those moments (3 minutes
+      of tries); the power button brings adb back. The two messages at each of these suspends (`mdss_ahb_clk
+      status stuck at 'on'` with a warning, `dwc3-qcom-legacy: port-1 HS-PHY not in L2`) are old: about one
+      per suspend in every night's log since t72.
+    - **Third thing, in the charger driver (not fixed yet): after that disturbed detection the laptop port was
+      given the wall-charger limit.** The detection finished late (the phone kept suspending): `A6L_HVDCP APSD
+      status 0x11 result 0x01 (SDP) ... state wait`, then `A6L_HVDCP plain DCP (APSD 0x11/0x01), 5 V, ICL
+      2000000 uA`. The driver's Quick Charge sequence had entered its wait state on an earlier reading of the
+      wall-charger class, and that state never looks again at what the detection ends with: the HVDCP timeout
+      alone makes it "plain DCP" at 2 A, on a result that says standard port. The guard puts 500 mA back at
+      its next evaluation when `usb_type` says SDP, but only while the phone is awake. The battery was at 95 %
+      and took 474 mA, so nothing was overdrawn here. To fix in the driver: in the wait and plain-DCP states,
+      a finished detection that says SDP or CDP goes back to idle with the host limit. With v30 the trigger
+      (a detection with USB data up) should no longer occur at a normal plug-in.
+  - **v30 built and staged 4 Dec 16:50, NOT flashed: the guard can write the pull-up** (commit `28d168e`).
+    `init.a6l-power.rc`: the guard's service is `group root system` (no SELinux change: its domain already
+    may write the UDC's files, only the file mode refused it). `a6l-chg-guard.sh` Q11: a refused
+    `soft_connect` write is logged (`ERROR: usb: write soft_connect disconnect refused ...`, once per
+    direction and unplug). Vendor `0f487a4f` = v29 `b1b9aa4f` with exactly these two files changed (audit:
+    1,517 file records, guard `32bffb3c`, rc `56246b71`); no module, boot stays `903db5a0`. Kits
+    `v30-combined` and `v30-combined-revert` (back to vendor `b1b9aa4f`) staged in WSL and verified on the
+    laptop; the v28 pair and the WSL image v28 are removed. Checks: guard simulation 184 ok three times (4
+    new Q11 cases: a refused write is said once per unplug, the plug-in is then logged as detected with USB
+    data up, the guard keeps running, and acts again once writes work); static test 123 ok (3 new checks),
+    the same 14 old failures.
+    - What v30 changes beyond the laptop replug: for the first time on these builds the guard's older
+      rules act too (pull-up off on a wall charger, the rerun of the detection, the safety net that gives USB
+      back after about a minute), so a wall charger must be tested again, Quick Charge included.
+    - To test on the phone (hands needed): pull the cable 10 s, put it back in the laptop, press the power
+      button if the screen is off -> `A6L_CHG_GUARD usb: cable out`, `usb: soft_connect disconnect`, then
+      `usb: cable in, detection done with USB data off: ... (SDP)`, `usb: soft_connect connect`, `[SDP]`
+      500 mA, no `dac_override` denial (`look-v30-replug.sh`); then a wall charger.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -969,8 +1016,14 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   and says SDP; the laptop's port is a standard port, the CDP readings after a plug-in were the artefact).
   Owed on v28: the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged for the stalls.
   `v29-combined` (clean port detection at every plug-in, in the guard) is on the spare since 4 Dec 13:29
-  (t89: boots as v28, the guard's lines are in the kernel log). Owed on v29: the replug on the laptop
-  (`look-v29-replug.sh`), a wall charger, then the same hand tests and night. The new
+  (t89: boots as v28, the guard's lines are in the kernel log). The replug by hand (16:28) showed that the
+  guard's pull-up write is refused (file mode, guard not in group system; so on every build since v24), that
+  a phone asleep at the plug-in stays off adb (known "USB while asleep"; the spare is in that state, the
+  power button wakes it), and that the charger driver can end at the 2 A wall-charger limit on a result
+  that says standard port. `v30-combined` (guard in group system, refused writes logged) is staged since
+  4 Dec 16:50, not flashed. Owed: flash v30, the replug on the laptop (`look-v30-replug.sh`), a wall charger
+  (the guard's wall-charger rules act for the first time), the driver correction for the 2 A case, then the
+  same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
