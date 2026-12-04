@@ -899,7 +899,17 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       byte the repository's file, its SELinux rules already cover both parameters and the USB controller's
       files. Under full CPU load three older timing cases of the guard simulation fail (cool limit, a logged
       write failure, the Q9 safety net); none of the new ones.
-    - To test on the phone after the flash (hands needed): pull the cable 10 s, put it back in the laptop ->
+    - **v29 flashed 4 Dec 13:29 (t89), first boot with the cable in: as v28.** Flash confirmed (vendor
+      `b1b9aa4f` read back, worker exit 0). Charger driver at 11.3 s, `the port is SDP, input limit 500000 uA`
+      at 12.9 s, USB pull-up released at 16.2 s, adb up, guard started at 90.8 s. The guard's lines are in the
+      kernel log for the first time on this build (`A6L_CHG_GUARD normal icl=500000 ...`, `A6L_CHG_GUARD qc
+      state=idle ... apsd=0x01/0x01`); no SELinux denial on the new parameters or the USB controller's files
+      (the two old ones on `/dev/kmsg_debug` remain, now without consequence); no `UDC had already` message;
+      135 modules; sensors, meter, gauge, e-ink clock, dual-screen daemon as before. Three kernel warnings
+      against one in the v28 boot: the known display-clock ones at 7 to 8 s (`mdp_clk_src` / `pclk0_clk_src:
+      rcg didn't update its configuration`), 3 also in the v17, v20, v23 and v24 first boots, 1 in the others;
+      they come before the charger code runs. **The plug-in itself is not tested yet: it needs hands.**
+    - To test on the phone (hands needed): pull the cable 10 s, put it back in the laptop ->
       `[SDP]` 500 mA, adb back within a few seconds, `A6L_CHG_GUARD usb: cable in, detection done with USB
       data off` in the kernel log (`look-v29-replug.sh`); a wall charger -> Quick Charge as before.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
@@ -958,8 +968,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   for a boot with the cable in) is on the spare since 4 Dec 11:20 (t88: the detection before USB data works
   and says SDP; the laptop's port is a standard port, the CDP readings after a plug-in were the artefact).
   Owed on v28: the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged for the stalls.
-  `v29-combined` (clean port detection at every plug-in, in the guard) is staged, not flashed (owner's yes
-  needed); after it: replug on the laptop, a wall charger, then the same hand tests and night. The new
+  `v29-combined` (clean port detection at every plug-in, in the guard) is on the spare since 4 Dec 13:29
+  (t89: boots as v28, the guard's lines are in the kernel log). Owed on v29: the replug on the laptop
+  (`look-v29-replug.sh`), a wall charger, then the same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
