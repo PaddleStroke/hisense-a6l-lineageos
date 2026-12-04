@@ -998,8 +998,20 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       (`t91-kmsg-v31-first-boot.txt`) is as on v30: 135 modules, no load problem, the same warning and error
       counts (1 WARNING, 0 BUG/Oops), no new kernel message; boot detection `SDP`, input limit 500000 uA;
       the guard started at 90 s with group system (`Groups: 1000`), no `dac_override` denial; battery 100 %,
-      `Full`; adb up. The cable was not pulled, so the second disconnect has not run yet: the replug by hand
-      is owed.
+      `Full`; adb up.
+    - **v31 replug by hand, 4 Dec 21:39 -> 21:56 (t91): the plug-in is detected with USB data off, on a
+      laptop port.** Cable out 17 min 11 s (laptop: disconnect 21:39:31, new device 21:56:42). Kernel log
+      `t91-kmsg-v31-replug-1.txt`: `usb: cable out` at 192.03 s, `usb: soft_connect disconnect` at 192.24 s,
+      adbd reopened and the gadget service bound again with the pull-up released at 192.81 s (as on v30),
+      `usb: USB data taken off a second time` at 193.43 s. Nothing bound or connected the gadget after that:
+      no UDC, adbd or gadget-service line until the plug-in, through 20 suspends of 50 s (1,000 s asleep,
+      20.7 mA average, the figure of earlier builds; no aborted or short suspend). Plug-in at 218.97 s (the
+      phone was asleep, the cable woke it): APSD `none` then `0x01/0x01 (SDP)` at 219.94 s, guard `usb: cable
+      in, detection done with USB data off` at 220.68 s, `usb: soft_connect connect` at 220.82 s. The laptop
+      enumerated at high speed, 500 mA; `[SDP]` max 500000 uA; adb back without adbd reopening its endpoint
+      and without a new binding; no refused write, no `dac_override` denial. Open for this rule: a wall
+      charger and Quick Charge (the detection there has never run with USB data off on a user build), and a
+      plug-in within the second between the two disconnects (simulated only).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1064,8 +1076,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   that says standard port. `v30-combined` (guard in group system, refused writes logged) is on the spare
   since 4 Dec 17:05 (t90: boots as v29, the guard has group system; replug at 17:26: the write works, but
   adbd and the gadget service put USB data back up 175 ms later). `v31-combined` (second disconnect after
-  that rebind) is on the spare since 4 Dec 21:36 (t91: boots as v30). Owed: the replug on the laptop
-  (`look-v31-replug.sh`), a wall charger
+  that rebind) is on the spare since 4 Dec 21:36 (t91: boots as v30; replug after 17 min unplugged: USB data
+  stayed off, the plug-in was detected with data off, SDP 500 mA, adb back). Owed: a wall charger
   (the guard's wall-charger rules act for the first time), the driver correction for the 2 A case, then the
   same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
