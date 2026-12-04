@@ -868,6 +868,40 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       the guard (pull-up off, one new detection, pull-up on: about 2 s of USB data later at each plug-in,
       vendor image only) or in the kernel (pull-up held until the detection is done, as stock: needs a new
       boot image).
+  - **v29 built and staged 4 Dec 13:00, NOT flashed: the port is detected with USB data off at every plug-in,
+    done in the guard** (commit `6d7e4d8`; vendor `b1b9aa4f` = v28 + `qcom_smbx.ko` `fc7f8ffd` +
+    `bin/a6l-chg-guard.sh` `91d44802`; boot stays `903db5a0`; kits `v29-combined` and `v29-combined-revert`
+    -> v28, verified on the laptop).
+    - The rule (guard Q10): while the cable is out, the guard holds the gadget's pull-up off (`soft_connect
+      disconnect`, written once per binding). When the cable goes in, the PMIC's detection runs with the data
+      lines quiet; the guard waits for it (3 s at most), then the existing rules decide from a clean result:
+      SDP or CDP -> pull-up on (adb/MTP about 1 to 2 s after the plug-in), DCP -> stays off so Quick Charge can
+      run, as before. A detection that does not finish -> pull-up on anyway. No new detection is forced, so a
+      host never sees a second attach.
+    - "Cable out" is the PMIC's USBIN plug-in status read twice one second apart, not the power supply's
+      `online` (which is the power path: 0 while the input is suspended, and seen 0 for a moment on a USB host,
+      the r6c fault). The driver gives it through a new parameter `usb_port` (cable present, detection done,
+      result, read live; `qcom_smbx-a6l-usb-port.patch`, no register write). A second parameter `guard_log`
+      prints the guard's lines into the kernel log: on a user build its own output never arrived there (write to
+      `/dev/kmsg_debug` denied), so its pull-up decisions could not be read back after a test. Without
+      `usb_port` (older module) the guard behaves exactly as before.
+    - Not covered, behaves as before and says so in the log: a cable put back within a second of pulling it;
+      a plug-in in the first 90 s after boot, before the guard runs (a boot with the cable in is covered by
+      v28's detection at probe); the gadget bound again while unplugged without the guard seeing it (it looks
+      once a second).
+    - New with this, to watch: while unplugged the USB controller is now stopped (before: only after a wall
+      charger session). The night unplugged will be the first one in that state.
+    - Checked: driver simulation 119 checks (11 new), register trace unchanged; guard simulation 180 checks
+      (18 new: glitches, `online` 0 with the cable in, slow or unfinished detection, wall charger, host with
+      the input suspended, gadget rebound, guard stopped, the property that turns pull-up handling off), three
+      runs in a row; static tests 120 ok (3 new, the same 14 bootlog failures). Module built against the
+      installed kernel, ABI check passes, one new kernel symbol (`_printk`). The image's guard was byte for
+      byte the repository's file, its SELinux rules already cover both parameters and the USB controller's
+      files. Under full CPU load three older timing cases of the guard simulation fail (cool limit, a logged
+      write failure, the Q9 safety net); none of the new ones.
+    - To test on the phone after the flash (hands needed): pull the cable 10 s, put it back in the laptop ->
+      `[SDP]` 500 mA, adb back within a few seconds, `A6L_CHG_GUARD usb: cable in, detection done with USB
+      data off` in the kernel log (`look-v29-replug.sh`); a wall charger -> Quick Charge as before.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -924,7 +958,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   for a boot with the cable in) is on the spare since 4 Dec 11:20 (t88: the detection before USB data works
   and says SDP; the laptop's port is a standard port, the CDP readings after a plug-in were the artefact).
   Owed on v28: the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged for the stalls.
-  To decide: a clean detection at every plug-in (today a standard port can be read as CDP, 1.5 A). The new
+  `v29-combined` (clean port detection at every plug-in, in the guard) is staged, not flashed (owner's yes
+  needed); after it: replug on the laptop, a wall charger, then the same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
