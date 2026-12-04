@@ -453,6 +453,19 @@ static char wd_path[2][640];
 static volatile long wd_count = -1;
 static struct timespec wd_boot, wd_mono;
 static volatile sig_atomic_t wd_rearms, wd_saved;
+/* v27 (4 Dec 2026): night t84 had two entries into suspend that failed after the freezer's 20 s (a task would not
+ * freeze), and init restarted this daemon after each. A failed freeze thaws the tasks before the kernel counts the
+ * failure and no time is suspended, so the expiry that was pending while we were frozen looked like a hang. An expiry
+ * that no suspend explains now gets WD_GRACE_S seconds: a loop that runs again (it was frozen, stopped or stuck in one
+ * long kernel call) sends its heartbeat, says how long it was away and where (wd_stage), and lives; a loop that is
+ * still stuck at the end of the grace dies with SIGALRM as before. */
+#define WD_GRACE_S 3
+enum { WD_START, WD_POLL, WD_INPUT, WD_AWAKE, WD_REQUEST, WD_APPEARANCE, WD_BACKLIGHT, WD_FRONTLIGHT, WD_READER, WD_SCAN };
+static const char *const wd_stage_name[] = { "start", "waiting for input", "input events", "reading the LCD state", "switch request", "appearance change", "LCD backlight", "frontlight", "reader sleep", "settings and device scan" };
+static volatile sig_atomic_t wd_stage, wd_grace, wd_grace_stage;
+static struct timespec wd_stall_from;
+static unsigned wd_stalls;
+#define WD_AT(s) (wd_stage = (s))
 static long wd_read_count(void) {	/* /sys/power/suspend_stats/{success,fail}, summed; -1 = unreadable */
     long sum = 0;
     for (int i = 0; i < 2; i++) {
@@ -466,6 +479,9 @@ static long wd_read_count(void) {	/* /sys/power/suspend_stats/{success,fail}, su
 static double ts_diff(const struct timespec *a, const struct timespec *b) { return (double)(a->tv_sec - b->tv_sec) + (a->tv_nsec - b->tv_nsec) / 1e9; }
 static void wd_heartbeat(void) {
     if (wd_saved) { LOG("watchdog: %d expiry(ies) during a system suspend forgiven, re-armed (no restart)", (int)wd_saved); wd_saved = 0; }
+    if (wd_grace) { struct timespec m; clock_gettime(CLOCK_MONOTONIC, &m); int st = (int)wd_grace_stage;
+        LOG("WARN main loop away %.1f s with no system suspend counted (it was at: %s); it runs again, no restart (#%u)", ts_diff(&m, &wd_stall_from),
+            st >= 0 && st < (int)(sizeof wd_stage_name / sizeof *wd_stage_name) ? wd_stage_name[st] : "?", ++wd_stalls); wd_grace = 0; }
     wd_count = wd_read_count(); clock_gettime(CLOCK_BOOTTIME, &wd_boot); clock_gettime(CLOCK_MONOTONIC, &wd_mono);
     wd_rearms = 0; alarm((unsigned)watchdog_s);
 }
@@ -474,6 +490,7 @@ static void on_alarm(int sig) {
     clock_gettime(CLOCK_BOOTTIME, &b); clock_gettime(CLOCK_MONOTONIC, &m);
     if (wd_rearms < DX_WATCHDOG_MAX_REARMS && dx_watchdog_suspended(wd_count, c, ts_diff(&b, &wd_boot), ts_diff(&m, &wd_mono))) {
         wd_rearms++; wd_saved++; wd_count = c; wd_boot = b; wd_mono = m; alarm((unsigned)watchdog_s); return; }
+    if (!wd_grace) { wd_grace = 1; wd_grace_stage = wd_stage; wd_stall_from = wd_mono; alarm(WD_GRACE_S); return; }	/* v27: see WD_GRACE_S */
     signal(sig, SIG_DFL); raise(sig);	/* a real hang: die as before; init restarts us (the screen is restored, see main) */
 }
 #define P_RESTORED_AT "vendor.dualux.restored_at"
@@ -524,12 +541,12 @@ int main(int argc, char **argv) {
         struct pollfd p[NDEV]; int map[NDEV], n = 0;
         for (int k = 0; k < NDEV; k++) if (dev_fd[k] >= 0) { map[n] = k; p[n++] = (struct pollfd){dev_fd[k], POLLIN, 0}; }
         int held = S.ek_down || S.pw_down, to = held ? 50 : S.appearance_hold ? 50 : S.screen == DX_EINK ? 100 : 250;
-        int r = poll(p, (nfds_t)n, to);
+        WD_AT(WD_POLL); int r = poll(p, (nfds_t)n, to); WD_AT(WD_INPUT);
         if (r < 0 && errno != EINTR) { LOG("FAIL poll: %s", strerror(errno)); break; }
         for (int i = 0; r > 0 && i < n; i++) if (p[i].revents & (POLLIN | POLLHUP | POLLERR)) drain(map[i]);
         double t = now();
         struct dx_out o = dx_tick(&S, t); handle(&o, "long press");
-        int aw = read_awake(); if (aw != S.awake) { dx_set_awake(&S, aw); LOG("Android %s (%s)", aw ? "awake" : "asleep", dx_state_name(&S)); LOG("stage display awake=%d mono_ms=%.3f hold=%d", aw, now() * 1000, S.appearance_hold);
+        WD_AT(WD_AWAKE); int aw = read_awake(); if (aw != S.awake) { dx_set_awake(&S, aw); LOG("Android %s (%s)", aw ? "awake" : "asleep", dx_state_name(&S)); LOG("stage display awake=%d mono_ms=%.3f hold=%d", aw, now() * 1000, S.appearance_hold);
             /* eink-lockscreen: keep the system up after falling asleep on the e-ink, so a6l_einklock reads
              * vendor.dualux.state = eink-asleep and takes its own wakelock before the first suspend (timed: never sticks).
              * eink-round5: 3 s (einklock polls every 250 ms, then holds its own lock through its 0.8 s entry delay); the rc
@@ -549,11 +566,13 @@ int main(int argc, char **argv) {
              * press: a fail-open before the app applied the target left sys.a6l.dualux.appearance on "<seq> eink"
              * (WM rear white wallpaper over the LCD home, user report 6 Oct). */
             if (aw && S.appearance_hold == 1 && appearance_deadline < now() + 3.0) { appearance_deadline = now() + 3.0; LOG("appearance %s: deadline restarted at wake-up", appearance_req); } }
+        WD_AT(WD_REQUEST);
         char rq[96]; if (prop_get(P_REQ, rq, sizeof rq) > 0 && strcmp(rq, req_last)) { snprintf(req_last, sizeof req_last, "%s", rq);
             const char *cmd = strchr(rq, ' '); cmd = cmd ? cmd + 1 : rq; o = dx_request(&S, cmd); handle(&o, "request"); }
         { static int last_screen = -1; if (S.screen != last_screen) { last_screen = S.screen; reader_last_act = t; } }	/* eink-round11 */
-        appearance_tick(); enforce_backlight(); enforce_frontlight();
-        reader_tick(t);
+        WD_AT(WD_APPEARANCE); appearance_tick(); WD_AT(WD_BACKLIGHT); enforce_backlight(); WD_AT(WD_FRONTLIGHT); enforce_frontlight();
+        WD_AT(WD_READER); reader_tick(t);
+        WD_AT(WD_SCAN);
         if (t >= next_slow) { next_slow = t + 1; read_cfg(); }
         if (t >= next_scan) { next_scan = t + 5;
             if (dev_fd[DEV_KEY] < 0) open_dev(DEV_KEY, key_spec); if (dev_fd[DEV_POWER] < 0) open_dev(DEV_POWER, power_spec);

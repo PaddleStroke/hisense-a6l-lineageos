@@ -48,6 +48,7 @@
  *                         ramoops crash records hold data
  *   a6l_sleep/pstore_raw  those record zones, raw (compressed dumps: decode on the PC)
  *   a6l_sleep/kmsg        the tail of the kernel log, only when loaded with klog=1 (diagnostic images)
+ *   a6l_sleep/stalls      the kernel log's tail, kept each time a suspend/resume phase takes stall_ms or more (v27)
  *   a6l_sleep/profile     (2 Dec 2026) time spent in each suspend/resume phase and in the slow device callbacks
  * LCD backlight (3 Dec 2026): on 2 Dec the LCD stayed lit and black through four suspends (65 mA instead of 20) and
  * only the current showed it. The level of the backlight when a suspend is entered is now the last column of
@@ -1134,6 +1135,111 @@ static struct sm_prof_row sm_prof_rows[SM_PROF_ROWS];
 static u32 sm_prof_nrows, sm_prof_lost_open, sm_prof_lost_rows, sm_prof_cycles, sm_prof_restarted;
 static struct tracepoint *sm_tp_dev_start, *sm_tp_dev_end, *sm_tp_phase;
 static bool sm_prof_on;
+/* Which entries were restarted (a start that never got its end): the first SM_PROF_RS different names, with counts. */
+#define SM_PROF_RS	6
+struct sm_prof_rs {
+	char name[SM_PROF_NAME];
+	u32 n;
+};
+static struct sm_prof_rs sm_prof_rs[SM_PROF_RS];
+
+/* sm_prof_lock held */
+static void sm_prof_restart_note(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < SM_PROF_RS; i++) {
+		if (!sm_prof_rs[i].n)
+			strscpy(sm_prof_rs[i].name, name, sizeof(sm_prof_rs[i].name));
+		else if (strncmp(sm_prof_rs[i].name, name, SM_PROF_NAME - 1))
+			continue;
+		sm_prof_rs[i].n++;
+		return;
+	}
+}
+
+/*
+ * Night t84 (v26): two entries into suspend spent 20 s in "freeze_processes", the freezer's limit, and by the morning
+ * the kernel log that names the tasks refusing to freeze was overwritten (the log keeps about three hours of minute
+ * cycles). A phase that takes stall_ms or more is a stall: at the end of that suspend cycle the newest SM_STALL_LOG
+ * bytes of the kernel log are copied and kept, for the SM_STALL_SLOTS latest stalls, in `a6l_sleep/stalls`.
+ */
+#define SM_STALL_SLOTS	4
+#define SM_STALL_LOG	(48 * 1024)
+
+static unsigned int stall_ms = 2000;
+module_param(stall_ms, uint, 0644);
+MODULE_PARM_DESC(stall_ms, "a suspend/resume phase this long gets the kernel log's tail kept in a6l_sleep/stalls (0: off)");
+static bool stall_test;
+module_param(stall_test, bool, 0444);
+MODULE_PARM_DESC(stall_test, "also keep the log's tail at the first suspend after boot, as stall 1 (phase \"self-test\")");
+static bool sm_stall_tested;
+
+struct sm_stall {
+	s64 wall;
+	u64 boot_ms, ns;
+	char phase[SM_PROF_OPS];
+	size_t len;
+	char *log;
+};
+static struct sm_stall sm_stalls[SM_STALL_SLOTS];	/* sm_lock */
+static u32 sm_stall_n;					/* sm_lock: stalls since boot */
+static char sm_stall_phase[SM_PROF_OPS];		/* sm_prof_lock: the longest slow phase of the cycle under way */
+static u64 sm_stall_ns;
+
+/* sm_prof_lock held. Not the sleep itself, and not "suspend_enter", which only wraps the sync and the freezing. */
+static void sm_stall_note(const char *phase, u64 ns)
+{
+	if (!stall_ms || ns < (u64)stall_ms * NSEC_PER_MSEC || ns <= sm_stall_ns)
+		return;
+	if (!strcmp(phase, "machine_suspend") || !strcmp(phase, "suspend_enter") || !strcmp(phase, "timekeeping_freeze"))
+		return;
+	sm_stall_ns = ns;
+	strscpy(sm_stall_phase, phase, sizeof(sm_stall_phase));
+}
+
+/* End of a suspend cycle, tasks running again: keep the log's tail if a phase of this cycle was a stall. */
+static void sm_stall_keep(void)
+{
+	struct kmsg_dump_iter iter;
+	char phase[SM_PROF_OPS];
+	struct sm_stall *s;
+	unsigned long flags;
+	u32 nth;
+	u64 ns;
+
+	raw_spin_lock_irqsave(&sm_prof_lock, flags);
+	ns = sm_stall_ns;
+	sm_stall_ns = 0;
+	strscpy(phase, sm_stall_phase, sizeof(phase));
+	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
+	if (stall_test && !sm_stall_tested) {
+		sm_stall_tested = true;
+		if (!ns) {
+			strscpy(phase, "self-test", sizeof(phase));
+			ns = 1;
+		}
+	}
+	if (!ns)
+		return;
+	mutex_lock(&sm_lock);
+	s = &sm_stalls[sm_stall_n % SM_STALL_SLOTS];
+	nth = ++sm_stall_n;
+	s->wall = ktime_get_real_seconds();
+	s->boot_ms = ktime_to_ms(ktime_get_boottime());
+	s->ns = ns;
+	strscpy(s->phase, phase, sizeof(s->phase));
+	s->len = 0;
+	if (!s->log)
+		s->log = kvmalloc(SM_STALL_LOG, GFP_KERNEL);
+	if (s->log) {
+		kmsg_dump_rewind(&iter);
+		kmsg_dump_get_buffer(&iter, true, s->log, SM_STALL_LOG, &s->len);
+	}
+	mutex_unlock(&sm_lock);
+	pr_warn("a6l_sleepmeter: %s took %llu ms (stall #%u): the kernel log's tail is kept in a6l_sleep/stalls\n", phase,
+		div_u64(ns, NSEC_PER_MSEC), nth);
+}
 
 static void sm_prof_begin(const struct device *dev, const char *label, int event)
 {
@@ -1154,6 +1260,7 @@ static void sm_prof_begin(const struct device *dev, const char *label, int event
 		sm_prof_open[i].event = event;
 		sm_prof_open[i].t0 = now;
 		sm_prof_restarted++;
+		sm_prof_restart_note(dev ? dev_name(dev) : label);
 		raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
 		return;
 	}
@@ -1216,10 +1323,12 @@ static void sm_prof_finish(const struct device *dev, const char *phase)
 			continue;
 		o->used = false;
 		ns = now - o->t0;
-		if (!dev)
+		if (!dev) {
 			sm_prof_account(o->label, "phase", o->event, ns);
-		else if (ns >= (u64)prof_min_us * 1000)
+			sm_stall_note(o->label, ns);
+		} else if (ns >= (u64)prof_min_us * 1000) {
 			sm_prof_account(dev_name(dev), o->label[0] ? o->label : "complete/prepare", o->event, ns);
+		}
 		break;
 	}
 	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
@@ -1310,6 +1419,7 @@ static ssize_t profile_show(struct device *dev, struct device_attribute *attr, c
 {
 	struct sm_prof_row *rows;
 	u32 n, cycles, lost_open, lost_rows, restarted;
+	struct sm_prof_rs rs[SM_PROF_RS];
 	unsigned long flags;
 	unsigned int i;
 	ssize_t len;
@@ -1326,11 +1436,18 @@ static ssize_t profile_show(struct device *dev, struct device_attribute *attr, c
 	lost_open = sm_prof_lost_open;
 	lost_rows = sm_prof_lost_rows;
 	restarted = sm_prof_restarted;
+	memcpy(rs, sm_prof_rs, sizeof(rs));
 	raw_spin_unlock_irqrestore(&sm_prof_lock, flags);
 	sort(rows, n, sizeof(*rows), sm_prof_cmp, NULL);
 	len = sysfs_emit(buf, "suspend cycles=%u rows=%u lost_open=%u lost_rows=%u restarted=%u prof_min_us=%u\n"
 			 "total_ms mean_us max_us calls event kind name (event 0x2 suspend, 0x10 resume; largest total first)\n",
 			 cycles, n, lost_open, lost_rows, restarted, prof_min_us);
+	if (rs[0].n) {
+		len += sysfs_emit_at(buf, len, "restarted, by name:");
+		for (i = 0; i < SM_PROF_RS && rs[i].n; i++)
+			len += sysfs_emit_at(buf, len, " %s=%u", rs[i].name, rs[i].n);
+		len += sysfs_emit_at(buf, len, "\n");
+	}
 	for (i = 0; i < n && len < PAGE_SIZE - 120; i++)
 		len += sysfs_emit_at(buf, len, "%llu %llu %llu %u 0x%x %s | %s\n", div_u64(rows[i].total_ns, 1000000),
 				     div_u64(div_u64(rows[i].total_ns, rows[i].calls), 1000),
@@ -1343,10 +1460,12 @@ static DEVICE_ATTR_RO(profile);
 
 static int sm_pm_notify(struct notifier_block *nb, unsigned long event, void *unused)
 {
-	if (event == PM_SUSPEND_PREPARE)
+	if (event == PM_SUSPEND_PREPARE) {
 		sm_take_report();
-	else if (event == PM_POST_SUSPEND)
+	} else if (event == PM_POST_SUSPEND) {
+		sm_stall_keep();
 		sm_prof_cycle_done();
+	}
 	return NOTIFY_DONE;
 }
 
@@ -1724,6 +1843,61 @@ static ssize_t kmsg_read(struct file *file, struct kobject *kobj, const struct b
 }
 static const BIN_ATTR_RO(kmsg, 0);
 
+/* The kept stalls as text, newest first; rebuilt at each read from offset 0. */
+#define SM_STALL_OUT	(SM_STALL_SLOTS * (SM_STALL_LOG + 160) + 200)
+static char *sm_stall_out;
+static size_t sm_stall_out_len;
+
+static ssize_t stalls_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
+			   loff_t off, size_t count)
+{
+	unsigned int i, kept;
+	ssize_t n;
+
+	mutex_lock(&sm_lock);
+	if (!sm_stall_out)
+		sm_stall_out = kvmalloc(SM_STALL_OUT, GFP_KERNEL);
+	if (!sm_stall_out) {
+		mutex_unlock(&sm_lock);
+		return -ENOMEM;
+	}
+	if (!off) {
+		kept = min_t(u32, sm_stall_n, SM_STALL_SLOTS);
+		sm_stall_out_len = scnprintf(sm_stall_out, SM_STALL_OUT,
+					     "stalls=%u (a suspend/resume phase of %u ms or more; the newest %u are kept, newest first)\n",
+					     sm_stall_n, stall_ms, kept);
+		for (i = 0; i < kept; i++) {
+			const struct sm_stall *s = &sm_stalls[(sm_stall_n - 1 - i) % SM_STALL_SLOTS];
+
+			sm_stall_out_len += scnprintf(sm_stall_out + sm_stall_out_len, SM_STALL_OUT - sm_stall_out_len,
+							      "=== stall #%u utc_s=%lld boot_ms=%llu phase=%s took_ms=%llu log_bytes=%zu\n",
+							      sm_stall_n - i, s->wall, s->boot_ms, s->phase, div_u64(s->ns, NSEC_PER_MSEC),
+							      s->log ? s->len : 0);
+			if (s->log && s->len && sm_stall_out_len + s->len <= SM_STALL_OUT) {
+				memcpy(sm_stall_out + sm_stall_out_len, s->log, s->len);
+				sm_stall_out_len += s->len;
+			}
+		}
+	}
+	n = memory_read_from_buffer(buf, count, &off, sm_stall_out, sm_stall_out_len);
+	mutex_unlock(&sm_lock);
+	return n;
+}
+static const BIN_ATTR_RO(stalls, 0);
+
+/* sm_lock held */
+static void sm_stall_free(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < SM_STALL_SLOTS; i++) {
+		kvfree(sm_stalls[i].log);
+		sm_stalls[i].log = NULL;
+		sm_stalls[i].len = 0;
+	}
+	kvfree(sm_stall_out);
+	sm_stall_out = NULL;
+}
 /* ---------------- files ---------------- */
 
 static ssize_t summary_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1763,6 +1937,14 @@ static ssize_t summary_show(struct device *dev, struct device_attribute *attr, c
 	}
 	n += sysfs_emit_at(buf, n, "backlight %s suspends_entered_lit=%u last=%d\n", sm_bl ? lcd_backlight : "(none)",
 			   sm_lit_suspends, sm_bl_suspend);
+	n += sysfs_emit_at(buf, n, "stalls=%u (a suspend/resume phase of %u ms or more%s, see a6l_sleep/stalls)", sm_stall_n, stall_ms,
+			   stall_test ? "; the first suspend after boot is kept as a self-test" : "");
+	if (sm_stall_n) {
+		const struct sm_stall *s = &sm_stalls[(sm_stall_n - 1) % SM_STALL_SLOTS];
+
+		n += sysfs_emit_at(buf, n, " last: %s %llu ms utc_s=%lld", s->phase, div_u64(s->ns, NSEC_PER_MSEC), s->wall);
+	}
+	n += sysfs_emit_at(buf, n, "\n");
 	mutex_unlock(&sm_lock);
 	return n;
 }
@@ -1853,7 +2035,7 @@ static DEVICE_ATTR_RO(rpm);
 static struct attribute *sm_attrs[] = { &dev_attr_summary.attr, &dev_attr_history.attr, &dev_attr_rpm.attr,
 					&dev_attr_pon.attr, &dev_attr_restart.attr, &dev_attr_profile.attr, NULL };
 static const struct bin_attribute *const sm_bin_attrs[] = { &bin_attr_report, &bin_attr_pstore_raw, &bin_attr_kmsg,
-							    &bin_attr_history_all, NULL };
+							    &bin_attr_history_all, &bin_attr_stalls, NULL };
 static const struct attribute_group sm_group = {
 	.name = "a6l_sleep",
 	.attrs = sm_attrs,
@@ -1932,6 +2114,7 @@ static void __exit sm_exit(void)
 	sm_report = NULL;
 	kvfree(sm_hall);
 	sm_hall = NULL;
+	sm_stall_free();
 	mutex_unlock(&sm_lock);
 }
 module_exit(sm_exit);

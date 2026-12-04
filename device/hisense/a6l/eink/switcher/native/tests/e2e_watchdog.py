@@ -45,12 +45,23 @@ check(prop("vendor.dualux.state") == "eink", "suspend: still on the e-ink")
 # 2) a second suspend counted by 'fail' only (aborted suspend also freezes tasks)
 d.send_signal(signal.SIGSTOP); time.sleep(2.2); w(SS + "/fail", 1); d.send_signal(signal.SIGCONT); time.sleep(1.0)
 check(d.poll() is None, "aborted suspend (fail counter): daemon still alive")
-# 3) a real hang: frozen without any suspend -> killed by SIGALRM, state left on the e-ink
-d.send_signal(signal.SIGSTOP); time.sleep(2.5); d.send_signal(signal.SIGCONT)
-try: rc = d.wait(5)
-except subprocess.TimeoutExpired: rc = None; d.kill()
-check(rc == -signal.SIGALRM, "real hang (no suspend): killed by SIGALRM (rc %s)" % rc)
+# 3) v27 (night t84): frozen with no suspend counted. An entry into suspend that fails in the freezer thaws the tasks
+#    before the kernel counts the failure; the loop runs again within the grace -> alive, and it says how long it was away
+d.send_signal(signal.SIGSTOP); time.sleep(2.5); d.send_signal(signal.SIGCONT); time.sleep(1.0)
+check(d.poll() is None, "frozen 2.5 s with no suspend counted: daemon still alive (grace)")
+check("with no system suspend counted (it was at: waiting for input); it runs again, no restart (#1)" in logtext(), "frozen: time away and place logged")
+check(prop("vendor.dualux.state") == "eink", "frozen: still on the e-ink")
+time.sleep(1.5)
+check(d.poll() is None, "frozen: still alive after the grace period has passed")
+# 3b) a real hang: the loop blocks for good (the LCD state file becomes a FIFO nobody writes) -> SIGALRM once the
+#     grace is over, state left on the e-ink
+os.remove(DRM + "/dpms"); os.mkfifo(DRM + "/dpms"); t_hang = time.time()
+try: rc = d.wait(9)
+except subprocess.TimeoutExpired: rc = None; d.kill(); d.wait(5)
+check(rc == -signal.SIGALRM, "real hang (loop blocked, no suspend): killed by SIGALRM (rc %s)" % rc)
+check(3.0 < time.time() - t_hang < 6.5, "real hang: killed after watchdog + grace (%.1f s)" % (time.time() - t_hang))
 check(prop("vendor.dualux.state") == "eink", "hang: published state still eink (no clean exit)")
+os.remove(DRM + "/dpms"); w(DRM + "/dpms", "On")
 # 4) init restarts it: back on the e-ink
 d = start("b")
 check(prop("vendor.dualux.state") == "eink" and r(BL + "/bl_power") == "4" and prop("persist.vendor.eink.mode") == "mirror",
