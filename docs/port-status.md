@@ -955,6 +955,13 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     - What v30 changes beyond the laptop replug: for the first time on these builds the guard's older
       rules act too (pull-up off on a wall charger, the rerun of the detection, the safety net that gives USB
       back after about a minute), so a wall charger must be tested again, Quick Charge included.
+    - **v30 flashed 4 Dec 17:05 (t90), first boot with the cable in: as v29, and the guard is in group
+      system.** Flash confirmed (vendor `0f487a4f` read back, worker exit 0; boot, dtbo, system skipped). The
+      guard's process has `Groups: 1000`; no `dac_override` denial in this boot (at a boot with the cable in
+      the guard has nothing to write, so this proves the group, not yet the write). Charger driver at 10.6 s,
+      `the port is SDP, input limit 500000 uA` at 12.1 s, pull-up released at 15.8 s, guard at 90.1 s with its
+      two lines in the kernel log; 135 modules; one kernel warning (the display-clock one); meter, gauge,
+      e-ink clock, dual-screen daemon as before. **The plug-in itself needs hands.**
     - To test on the phone (hands needed): pull the cable 10 s, put it back in the laptop, press the power
       button if the screen is off -> `A6L_CHG_GUARD usb: cable out`, `usb: soft_connect disconnect`, then
       `usb: cable in, detection done with USB data off: ... (SDP)`, `usb: soft_connect connect`, `[SDP]`
@@ -1020,8 +1027,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   guard's pull-up write is refused (file mode, guard not in group system; so on every build since v24), that
   a phone asleep at the plug-in stays off adb (known "USB while asleep"; the spare is in that state, the
   power button wakes it), and that the charger driver can end at the 2 A wall-charger limit on a result
-  that says standard port. `v30-combined` (guard in group system, refused writes logged) is staged since
-  4 Dec 16:50, not flashed. Owed: flash v30, the replug on the laptop (`look-v30-replug.sh`), a wall charger
+  that says standard port. `v30-combined` (guard in group system, refused writes logged) is on the spare
+  since 4 Dec 17:05 (t90: boots as v29, the guard has group system). Owed: the replug on the laptop
+  (`look-v30-replug.sh`), a wall charger
   (the guard's wall-charger rules act for the first time), the driver correction for the 2 A case, then the
   same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
