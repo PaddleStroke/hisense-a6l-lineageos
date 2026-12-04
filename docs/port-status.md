@@ -801,14 +801,51 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     100 mAh at the start of this charge, and after `Full` it rose 43 mAh in 17 minutes with no current
     (3,696 -> 3,739 mAh). So a night's average from the count is good to about 3 mA, not better; t80 (14.7) and
     t84 (13.4) are the same within that.
+- **Boot with the cable in: the input is not off, it is held at 500 mA (t87, 4 Dec 10:21). Fix written, not on
+  the phone yet.** Correction of the line above: the driver reports VBUS and input current as 0 whenever its
+  status is not `Charging`, so those zeros proved nothing. Measured: awake at low brightness the battery current
+  is at true zero (-8.8 to -12.7 mA read), and at true zero in all 13 plugged suspends (-8.3 mA read, against
+  -20.0 mA median unplugged in t84): the cable feeds the phone. The limit is the cause: the laptop's port is a
+  charging port (CDP, 1.275 A measured after a real plug-in), but at boot the result left in the PMIC says SDP,
+  so 500 mA, and the battery supplies whatever the phone draws beyond that (-83 to -161 mA during boot and with
+  the screen bright). Nothing looks at the port again: there is no plug-in edge (`usb-plugin` interrupt count 0),
+  and the driver never runs the detection again on a USB host. It loads at 28.4 s; USB data (the gadget's pull-up)
+  is up since 16.2 s, so a detection then would read the pull-up, not the port.
+  - Fix, as stock does it (`smblib_rerun_apsd_if_required` at the charger's probe, before USB starts):
+    `kernel/power/smbx/qcom_smbx-a6l-boot-apsd.patch` (third patch of the charger module, wired into
+    `tools/build-rom-runtime-modules.sh`): with a cable in at probe and no gadget bound to the USB controller,
+    one new detection, then the usual 1.5 s wait; with USB data already up the result is kept as before.
+    Parameter `boot_apsd` (0 = as before). Log lines `A6L_CHG boot: ...` say which case happened and what the
+    port is. And the charger group now loads from its own service at post-fs-data (`init.qcom.rc`
+    `vendor.a6l_modules_charger`, `a6l-modules.sh charger`), about 5 s before the gadget is bound; the misc group
+    still loads it if that did not happen.
+  - Checked: the driver's simulation, 108 checks pass (18 new "boot" ones: charging port left as SDP gives CDP
+    1.5 A with exactly one detection; kept at 500 mA when USB data is up; real SDP stays 500 mA; a Quick Charge
+    adapter gets one detection, not two, then 9 V; no cable; `boot_apsd=0`), and the register trace with Quick
+    Charge off is unchanged. Module built against the installed kernel without warnings, symbols and CRCs
+    match (`trial-smbx-boot-apsd.sh`). ROM static test: 6 new checks pass (its 14 bootlog failures are the same
+    at the previous commit). Not tested on the phone: needs a vendor image (v28) with the module, `init.qcom.rc`
+    and `a6l-modules.sh`; to check there, a boot on the laptop port must log `the port is CDP, input limit
+    1500000 uA` and adb must come up as before.
+- **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
+  (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
+  a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
+  **Not wired into the tracked build, only in the working folder's `build-v19.sh` and later scripts:** the new
+  kernel Image `662f91f1` (MPM built in, RPM patches) and boot `903db5a0` (`tools/release/build-release.sh`
+  still pins the October boot `ed338859` / Image `884deae2` and has never been run); the three sleep overlays
+  (`a6l-psci-osi-domains`, `a6l-mpm-system-sleep`, `a6l-sleep-xo-consumers`), absent from
+  `tools/build-rom-v2-dt.sh`; the meter's parameters `klog=1 ab_always=74,56,42` (about 3.5 mA), only in the
+  test images' `misc.txt`. The repository's e-ink clock (24 h rule) is newer than the one on the spare and
+  untested there. So a release built today would sleep at about 100 mA, not 14: to wire in before any release.
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
   21.3 h without restart, 14.7 mA average. `v26-combined` is on the spare since 3 Dec 21:51 (t82-t84): no
   suspend entered with the backlight on in 10.7 h, 13.4 mA average. **First: the 20 s stalls entering suspend
   that restart the dual-screen daemon (new with v26), and the battery SoC going down while charging (4 Dec).**
   For the stalls: `v27-combined` is on the spare since 4 Dec 09:42 (the meter keeps the kernel's list of tasks
   that refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze): after the next night,
-  read `summary` and `stalls`, and the daemon's `main loop away` lines. To look at: the
-  battery draining while plugged after a boot with the cable in (and the false "100 %" it gives),
+  read `summary` and `stalls`, and the daemon's `main loop away` lines. Next image (v28): the charger fix
+  for a boot with the cable in (written and built 4 Dec, see above). Before any release: wire the new
+  kernel, the sleep overlays and the meter's parameters into the tracked build (audit above). To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
   the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
   (0) `v23-combined` is on the spare and sleeps without restarting, plugged and unplugged (30 Nov,

@@ -54,6 +54,9 @@ on fs
 
 on post-fs-data
     write /dev/kmsg "A6L_STAGE post-fs-data"
+    # 4 Dec 2026: charger group now, before USB data starts in `on boot` (non-blocking; see the service below).
+    # persist.vendor.a6l.charger is readable here: load_persist_props runs before this vendor post-fs-data action.
+    start vendor.a6l_modules_charger
     mkdir /data/vendor 0771 root root
     mkdir /data/vendor/a6l 0770 system system
     mkdir /data/vendor/tmp 0770 root root
@@ -142,6 +145,18 @@ service a6l_display_wait /vendor/bin/a6l-modules.sh displaywait done 45
 # platform-private (r12 denial), init.svc.vendor.* is always actionable. Was: no misc group (fuel gauge, vibrator,
 # frontlight, cameras, Venus, charger guard) in an enforcing boot.
 service vendor.a6l_modules_adsp /vendor/bin/a6l-modules.sh adsp
+    user root
+    group root
+    disabled
+    oneshot
+    stdio_to_kmsg
+    seclabel u:r:vendor_modprobe:s0
+
+# 4 Dec 2026 (sleep-wake-20261124 t85-t87): the charger group (qcom-spmi-rradc + qcom_smbx, charger.txt) before USB data.
+# With the cable in at boot the charger driver must look at the port while D+/D- are still free; from the misc group
+# (after ADSP/audio, ~28 s) the gadget was already up (~16 s) and a 1.5 A charging port stayed at 500 mA. Started at
+# post-fs-data, never waited for; the misc group loads the charger group itself if this service did not.
+service vendor.a6l_modules_charger /vendor/bin/a6l-modules.sh charger
     user root
     group root
     disabled

@@ -186,6 +186,16 @@ off=$(awk '/^offcharge\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
 exp "H49 offcharge loads the charger group" "$(grep -c 'load_list charger' <<< "$off")" 1
 exp "H49 offcharge loads no other group" "$(grep -o 'load_list [a-z]*' <<< "$off" | sort -u | tr '\n' ' ')" "load_list charger "
 exp "H49 offcharge: no remoteproc/radio" "$(grep -c 'remoteproc\|a6l-radio\|camera' <<< "$off")" 0
+# ---- boot-apsd (4 Dec 2026): the charger group loads before USB data starts, so qcom_smbx can look at the port at boot
+exp "boot-apsd: charger service defined" "$(grep -c '^service vendor.a6l_modules_charger /vendor/bin/a6l-modules.sh charger$' $RC)" 1
+exp "boot-apsd: started (not waited for) at post-fs-data" "$(block '^on post-fs-data$' | grep -c '^ *start vendor.a6l_modules_charger$')/$(grep -v '^ *#' $RC | grep -c 'start vendor.a6l_modules_charger')" 1/1
+exp "boot-apsd: started before the bounded display wait" "$(block '^on post-fs-data$' | grep -n -E '^ *(start vendor.a6l_modules_charger|exec_start a6l_display_wait)$' | sed 's/^[0-9]*: *//' | tr '
+' ' ')" "start vendor.a6l_modules_charger exec_start a6l_display_wait "
+chg=$(awk '/^charger\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
+exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o 'load_list [a-z]*' <<< "$chg" | sort -u | tr '
+' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
+exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
+exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
 # ---- fastcharge-rom (29 Sep 2026): QC on with the stock limits in charger.txt, guard 9 V aware, sepolicy for the new writes
 CT=$(grep -v '^ *#' $D/modules/charger.txt | awk '$1=="qcom_smbx.ko"')
 exp "fastcharge: qcom_smbx options = stock FCC/JEITA + QC 9 V / 2.0 A ICL" "$CT" "qcom_smbx.ko fcc_max_ua=2400000 jeita_hard=1 hvdcp_enable=1 hvdcp_max_uv=9000000 hvdcp_icl_ua=2000000"

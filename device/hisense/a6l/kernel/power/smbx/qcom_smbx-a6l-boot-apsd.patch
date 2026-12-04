@@ -1,0 +1,132 @@
+# A6L boot-time port detection (4 Dec 2026, sleep-wake-20261124 t85-t87; applies on top of qcom_smbx-a6l-hvdcp.patch).
+# With the cable in when the driver starts, the APSD result found at boot was kept: the laptop's charging port (CDP,
+# 1.5 A after a real plug-in) stayed SDP / 500 mA until the cable was replugged, and the battery supplied the rest while
+# the phone was awake. Now: one APSD run at probe when a cable is in and no gadget driver is bound to the USB controller
+# (D+/D- free), as stock does at its charger probe; kept as before once USB data has started. Parameter boot_apsd (0444,
+# default 1; 0 = as before). Log: A6L_CHG boot ... The ROM loads the charger group before USB starts (init.qcom.rc
+# vendor.a6l_modules_charger). Host test: power/test/hvdcp/run-hvdcp-sim.sh (scenarios "boot").
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -23,9 +23,13 @@
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/sysfs.h>
+ #include <linux/types.h>
++#if IS_REACHABLE(CONFIG_USB_GADGET)
++#include <linux/usb/gadget.h>
++#endif
+ #include <linux/workqueue.h>
+ 
+ /* clang-format off */
+@@ -536,6 +540,7 @@
+ 	bool hv_plugged;	/* cable seen by the work (plug-in edge re-arms the APSD poll window) */
+ 	bool hv_rerun_req;	/* hvdcp_rerun written */
+ 	bool hv_susp;		/* USBIN suspend set by the abort path (was clear before): released at the unplug */
++	bool boot_apsd_run;	/* APSD was run again at probe (cable in, USB data not started): log what the port is */
+ 	int hv_reruns;
+ 	int hv_apsd_log;	/* last logged APSD status << 8 | result, -1 = none */
+ 	unsigned int hv_apsd;
+@@ -1421,6 +1426,12 @@
+ 		break;
+ 	}
+ 
++	if (chip->boot_apsd_run) {
++		chip->boot_apsd_run = false;
++		dev_info(chip->dev, "A6L_CHG boot: the port is %s, input limit %u uA\n",
++			 charger_type == POWER_SUPPLY_USB_TYPE_CDP ? "CDP" :
++			 charger_type == POWER_SUPPLY_USB_TYPE_DCP ? "DCP" : "SDP", current_ua);
++	}
+ 	mutex_lock(&chip->hv_lock);
+ 	if (!a6l_hv_owns_icl(chip))	/* A6L: at high voltage the HVDCP work owns the ICL */
+ 		smb_set_current_limit(chip, current_ua);
+@@ -1787,6 +1798,75 @@
+ 	return 0;
+ }
+ 
++/*
++ * A6L boot detection (4 Dec 2026, sleep-wake-20261124 t85-t87). With the cable already in when this driver starts
++ * there is no plug-in edge, so the APSD result found at boot was used as it was. On the laptop's charging port (CDP:
++ * 1.5 A after a real plug-in) that result is SDP, and the phone stayed at 500 mA until the cable was pulled and put
++ * back (t85: status Full, SDP, 500 mA, the battery supplying the rest while awake).
++ * Stock runs the detection again when its charger driver starts, before USB data is started (qpnp-smb2 smb2_post_init
++ * -> smblib_rerun_apsd_if_required). Same here: one APSD run at probe when a cable is in, but only while no gadget
++ * driver is bound to the USB controller, i.e. the D+ pull-up is off and D+/D- are free. With the gadget up, a new run
++ * would disturb the data connection and read the pull-up instead of the port (a6l-chg-guard Q4/Q9), so the result
++ * found at boot is then kept, as before; the ROM loads the charger group before USB starts (init.qcom.rc,
++ * vendor.a6l_modules_charger). The run happens after HVDCP_EN was written, so it also takes the place of the
++ * "DCP detected before HVDCP was enabled" run. boot_apsd=0: as before. Every case is logged (A6L_CHG boot).
++ */
++static bool boot_apsd = true;
++module_param(boot_apsd, bool, 0444);
++MODULE_PARM_DESC(boot_apsd, "A6L: cable in at probe and USB data not started: run APSD again (1, default) or keep the result found at boot (0)");
++
++static char *a6l_udc_without_gadget(void)
++{
++#if IS_REACHABLE(CONFIG_USB_GADGET)
++	return usb_get_gadget_udc_name();	/* first USB controller with no gadget driver bound, or NULL */
++#else
++	return NULL;
++#endif
++}
++
++/* returns true when APSD was started again (the status work then waits for it, as after a plug-in) */
++static bool a6l_boot_apsd(struct smb_chip *chip)
++{
++	unsigned int apsd = 0, res = 0;
++	char *udc;
++	int rc;
++
++	if (a6l_hv_present(chip) <= 0) {
++		dev_info(chip->dev, "A6L_CHG boot: no cable at probe\n");
++		return false;
++	}
++	regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd);
++	regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &res);
++	res &= APSD_RESULT_STATUS_MASK;
++	if (!boot_apsd) {
++		dev_info(chip->dev, "A6L_CHG boot: cable in, APSD 0x%02x/0x%02x (%s) kept: boot_apsd=0\n",
++			 apsd, res, a6l_hv_apsd_name(res));
++		return false;
++	}
++	udc = a6l_udc_without_gadget();
++	if (!udc) {
++		dev_info(chip->dev, "A6L_CHG boot: cable in, APSD 0x%02x/0x%02x (%s) kept: USB data has already started, a new detection would read the pull-up (a charging port stays at this limit until the cable is replugged)\n",
++			 apsd, res, a6l_hv_apsd_name(res));
++		return false;
++	}
++	kfree(udc);
++	mutex_lock(&chip->hv_lock);
++	rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD, APSD_RERUN_BIT, APSD_RERUN_BIT);
++	if (!rc) {
++		chip->hv_apsd_stale = false;	/* this run already has HVDCP_EN as configured above */
++		chip->boot_apsd_run = true;
++	}
++	mutex_unlock(&chip->hv_lock);
++	if (rc < 0) {
++		dev_warn(chip->dev, "A6L_CHG boot: cable in, APSD 0x%02x/0x%02x (%s) kept: the new detection could not be started (%d)\n",
++			 apsd, res, a6l_hv_apsd_name(res), rc);
++		return false;
++	}
++	dev_info(chip->dev, "A6L_CHG boot: cable in, USB data not started: APSD run again (found at boot: 0x%02x/0x%02x %s)\n",
++		 apsd, res, a6l_hv_apsd_name(res));
++	return true;
++}
++
+ static int smb_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
+@@ -1977,8 +2057,9 @@
+ 	a6l_hv_chip = chip;
+ 	mutex_unlock(&a6l_hv_param_lock);
+ 
+-	/* Initialise charger state */
+-	schedule_delayed_work(&chip->status_change_work, 0);
++	/* Initialise charger state (A6L: 1.5 s after a boot-time APSD run, the delay used after a plug-in) */
++	schedule_delayed_work(&chip->status_change_work,
++			      msecs_to_jiffies(a6l_boot_apsd(chip) ? 1500 : 0));
+ 
+ 	return 0;
+ }

@@ -49,7 +49,7 @@ cp "$base/drivers/power/supply/qcom_smbx.c" "$work/"
 cp "$base/drivers/input/touchscreen/edt-ft5x06.c" "$work/"
 cp "$D/stk3338/stk3338_a6l.c" "$work/"
 cp "$D/sleepmeter/a6l_sleepmeter.c" "$work/"
-for name in qcom_smbx-a6l-fcc-jeita qcom_smbx-a6l-hvdcp; do
+for name in qcom_smbx-a6l-fcc-jeita qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd; do
     tr -d '\r' < "$D/power/smbx/$name.patch" |
         patch -s --no-backup-if-mismatch "$work/qcom_smbx.c"
 done

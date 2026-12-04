@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <errno.h>
 #include <assert.h>
+/* boot-apsd (4 Dec 2026): the gadget core's helper and kfree, modelled in sim-smb2.c */
+#define IS_REACHABLE(option) 1
+char *usb_get_gadget_udc_name(void);
+static inline void kfree(const void *p) { free((void *)p); }
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int64_t s64;
 #define BIT(n) (1U << (n))

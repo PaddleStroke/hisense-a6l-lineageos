@@ -24,7 +24,7 @@ void sim_logf(const char *lvl, const char *fmt, ...)
 }
 
 /* ---------------- PM660 SMB2 + adapter model ---------------- */
-enum { AD_NONE, AD_SDP, AD_DCP, AD_QC2, AD_QC3 };
+enum { AD_NONE, AD_SDP, AD_DCP, AD_QC2, AD_QC3, AD_CDP };
 static struct {
 	u8 r[0x800];
 	int plugged, ad, vbus, apsd_t0, hv_seen;	/* hv_seen: HVDCP_EN was on when APSD ran */
@@ -40,6 +40,8 @@ static struct {
 	int n_force12, n_force9, n_force5, n_inc, n_dec, n_apsd_rerun;
 	int icl_at_first_raise;	/* ICL (uA) when the first raise command came */
 	int max_vbus;
+	int res_override;	/* boot-apsd: APSD result left by the bootloader (until the next APSD run), e.g. SDP on a CDP port */
+	int udc_free;		/* boot-apsd: the USB controller has no gadget driver bound (D+ pull-up off) */
 } m;
 static struct regmap *fake_map = (struct regmap *)0x1;
 #define R(off) m.r[(off)]
@@ -51,7 +53,7 @@ static int allow_max_uv(void)
 	}
 }
 
-static void apsd_start(void) { m.apsd_t0 = jiffies; m.pu_seen = m.pullup; m.hv_seen = !!(R(0x362) & BIT(2)); if (m.ad == AD_QC2 || m.ad == AD_QC3) m.vbus = m.plugged ? 5000000 : 0; }
+static void apsd_start(void) { m.res_override = 0; m.apsd_t0 = jiffies; m.pu_seen = m.pullup; m.hv_seen = !!(R(0x362) & BIT(2)); if (m.ad == AD_QC2 || m.ad == AD_QC3) m.vbus = m.plugged ? 5000000 : 0; }
 
 static void model_update(void)
 {
@@ -59,8 +61,10 @@ static void model_update(void)
 	u8 apsd = 0, res = 0;
 	if (m.plugged && dt >= 300) {
 		apsd |= BIT(0);
-		res = m.ad == AD_SDP ? BIT(0) : BIT(3);
-		if (m.pu_seen && m.ad != AD_SDP)
+		res = m.ad == AD_SDP ? BIT(0) : m.ad == AD_CDP ? BIT(2) : BIT(3);
+		if (m.res_override)
+			res = m.res_override;
+		else if (m.pu_seen && m.ad != AD_SDP && m.ad != AD_CDP)
 			res = m.pu_seen == 2 ? BIT(4) : BIT(1);	/* OCP / FLOAT: no BC1.2 DCP, the HVDCP algorithm does not start */
 		else if (m.hv_seen) {
 			if ((m.ad == AD_QC2 || m.ad == AD_QC3) && dt >= 1500) { apsd |= BIT(1); res |= m.ad == AD_QC3 ? BIT(6) : BIT(5); }
@@ -141,6 +145,7 @@ int devm_delayed_work_autocancel(struct device *d, struct delayed_work *w, void 
 int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *data)
 { (void)d; actions[nactions] = fn; action_data[nactions++] = data; return 0; }
 void msleep(unsigned int ms) { jiffies += ms; }
+char *usb_get_gadget_udc_name(void) { return m.udc_free ? strdup("a800000.usb") : NULL; }
 
 static void run_for(unsigned long ms)
 {
@@ -416,6 +421,47 @@ static void run_all(void)
 	reset_world(AD_QC2, 1, 1000000, 9000000); do_probe();
 	m.ramp_icl_fail = 1; run_for(12000);
 	EXPECT("failed ramp ICL: no 9 V request", m.n_force9 == 0 && !strcmp(st(), "failed"));
+
+	/* ---- boot detection (4 Dec 2026, qcom_smbx-a6l-boot-apsd.patch). Every scenario above probes with a gadget bound
+	 * (udc_free 0), where nothing changed. udc_free 1 = USB data not started when the driver probes. */
+	size_t mark;
+	/* boot 1: the laptop's charging port, left as SDP by the bootloader (phone t85), USB not started: one run -> CDP */
+	mark = sim_log_len; reset_world(AD_CDP, 1, 1000000, 9000000); m.res_override = BIT(0); m.udc_free = 1; do_probe(); run_for(5000);
+	EXPECT("boot cdp-as-sdp, USB not started: exactly one APSD run", m.n_apsd_rerun == 1);
+	EXPECT("boot cdp-as-sdp, USB not started: input limit 1.5 A", icl_reg() == 1500000);
+	{ union power_supply_propval v = { 0 }; the_psy.desc->get_property(&the_psy, POWER_SUPPLY_PROP_USB_TYPE, &v);
+	  EXPECT("boot cdp-as-sdp, USB not started: usb_type CDP", v.intval == POWER_SUPPLY_USB_TYPE_CDP); }
+	EXPECT("boot cdp-as-sdp, USB not started: both steps logged",
+	       strstr(sim_log + mark, "A6L_CHG boot: cable in, USB data not started: APSD run again (found at boot: 0x01/0x01 SDP)") &&
+	       strstr(sim_log + mark, "A6L_CHG boot: the port is CDP, input limit 1500000 uA"));
+	EXPECT("boot cdp-as-sdp, USB not started: 5 V, no HVDCP command", m.n_force9 + m.n_inc == 0 && m.max_vbus == 5000000 && !strcmp(st(), "idle"));
+	/* boot 2: same port, USB data already up: nothing is run (as before), and the log says why; a replug gives CDP */
+	mark = sim_log_len; reset_world(AD_CDP, 1, 1000000, 9000000); m.res_override = BIT(0); do_probe(); run_for(5000);
+	EXPECT("boot cdp-as-sdp, USB started: no APSD run, 500 mA as before", m.n_apsd_rerun == 0 && icl_reg() == 500000);
+	EXPECT("boot cdp-as-sdp, USB started: logged as kept", strstr(sim_log + mark, "(SDP) kept: USB data has already started") != NULL);
+	unplug(); run_for(3000); plug(AD_CDP); run_for(5000);
+	EXPECT("boot cdp-as-sdp, USB started: replug -> CDP 1.5 A, still no APSD run", icl_reg() == 1500000 && m.n_apsd_rerun == 0);
+	/* boot 3: a real SDP port, USB not started: one run, still SDP 500 mA */
+	mark = sim_log_len; reset_world(AD_SDP, 1, 1000000, 9000000); m.udc_free = 1; do_probe(); run_for(5000);
+	EXPECT("boot sdp, USB not started: one APSD run, still 500 mA, idle", m.n_apsd_rerun == 1 && icl_reg() == 500000 && !strcmp(st(), "idle"));
+	EXPECT("boot sdp, USB not started: logged SDP 500 mA", strstr(sim_log + mark, "A6L_CHG boot: the port is SDP, input limit 500000 uA") != NULL);
+	/* boot 4: QC2 adapter, USB not started: the boot run is the only one (it already has HVDCP_EN), then 9 V as usual */
+	reset_world(AD_QC2, 1, 1000000, 9000000); m.udc_free = 1; do_probe(); run_for(10000);
+	EXPECT("boot qc2, USB not started: exactly one APSD run", m.n_apsd_rerun == 1);
+	EXPECT("boot qc2, USB not started: active 9 V, FORCE_9V once", !strcmp(st(), "active") && m.vbus == 9000000 && m.n_force9 == 1 && m.n_force12 == 0);
+	EXPECT("boot qc2, USB not started: ICL <= 1 A at the voltage request, then hvdcp_icl", m.icl_at_first_raise <= 1000000 && icl_reg() == 1000000);
+	/* boot 5: wall charger with hvdcp off, USB not started: one run, 2.0 A, nothing HVDCP */
+	reset_world(AD_DCP, 0, 1000000, 9000000); m.udc_free = 1; do_probe(); run_for(5000);
+	EXPECT("boot dcp, hvdcp off, USB not started: one APSD run, 2.0 A", m.n_apsd_rerun == 1 && icl_reg() == 2000000);
+	EXPECT("boot dcp, hvdcp off, USB not started: state off, no HVDCP command", !strcmp(st(), "off") && m.n_force9 + m.n_force5 + m.n_force12 + m.n_inc == 0 && !(R(0x362) & BIT(2)));
+	/* boot 6: no cable at probe: nothing is run; a later plug-in is detected as usual */
+	mark = sim_log_len; reset_world(AD_NONE, 1, 1000000, 9000000); m.udc_free = 1; do_probe(); run_for(3000);
+	EXPECT("boot without a cable: no APSD run, logged", m.n_apsd_rerun == 0 && strstr(sim_log + mark, "A6L_CHG boot: no cable at probe") != NULL);
+	plug(AD_CDP); run_for(5000);
+	EXPECT("boot without a cable, CDP plugged later: 1.5 A, no APSD run", icl_reg() == 1500000 && m.n_apsd_rerun == 0);
+	/* boot 7: boot_apsd=0 keeps the result found at boot */
+	mark = sim_log_len; reset_world(AD_CDP, 1, 1000000, 9000000); m.res_override = BIT(0); m.udc_free = 1; boot_apsd = false; do_probe(); run_for(5000); boot_apsd = true;
+	EXPECT("boot_apsd=0: no APSD run, 500 mA, logged", m.n_apsd_rerun == 0 && icl_reg() == 500000 && strstr(sim_log + mark, "kept: boot_apsd=0") != NULL);
 }
 #endif
 

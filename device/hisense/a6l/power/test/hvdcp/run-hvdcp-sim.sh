@@ -5,6 +5,8 @@
 set -e; S=$(cd "$(dirname "$0")" && pwd); SRC=$1; P=${2:-$S/../../../kernel/power/smbx}; W=$(mktemp -d)
 cp "$SRC" $W/old.c; tr -d '\r' < $P/qcom_smbx-a6l-fcc-jeita.patch | patch -s -p4 --no-backup-if-mismatch $W/old.c
 cp $W/old.c $W/new.c; tr -d '\r' < $P/qcom_smbx-a6l-hvdcp.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
+# boot-apsd (4 Dec 2026): the boot-time port detection, on top of hvdcp (scenarios "boot"; the off trace has a gadget bound = unchanged)
+tr -d '\r' < $P/qcom_smbx-a6l-boot-apsd.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
 CF="-g -O1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-pointer-sign -fsanitize=address,undefined -fno-sanitize-recover=all -I$S"
 gcc $CF -DQCOM_SMBX_C="\"$W/new.c\"" -o $W/sim-new $S/sim-smb2.c
 gcc $CF -DA6L_OLD_DRIVER -DQCOM_SMBX_C="\"$W/old.c\"" -o $W/sim-old $S/sim-smb2.c

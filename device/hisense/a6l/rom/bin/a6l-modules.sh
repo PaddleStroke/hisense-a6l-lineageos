@@ -1,6 +1,6 @@
 #!/vendor/bin/sh
 # A6L rom-v1/rom-v2 module loader (agent flash; rom-v2 groups misc/charger + audio fallback by agent merge, 25 Sep 2026). Replaces the bundle run.sh insmod sequences proven from RAM on the phone.
-# usage: a6l-modules.sh display|adsp|misc|offcharge|bootinfo|displaywait <gpu|done> <max_s>   (display also loads the base group)
+# usage: a6l-modules.sh display|adsp|charger|misc|offcharge|bootinfo|displaywait <gpu|done> <max_s>   (display also loads the base group)
 # Lists: /vendor/etc/a6l/modules/<group>.txt, one "file.ko [params...]" per line, '#' comments, loaded in order.
 # Never rmmod msm (oops in adreno_remove). Everything is logged to the kernel log (stdio_to_kmsg) with prefix A6L_ROM.
 M=/vendor/lib/modules
@@ -251,6 +251,15 @@ adsp)
     if insmod $M/tmd3702.ko; then
         for b in /sys/bus/i2c/devices/i2c-*; do readlink -f "$b" | grep -q c176000 && { echo "tmd3702 0x49" > $b/new_device; log "adsp: tmd3702 on ${b##*/}"; }; done
     fi
+    ;;
+charger)
+    # 4 Dec 2026 (sleep-wake-20261124 t85-t87): the charger group on its own, started at post-fs-data (init.qcom.rc
+    # vendor.a6l_modules_charger), i.e. BEFORE USB data starts (`on boot`: adbd, then the gadget is bound). With the cable in
+    # at boot, qcom_smbx then runs the port detection again while D+/D- are free (kernel/power/smbx
+    # qcom_smbx-a6l-boot-apsd.patch), as stock does; loaded from the misc group (~28 s, USB up since ~16 s) it had to keep
+    # what the bootloader left, and the laptop's 1.5 A charging port stayed at 500 mA until the cable was replugged.
+    # The misc group still calls load_list charger: loaded modules are skipped, so it only acts if this one did not run.
+    if [ "$(getprop persist.vendor.a6l.charger)" = 1 ]; then load_list charger; else log "charger: charger driver NOT loaded (persist.vendor.a6l.charger != 1; PMIC defaults)"; fi
     ;;
 misc)
     # rom-v2: fuel gauge, vibrator, flash LED, e-ink frontlight, cameras (probe only); charger only when enabled
