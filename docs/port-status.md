@@ -802,7 +802,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     (3,696 -> 3,739 mAh). So a night's average from the count is good to about 3 mA, not better; t80 (14.7) and
     t84 (13.4) are the same within that.
 - **Boot with the cable in: the input is not off, it is held at 500 mA (t87, 4 Dec 10:21). Fix written, not on
-  the phone yet.** Correction of the line above: the driver reports VBUS and input current as 0 whenever its
+  the phone yet.** **Read with the t88 result below: the statement in this entry that the laptop's port is a
+  charging port is wrong (the CDP reading came from a detection disturbed by the phone's own USB data); 500 mA
+  is the right limit on that port.** Correction of the line above: the driver reports VBUS and input current as 0 whenever its
   status is not `Charging`, so those zeros proved nothing. Measured: awake at low brightness the battery current
   is at true zero (-8.8 to -12.7 mA read), and at true zero in all 13 plugged suspends (-8.3 mA read, against
   -20.0 mA median unplugged in t84): the cable feeds the phone. The limit is the cause: the laptop's port is a
@@ -836,6 +838,36 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     cable in, USB data not started: APSD run again (found at boot: ... SDP)`, then `the port is CDP, input limit
     1500000 uA`; `usb_type` `[CDP]`, `current_max` 1500000; adb up as before; no SELinux denial for the new
     service; the misc group still ends with `done`.
+  - **v28 flashed 4 Dec 11:20 (t88): the fix does what it was written to do, and its answer corrects the
+    diagnosis above. The laptop's port is a standard 500 mA port, not a charging port.** Flash confirmed
+    (vendor `f3080e8f` read back, worker exit 0), Android up, adb up at the usual time. The charger group loads
+    at 10.25 s (v27: 27 s inside the misc group), the driver at 10.58 s, 5.1 s before the USB pull-up is released
+    (15.68 s): `A6L_CHG boot: cable in, USB data not started: APSD run again (found at boot: 0x01/0x01 SDP)`,
+    then at 12.09 s `the port is SDP, input limit 500000 uA`. So a detection with the phone's USB lines quiet
+    says SDP, as the PMIC's own detection at power-up does (lines quiet too: the processor is in reset).
+    - Every detection in the 40 saved kernel logs (`look-t88-plugins.sh`): SDP at every boot; at plug-ins with
+      Android running, CDP in six logs (successive reads of the same boot repeat an event: at least three
+      separate plug-ins), FLOAT in three logs and OCP in one (for those four it was not checked that the cable
+      went to the laptop). The phone is on laptop bus 3 port 2, a USB 2.0 root port, enumerated at 480 Mbit/s,
+      500 mA declared. A charging port read cleanly reads CDP every time; this one never does when the lines
+      are quiet. At a plug-in the USB controller wakes within 5 ms (`QSCRATCH restore`) with the gadget's
+      pull-up up, on the two wires the detection is measuring for the next 0.9 s. This was already known for
+      wall chargers (the guard's notes Q4 and Q9: OCP/FLOAT instead of DCP, DCP on the laptop at boot); I did
+      not apply it to the CDP reading of t87 and took "CDP, 1.275 A" as the port's nature. It was the artefact.
+    - What this changes: 500 mA after a boot on this port is right, and a battery that goes down with the
+      screen bright on a 500 mA port is what any phone does there. The fault is the other way round: **after a
+      real plug-in into a standard port the phone may read CDP and take up to 1.5 A** (1.275 A measured), or
+      FLOAT/OCP. Stock avoids it by starting USB data only after the detection.
+    - Rest of the boot against v27: same warning and error counts; modules 135; sensors, meter, gauge, e-ink
+      clock and dual-screen daemon as before. One new SELinux denial, harmless: the ADSP group's loop over the
+      IIO devices (`a6l-modules.sh`, looking for the three `qcom-smgr-*` sensors) now meets the charger's ADC
+      (`adc@4500`, label `sysfs_thermal`), which was not loaded yet at that point before; the three sensors are
+      found and work. `Handover signaled, but it already happened` 2 times (1 to 3 in earlier boots).
+    - v28 stays on the spare: the boot-time detection is now clean and the charger is under control 16 s
+      earlier. Next for the charger (not started, to decide): a clean detection at every plug-in, either in
+      the guard (pull-up off, one new detection, pull-up on: about 2 s of USB data later at each plug-in,
+      vendor image only) or in the kernel (pull-up held until the detection is done, as stock: needs a new
+      boot image).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -889,8 +921,10 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   For the stalls: `v27-combined` is on the spare since 4 Dec 09:42 (the meter keeps the kernel's list of tasks
   that refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze): after the next night,
   read `summary` and `stalls`, and the daemon's `main loop away` lines. `v28-combined` (the charger fix
-  for a boot with the cable in) is built and staged since 4 Dec and waits for the go to flash; then t88
-  (`look-v28-boot.sh`), the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged. The new
+  for a boot with the cable in) is on the spare since 4 Dec 11:20 (t88: the detection before USB data works
+  and says SDP; the laptop's port is a standard port, the CDP readings after a plug-in were the artefact).
+  Owed on v28: the hand tests (both touchscreens, the 2 Dec sequence) and a night unplugged for the stalls.
+  To decide: a clean detection at every plug-in (today a standard port can be read as CDP, 1.5 A). The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
