@@ -462,6 +462,49 @@ static void run_all(void)
 	/* boot 7: boot_apsd=0 keeps the result found at boot */
 	mark = sim_log_len; reset_world(AD_CDP, 1, 1000000, 9000000); m.res_override = BIT(0); m.udc_free = 1; boot_apsd = false; do_probe(); run_for(5000); boot_apsd = true;
 	EXPECT("boot_apsd=0: no APSD run, 500 mA, logged", m.n_apsd_rerun == 0 && icl_reg() == 500000 && strstr(sim_log + mark, "kept: boot_apsd=0") != NULL);
+
+	/* ---- port read-out and log channel for the charger guard (4 Dec 2026, qcom_smbx-a6l-usb-port.patch): usb_port is
+	 * read live from the registers (cable, APSD done, APSD result), guard_log prints one line; neither writes a register */
+	{
+		char b[4096]; int nw;
+		reset_world(AD_NONE, 1, 1000000, 9000000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: no charger bound -> present=-1", !strcmp(b, "present=-1 done=0 apsd=0x00/0x00 (nodev)\n"));
+		do_probe(); run_for(3000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: no cable -> present=0, not done", !strncmp(b, "present=0 done=0 ", 17));
+		plug(AD_SDP);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: just plugged -> present=1, detection not done yet", !strncmp(b, "present=1 done=0 ", 17));
+		run_for(3000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: SDP after the detection -> present=1 done=1 result 0x01 (SDP)", !strncmp(b, "present=1 done=1 apsd=0x", 24) && strstr(b, "/0x01 (SDP)\n") != NULL);
+		unplug(); run_for(3000); plug(AD_CDP); run_for(3000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: CDP -> result 0x04 (CDP)", !strncmp(b, "present=1 done=1 ", 17) && strstr(b, "/0x04 (CDP)\n") != NULL);
+		unplug(); run_for(3000); m.pullup = 2; plug(AD_DCP); run_for(3000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: wall charger read with the pull-up up -> result 0x10 (FLOAT)", !strncmp(b, "present=1 done=1 ", 17) && strstr(b, "/0x10 (FLOAT)\n") != NULL);
+		/* the input suspended (what the guard does when hot/cold): the power supply says offline, the cable is still in */
+		{ union power_supply_propval v = { 0 };
+		  R(0x340) |= BIT(0); the_psy.desc->get_property(&the_psy, POWER_SUPPLY_PROP_ONLINE, &v);
+		  a6l_port_ops.get(b, &__param_usb_port);
+		  EXPECT("port: input suspended -> online 0 but present=1", v.intval == 0 && !strncmp(b, "present=1 ", 10));
+		  R(0x340) &= ~BIT(0); }
+		unplug(); run_for(3000);
+		a6l_port_ops.get(b, &__param_usb_port);
+		EXPECT("port: unplugged -> present=0", !strncmp(b, "present=0 ", 10));
+		nw = m.n_force12 + m.n_force9 + m.n_force5 + m.n_inc + m.n_dec + m.n_apsd_rerun;
+		mark = sim_log_len;
+		set_param(&a6l_guard_log_ops, &__param_guard_log, "usb: soft_connect disconnect (cable out)\nsecond line");
+		EXPECT("guard_log: one line, cut at the newline", strstr(sim_log + mark, "A6L_CHG_GUARD usb: soft_connect disconnect (cable out)\n") && !strstr(sim_log + mark, "second line"));
+		mark = sim_log_len;
+		{ char big[600]; memset(big, 'x', sizeof(big) - 1); big[10] = 7; big[sizeof(big) - 1] = 0;
+		  set_param(&a6l_guard_log_ops, &__param_guard_log, big);
+		  EXPECT("guard_log: long line cut at 239 characters, control character replaced",
+			 strstr(sim_log + mark, "A6L_CHG_GUARD xxxxxxxxxx?xxx") && sim_log_len - mark < 300); }
+		EXPECT("port/guard_log: no charger command", nw == m.n_force12 + m.n_force9 + m.n_force5 + m.n_inc + m.n_dec + m.n_apsd_rerun);
+	}
 }
 #endif
 

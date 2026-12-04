@@ -195,7 +195,12 @@ chg=$(awk '/^charger\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
 exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o 'load_list [a-z]*' <<< "$chg" | sort -u | tr '
 ' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
 exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
-exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+# clean port detection at every plug-in (4 Dec 2026, guard Q10): the driver gives the cable and the detection state,
+# the guard holds the USB pull-up off while the cable is out
+exp "usb-port: the driver patch adds both parameters" "$(grep -c -E '^\+module_param_cb\((usb_port, &a6l_port_ops, NULL, 0444|guard_log, &a6l_guard_log_ops, NULL, 0200)\);' $D/../kernel/power/smbx/qcom_smbx-a6l-usb-port.patch)" 2
+exp "usb-port: the guard reads the cable from usb_port, not from online" "$(grep -c 'pp=$(rd $HVP/usb_port)' $D/../power/rom/a6l-chg-guard.sh)/$(grep -c '\[ "$pu" = disconnect \] || pu_write disconnect' $D/../power/rom/a6l-chg-guard.sh)" 1/1
+exp "usb-port: the parameters are covered by the guard's SELinux label" "$(grep -c '^genfscon sysfs /module/qcom_smbx/parameters  *u:object_r:sysfs_a6l_chg_param:s0' $D/sepolicy/vendor/genfs_contexts)" 1
 # sleep wiring (4 Dec 2026): what makes the phone sleep at about 14 mA is part of a full build, not only of test images
 exp "sleep: the meter line holds the three pins low and has no test parameter" "$(grep -v '^#' $D/modules/misc.txt | grep '^a6l_sleepmeter.ko' | tr -d '\r')" "a6l_sleepmeter.ko klog=1 ab_always=74,56,42"
 exp "sleep: the DT build merges the three overlays in order" "$(grep -c 'for n in a6l-psci-osi-domains a6l-mpm-system-sleep a6l-sleep-xo-consumers; do' $D/../../../../tools/build-rom-v2-dt.sh)" 1

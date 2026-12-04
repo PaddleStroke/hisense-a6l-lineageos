@@ -330,6 +330,58 @@ kill $GP 2>/dev/null; wait $GP 2>/dev/null
 exp "Q9 no ERROR" "$(grep -c ERROR $W/q9.log)" 0
 echo "not attached" > $U2/a800000.usb/state
 echo "Unknown SDP CDP [DCP]" > $G/c/usb_type
+# Q10 (4 Dec 2026): the port is detected with the phone's USB data off at every plug-in. usb_port (qcom_smbx) = the cable
+# and the detection, read live. Every case above runs without usb_port = the guard as it was. The kernel's side is played
+# by hand: after a soft disconnect the UDC state is "not attached" (dwc3), after a connect on a host "configured".
+UF=$U2/a800000.usb; pt() { echo "$1" > $H2/usb_port; }; sc() { cat $UF/soft_connect; }
+OUTP="present=0 done=0 apsd=0x00/0x00 (none)"; SDPP="present=1 done=1 apsd=0x01/0x01 (SDP)"; RUNP="present=1 done=0 apsd=0x00/0x00 (none)"
+out10() { pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.2; sc; echo "not attached" > $UF/state; }
+host10() { pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2; sc; echo configured > $UF/state; }
+Q10G() { OUT_WAIT=0.3 APSD_WAIT_N=15 APSD_WAIT_STEP=0.1 QG; }
+echo 250 > $G/b/temp; echo 3900000 > $G/b/voltage_now; echo 1 > $H2/hvdcp_enable; : > $H2/hvdcp_rerun
+echo "state=idle qc=0 apsd=0x01/0x01" > $H2/hvdcp_status; echo g1 > $UF/function; echo connect > $UF/soft_connect; echo configured > $UF/state
+echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; pt "$SDPP"
+Q10G > $W/q10.log 2>&1 & GP=$!; sleep 1.2
+exp "Q10 on a USB host when the guard starts: untouched, nothing logged" "$(sc)/$(grep -c 'usb:' $W/q10.log)" connect/0
+# glitches 0.7 s apart: the guard's two reads are OUT_WAIT (0.3 s) apart, so they can never fall into two glitches
+i=0; while [ $i -lt 6 ]; do pt "$OUTP"; sleep 0.05; pt "$SDPP"; sleep 0.65; i=$((i + 1)); done
+exp "Q10 present=0 for 50 ms, six times: never disconnected (an unplug counts when read twice)" "$(sc)/$(grep -c 'soft_connect disconnect' $W/q10.log)" connect/0
+echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.2
+exp "Q10 online=0 with the cable in (Q7 glitch, or input suspended): connected, nothing logged" "$(sc)/$(grep -c 'usb:' $W/q10.log)" connect/0
+echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type
+exp "Q10 cable out -> USB data off" "$(out10)/$(grep -c 'usb: cable out' $W/q10.log)/$(grep -c 'soft_connect disconnect' $W/q10.log)" disconnect/1/1
+sleep 1.2; exp "Q10 still out: disconnect written once (no 'UDC had already stopped' every period)" "$(grep -c 'soft_connect disconnect' $W/q10.log)" 1
+pt "$RUNP"; sleep 0.5
+exp "Q10 cable in, detection still running: USB data stays off" "$(sc)" disconnect
+exp "Q10 laptop port: detection done with USB data off, then connected" "$(host10)/$(grep -c 'cable in, detection done with USB data off: present=1 done=1 apsd=0x01/0x01 (SDP)' $W/q10.log)" connect/1
+out10 > /dev/null; echo "state=wait qc=0 apsd=0x09/0x08" > $H2/hvdcp_status
+pt "present=1 done=1 apsd=0x09/0x08 (DCP)"; echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; sleep 1.2
+exp "Q10 wall charger, clean detection: USB data stays off (Quick Charge can run)" "$(sc)/$(grep -c 'detection done with USB data off: present=1 done=1 apsd=0x09/0x08 (DCP)' $W/q10.log)" disconnect/1
+echo configured > $UF/state; sleep 1.2
+exp "Q10 a clean DCP result is not overridden by a UDC host state" "$(sc)" disconnect
+echo "state=idle qc=0 apsd=0x01/0x01" > $H2/hvdcp_status
+out10 > /dev/null; pt "$SDPP"; sleep 1.2
+exp "Q10 cable in on a host while the input is not in use (online=0): connected by the detection result" "$(sc)" connect
+echo configured > $UF/state
+out10 > /dev/null; pt "$RUNP"; echo 1 > $G/c/online; : > $G/c/usb_type; sleep 2.6
+exp "Q10 detection never finishes: USB data started anyway after the wait, logged" "$(sc)/$(grep -c 'detection not finished after 15x0.1s' $W/q10.log)" connect/1
+echo configured > $UF/state
+out10 > /dev/null; : > $UF/function; sleep 0.6; echo owner-connect > $UF/soft_connect; echo g1 > $UF/function; sleep 1.2
+exp "Q10 gadget bound again while unplugged: its pull-up is taken off again" "$(sc)" disconnect
+echo connect > $UF/soft_connect; echo configured > $UF/state     # a new binding the guard did not see: pull-up up, host seen
+pt "present=1 done=1 apsd=0x05/0x04 (CDP)"; echo 1 > $G/c/online; echo "Unknown SDP [CDP] DCP" > $G/c/usb_type; sleep 1.2
+exp "Q10 pull-up was up at the plug-in after all: connected, the result is logged as not trusted" "$(sc)/$(grep -c 'detection not trusted' $W/q10.log)" connect/1
+exp "Q10 out again" "$(out10)" disconnect
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
+exp "Q10 guard stopped while unplugged (SIGTERM) -> pull-up given back" "$(sc)" connect
+exp "Q10 no ERROR" "$(grep -c ERROR $W/q10.log)" 0
+echo untouched > $UF/soft_connect; PULLUP=0 Q10G > $W/q10p.log 2>&1 & GP=$!; sleep 1.2
+exp "Q10 persist.vendor.a6l.chg.pullup=0 -> gadget untouched while unplugged" "$(sc)" untouched
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
+: > $H2/guard_log; echo connect > $UF/soft_connect; Q10G > $W/q10l.log 2>&1 & GP=$!; sleep 1.2
+exp "Q10 guard_log present: the guard's lines go to the driver's log channel, not to stdout" "$(grep -c . $W/q10l.log)/$(grep -c '^usb: soft_connect disconnect (online=0 .*present=0 done=0' $H2/guard_log)" 0/1
+kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/guard_log $H2/usb_port
+echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo "not attached" > $UF/state; echo connect > $UF/soft_connect
 # without the HVDCP parameters (older qcom_smbx, charger not loaded yet) the guard behaves as before
 rm -rf $H2; QG > $W/q5.log 2>&1 & GP=$!
 exp "Q no hvdcp params: normal DCP unchanged" "$(st 250 3900000)" 2000000/1

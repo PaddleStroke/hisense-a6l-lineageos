@@ -43,6 +43,7 @@ struct device { struct device *parent; };
 #define dev_info(d, ...) sim_logf("I", __VA_ARGS__)
 #define dev_dbg(d, ...) do { } while (0)
 #define pr_err(...) sim_logf("E", __VA_ARGS__)
+#define pr_info(...) sim_logf("I", __VA_ARGS__)
 static inline int dev_err_probe(struct device *d, int rc, const char *fmt, ...) { (void)d; sim_logf("E", "probe error %d: %s", rc, fmt); return rc; }
 static inline int sysfs_emit(char *buf, const char *fmt, ...) { va_list a; int n; va_start(a, fmt); n = vsnprintf(buf, 4096, fmt, a); va_end(a); return n; }
 static inline int sysfs_emit_at(char *buf, int at, const char *fmt, ...) { va_list a; int n; assert(at >= 0 && at < 4096); va_start(a, fmt); n = vsnprintf(buf + at, 4096 - at, fmt, a); va_end(a); return n < 4096 - at ? n : 4095 - at; }

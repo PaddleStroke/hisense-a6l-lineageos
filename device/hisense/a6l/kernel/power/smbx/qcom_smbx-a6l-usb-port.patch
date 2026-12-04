@@ -1,0 +1,82 @@
+# A6L port read-out and log channel for the charger guard (4 Dec 2026, sleep-wake-20261124 t88; applies on top of
+# qcom_smbx-a6l-boot-apsd.patch). Two module parameters, no register write:
+#   usb_port  (0444) "present=<1|0|-1> done=<1|0> apsd=0x<status>/0x<result> (<name>)": USBIN plug-in status, APSD done
+#             bit and APSD result, read from the PMIC at every read (`online` is the power path, not the cable).
+#   guard_log (0200) a line written here is logged as "A6L_CHG_GUARD <line>" (on a user build the guard's own output
+#             does not reach the kernel log).
+# Used by a6l-chg-guard.sh Q10: the USB pull-up stays off while the cable is out and comes back once the detection is
+# done, so the port is detected with the data lines quiet, as stock does. Without these parameters the guard behaves
+# as before. Host test: power/test/hvdcp/run-hvdcp-sim.sh (scenarios "port").
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -1815,6 +1815,70 @@
+ module_param(boot_apsd, bool, 0444);
+ MODULE_PARM_DESC(boot_apsd, "A6L: cable in at probe and USB data not started: run APSD again (1, default) or keep the result found at boot (0)");
+ 
++/*
++ * A6L port read-out and log channel for the charger guard (4 Dec 2026, sleep-wake-20261124 t88).
++ * At a plug-in with Android running, the phone's own USB data (D+ pull-up of the gadget) is up while APSD runs, and
++ * a standard 500 mA port was read as CDP (1.5 A taken), FLOAT or OCP; every detection with the data lines quiet said
++ * SDP. Stock starts USB data only after the detection. The guard (a6l-chg-guard.sh, Q10) now keeps the pull-up off
++ * while the cable is out and restores it once the detection is done. For that it needs two things the power supply
++ * does not give: `online` is the power path (0 while the input is suspended, and seen 0 for a moment on a USB host),
++ * not the cable; and usb_type has no "detection not finished yet" value that a shell can tell from an error.
++ *   usb_port  (0444): "present=<1|0|-1> done=<1|0> apsd=0x<status>/0x<result> (<name>)", read from the PMIC at every
++ *             read: USBIN plug-in status, APSD done bit, APSD result. present=-1: no charger bound, or a read failed.
++ *   guard_log (0200): one line written here goes to the kernel log as "A6L_CHG_GUARD <line>". On a user build the
++ *             guard's own output never reaches the log (its stdout to /dev/kmsg_debug is denied), so its decisions
++ *             about the pull-up could not be read back after a test.
++ * Neither writes a register.
++ */
++static int a6l_port_get(char *buf, const struct kernel_param *kp)
++{
++	struct smb_chip *chip;
++	unsigned int apsd = 0, res = 0;
++	int present;
++
++	mutex_lock(&a6l_hv_param_lock);
++	chip = a6l_hv_chip;
++	if (!chip) {
++		mutex_unlock(&a6l_hv_param_lock);
++		return sysfs_emit(buf, "present=-1 done=0 apsd=0x00/0x00 (nodev)\n");
++	}
++	present = a6l_hv_present(chip);
++	if (regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd) < 0 ||
++	    regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &res) < 0)
++		present = -1;
++	mutex_unlock(&a6l_hv_param_lock);
++	if (present < 0)
++		return sysfs_emit(buf, "present=-1 done=0 apsd=0x00/0x00 (read error)\n");
++	res &= APSD_RESULT_STATUS_MASK;
++	return sysfs_emit(buf, "present=%d done=%d apsd=0x%02x/0x%02x (%s)\n", present,
++			  !!(apsd & APSD_DTC_STATUS_DONE_BIT), apsd & 0xff, res, a6l_hv_apsd_name(res));
++}
++
++static const struct kernel_param_ops a6l_port_ops = {
++	.get = a6l_port_get,
++};
++module_param_cb(usb_port, &a6l_port_ops, NULL, 0444);
++MODULE_PARM_DESC(usb_port, "A6L: cable present, APSD done, APSD result, read live from the PMIC (read-only)");
++
++static int a6l_guard_log_set(const char *val, const struct kernel_param *kp)
++{
++	char line[240];
++	size_t n;
++
++	/* one printable line, cut at the first newline */
++	for (n = 0; n < sizeof(line) - 1 && val[n] && val[n] != '\n'; n++)
++		line[n] = (val[n] < 0x20 || val[n] > 0x7e) ? '?' : val[n];
++	line[n] = 0;
++	pr_info("A6L_CHG_GUARD %s\n", line);
++	return 0;
++}
++
++static const struct kernel_param_ops a6l_guard_log_ops = {
++	.set = a6l_guard_log_set,
++};
++module_param_cb(guard_log, &a6l_guard_log_ops, NULL, 0200);
++MODULE_PARM_DESC(guard_log, "A6L: a line written here is logged as A6L_CHG_GUARD <line> (write-only, for a6l-chg-guard.sh)");
++
+ static char *a6l_udc_without_gadget(void)
+ {
+ #if IS_REACHABLE(CONFIG_USB_GADGET)

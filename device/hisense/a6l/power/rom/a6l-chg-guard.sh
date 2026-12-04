@@ -71,6 +71,24 @@
 #     saw the cable unplugged (online != 1) at least once, i.e. never on the boot-time state; and a safety net
 #     reconnects any pull-up we removed once it has been off for PU_MAX (4) evaluations (~1 min) without QC reaching
 #     wait/verify/active, and then leaves the pull-up alone until the next unplug.
+#  Q10 (4 Dec 2026, sleep-wake-20261124 t88): the port is detected with the phone's own USB data off, at every plug-in.
+#     With Android running the gadget pull-up was up when the cable went in (the USB controller wakes within 5 ms, the
+#     detection takes about 0.9 s), and a standard 500 mA laptop port was read as CDP (1.5 A taken), FLOAT or OCP; every
+#     detection with the data lines quiet said SDP. Stock starts USB data only after the detection. Now, with the
+#     driver's usb_port parameter (qcom_smbx-a6l-usb-port.patch: USBIN plug-in status + APSD done + result, read live):
+#      - cable out (present=0 read twice, OUT_WAIT apart; `online` alone still never disconnects, Q7) -> soft_connect
+#        disconnect, written once per binding (the kernel logs an error when a stopped UDC is stopped again);
+#      - cable in after that -> wait for the detection (<= APSD_WAIT_N x APSD_WAIT_STEP = 3 s), then the rules above
+#        decide from a clean result: SDP/CDP/unknown -> connect (adb/MTP about 1-2 s after the plug-in), DCP -> stays
+#        off for Quick Charge (Q9 safety net unchanged). A clean result is not overridden by the UDC state (Q7/Q8 are
+#        for results read with the pull-up up). Detection not finished in time -> connect anyway (never leave USB dead).
+#      - cable in while the input is not in use (`online` 0: suspended when hot/cold/over-voltage) -> connect when the
+#        detection says USB host.
+#     Not covered, behaves as before and says so in the log: a cable put back within OUT_WAIT of pulling it, a plug-in
+#     before the guard runs (boot: the driver's own boot detection covers it), the gadget bound again while unplugged
+#     and not seen (unbind + bind inside one TICK). Without usb_port (older qcom_smbx) nothing changes.
+#     The guard's lines also go to the driver's guard_log parameter when it exists: on a user build this script's
+#     output does not reach the kernel log (write to /dev/kmsg_debug denied), so the decisions could not be read back.
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
 PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
@@ -82,7 +100,9 @@ WARM_VMAX=4100000; WARM_VRES=4050000; OV=4420000; OV_RES=4350000
 COOL_ICL=700000; WARM_ICL=750000; SRC_DEFAULT=500000
 HVP=${HVP:-/sys/module/qcom_smbx/parameters}; UDCC=${UDCC:-/sys/class/udc}
 HVHYST=20; HV_WAIT_N=${HV_WAIT_N:-20}; HV_WAIT_STEP=${HV_WAIT_STEP:-0.2}
-log() { echo "A6L_CHG_GUARD $*"; }
+OUT_WAIT=${OUT_WAIT:-$TICK}; APSD_WAIT_N=${APSD_WAIT_N:-15}; APSD_WAIT_STEP=${APSD_WAIT_STEP:-0.2}
+# Q10: through the driver's log channel when it is there (kernel log on every build), else stdout (init: stdio_to_kmsg)
+log() { [ -e $HVP/guard_log ] && ( echo "$*" > $HVP/guard_log ) 2>/dev/null && return 0; echo "A6L_CHG_GUARD $*"; }
 rd() { cat "$1" 2>/dev/null; }
 # write in a subshell: a failed redirection must not abort the daemon; the exit status reports the write result
 wr() { [ -e "$1" ] && ( echo "$2" > "$1" ) 2>/dev/null; }
@@ -96,6 +116,16 @@ apsd_disturbed() {  # Q8: APSD result (hvdcp_status apsd=0xSS/0xRR) has OCP (0x0
     case "$x" in [0-9a-fA-F][0-9a-fA-F]) [ $(( 0x$x & 0x12 )) -ne 0 ];; *) return 1;; esac
 }
 PU_MAX=${PU_MAX:-4}
+port() {            # Q10: usb_port = "present=1 done=1 apsd=0x01/0x01 (SDP)". pres = 1 / 0 / "" (no such parameter, or -1)
+    pp=$(rd $HVP/usb_port)
+    case "$pp" in *present=1*) pres=1;; *present=0*) pres=0;; *) pres="";; esac
+    case "$pp" in *done=1*) adone=1;; *) adone=0;; esac
+}
+port_host() {       # Q10: the finished detection says USB host (SDP 0x01 / CDP 0x04) and nothing else (OCP/DCP/FLOAT)
+    [ "$adone" = 1 ] || return 1
+    x=${pp#*apsd=0x}; x=${x#*/0x}; x=${x%% *}
+    case "$x" in [0-9a-fA-F][0-9a-fA-F]) [ $(( 0x$x & 0x05 )) -ne 0 ] && [ $(( 0x$x & 0x1a )) -eq 0 ];; *) return 1;; esac
+}
 pu_managed() { v=${PULLUP:-$(prop persist.vendor.a6l.chg.pullup)}; [ "$v" != 0 ]; }
 hv_avail() { [ -e $HVP/hvdcp_enable ]; }
 hv_get() { case "$(rd $HVP/hvdcp_enable)" in Y|1) echo 1;; N|0) echo 0;; esac; }
@@ -132,7 +162,7 @@ pu_write() {        # $1 = connect/disconnect; Q6: only on a gadget bound at thi
     [ "$gb" = 1 ] && [ "$gb_prev" = 1 ] || return 1
     [ "$1" = connect ] && [ "$pu" != disconnect ] && return 0        # never pull up what the gadget owner did not hand us
     if wr $UDCC/$u/soft_connect $1; then
-        [ "$pu" != "$1" ] && log "usb: soft_connect $1 (online=$(rd $CHG/online) $(rd $CHG/usb_type))"
+        [ "$pu" != "$1" ] && log "usb: soft_connect $1 (online=$(rd $CHG/online) $(rd $CHG/usb_type)${pp:+ $pp})"
         pu=$1; return 0
     fi
     return 1
@@ -141,13 +171,38 @@ pullup() {          # Q4: gadget D+ pull-up off on wall chargers / unplugged, on
     gb_prev=${gb:-0}; gadget_bound && gb=1 || gb=0
     [ $gb = 0 ] && [ "$pu" = disconnect ] && pu=""                  # unbound: the next bind (owner) pulls up itself
     if ! pu_managed; then [ "$pu" = disconnect ] && pu_write connect; return 0; fi
+    port
+    if [ "$pres" = 0 ] && [ "${out:-0}" = 0 ]; then sleep $OUT_WAIT; port; fi   # Q10: an unplug counts when read twice
+    if [ "$pres" = 0 ]; then                                          # Q10: cable out -> USB data off for the next detection
+        [ "${out:-0}" = 0 ] && log "usb: cable out ($pp)"
+        out=1; clean=0; nodone=0; rr=0; pu_off=0; unplug_seen=1; pu_hold=0
+        [ "$pu" = disconnect ] || pu_write disconnect
+        return 0
+    fi
+    if [ "$pres" = 1 ] && [ "${out:-0}" = 1 ]; then                   # Q10: plug-in after a confirmed unplug
+        out=0; clean=0; nodone=0
+        if [ "$pu" = disconnect ]; then
+            k=0
+            while [ $adone = 0 ] && [ "$pres" = 1 ] && [ $k -lt $APSD_WAIT_N ]; do sleep $APSD_WAIT_STEP; port; k=$((k + 1)); done
+            if [ "$pres" != 1 ]; then log "usb: cable in, then out again before the detection finished ($pp)"
+            elif host_seen; then log "usb: cable in, but the UDC already saw a USB host: the pull-up was up (gadget bound again while unplugged?), detection not trusted ($pp)"
+            elif [ $adone = 1 ]; then clean=1; log "usb: cable in, detection done with USB data off: $pp"
+            else nodone=1; log "usb: cable in, detection not finished after ${k}x${APSD_WAIT_STEP}s: USB data started anyway ($pp)"; fi
+        else
+            log "usb: cable in with USB data up (pull-up not held by the guard): the detection may be disturbed ($pp)"
+        fi
+    fi
     ty=$(rd $CHG/usb_type)
     if [ "$(rd $CHG/online)" != 1 ]; then
         rr=0; pu_off=0; unplug_seen=1; pu_hold=0                      # Q7: unplugged/unknown never disconnects
-        host_seen && [ "$pu" = disconnect ] && pu_write connect
+        if [ "$pu" = disconnect ]; then
+            if host_seen; then pu_write connect
+            elif [ "$pres" = 1 ] && { port_host || [ "${nodone:-0}" = 1 ]; }; then pu_write connect   # Q10: cable in, input not in use, a host by the detection
+            fi
+        fi
     elif [ "${pu_hold:-0}" = 1 ]; then
         [ "$pu" = disconnect ] && pu_write connect                    # Q9: safety net fired; hands off until unplug
-    elif host_seen && ! { [ "${unplug_seen:-0}" = 1 ] && case "$ty" in *'[DCP]'*) apsd_disturbed;; *) false;; esac; }; then
+    elif [ "${clean:-0}" != 1 ] && host_seen && ! { [ "${unplug_seen:-0}" = 1 ] && case "$ty" in *'[DCP]'*) apsd_disturbed;; *) false;; esac; }; then
         pu_off=0; [ "$pu" = disconnect ] && pu_write connect         # Q7: a host is on the bus, whatever usb_type says
     else case "$ty" in
         *'[DCP]'*)
@@ -169,7 +224,8 @@ qc_mon() {          # Q5
     hvlast=$st; log "qc $(rd $HVP/hvdcp_status)"; setprop vendor.a6l.chg.qc "$st" 2>/dev/null
 }
 trap 'gb_prev=${gb:-0}; gadget_bound && gb=1 || gb=0; [ "$pu" = disconnect ] && pu_write connect; exit 0' TERM INT
-src_key() { echo "$(rd $CHG/online)|$(rd $CHG/usb_type)|$(hv_state)"; }
+# Q10: the cable (usb_port present=) and the gadget binding are part of the key, so both are acted on within a TICK
+src_key() { kp=$(rd $HVP/usb_port); echo "$(rd $CHG/online)|$(rd $CHG/usb_type)|$(hv_state)|${kp%% done=*}|$(gadget_bound && echo bound)"; }
 source_icl() {      # input budget of the detected source; anything unknown is treated as SDP
     case "$(rd $CHG/usb_type)" in
         *'[DCP]'*) echo 2000000;; *'[CDP]'*) echo 1500000;; *) echo $SRC_DEFAULT;;
