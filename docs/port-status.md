@@ -1009,9 +1009,30 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       phone was asleep, the cable woke it): APSD `none` then `0x01/0x01 (SDP)` at 219.94 s, guard `usb: cable
       in, detection done with USB data off` at 220.68 s, `usb: soft_connect connect` at 220.82 s. The laptop
       enumerated at high speed, 500 mA; `[SDP]` max 500000 uA; adb back without adbd reopening its endpoint
-      and without a new binding; no refused write, no `dac_override` denial. Open for this rule: a wall
-      charger and Quick Charge (the detection there has never run with USB data off on a user build), and a
+      and without a new binding; no refused write, no `dac_override` denial. Open for this rule: a
       plug-in within the second between the two disconnects (simulated only).
+    - **v31 on a Quick Charge 3 wall charger, 4 Dec 22:00 (t92, by hand, battery at 100 %): detected with USB
+      data off, raised to 9 V, 2 A limit.** Kernel log `t92-kmsg-v31-wall-1.txt`. Laptop cable out at
+      464.59 s (two disconnects, the second at 465.91 s), wall charger in at 467.51 s: APSD `0x01/0x08 (DCP)`
+      at 468.49 s, guard `usb: cable in, detection done with USB data off ... (DCP)` and `normal
+      icl=2000000`, USB data left off; `QC3 detected (APSD 0x47/0x48)` at 470.66 s, `QC3: requested 9000000
+      uV (20 pulses)`, `ACTIVE QC3 usbin 8945312 uV, ICL 2000000 uA` at 472.97 s; guard `qc state=active
+      qc=3 pulses=20`. 55 s on the charger, no APSD rerun, no guard error. Unplugged at 523.43 s (`unplugged
+      (state active) -> idle`, guard `normal icl=500000`), laptop in 2.6 s later: `SDP` with USB data off,
+      `soft_connect connect`, 500 mA, adb back.
+      - Not shown by this test: a real charging current. The battery was full, so the input carried only
+        the phone's own load (207 mA at 9 V) and the status stayed `Full`. Heat, the taper and the 2 A limit
+        under load need a battery well under 100 %.
+      - **New, not fixed: Android sees the wall charger as a USB port.** `healthd ... chg=u` and battery
+        history `plug=usb` for the whole minute on the charger. The driver's power supply has `type=USB`
+        whatever the port (the port kind is only in `usb_type`), and the health service is the stock
+        example one, which reads `type` only. Android also has no `voltage_max` from the driver, so it
+        counts 5 V on a 9 V charge. Effects: `BatteryManager` says "plugged: USB" on a wall charger, and the
+        charging-speed wording is computed from 5 V. To correct with the next image (in the driver or in
+        the health service; to decide).
+      - Log noise only: on the wall charger the guard's repeated `disconnect` writes each log `UDC had
+        already stopped` (469, 473, 492, 511 s: once at the detection, once when Quick Charge is active,
+        then about every 19 s).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1077,9 +1098,11 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   since 4 Dec 17:05 (t90: boots as v29, the guard has group system; replug at 17:26: the write works, but
   adbd and the gadget service put USB data back up 175 ms later). `v31-combined` (second disconnect after
   that rebind) is on the spare since 4 Dec 21:36 (t91: boots as v30; replug after 17 min unplugged: USB data
-  stayed off, the plug-in was detected with data off, SDP 500 mA, adb back). Owed: a wall charger
-  (the guard's wall-charger rules act for the first time), the driver correction for the 2 A case, then the
-  same hand tests and night. The new
+  stayed off, the plug-in was detected with data off, SDP 500 mA, adb back; a Quick Charge 3 charger at
+  22:00: detected with data off, 9 V, 2 A limit, but at 100 % so no real charging current seen, and Android
+  labels it "USB"). Owed: a charge from well under 100 % on a wall charger, the charger type shown to
+  Android (AC on a wall charger, the real voltage), a plain 5 V wall charger without Quick Charge,
+  the driver correction for the 2 A case, then the same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
