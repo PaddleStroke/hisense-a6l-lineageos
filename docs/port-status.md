@@ -781,12 +781,33 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - To check after the flash: `look-v27-boot.sh` (t85), then `t86-sleep-v27.sh start 3` / `read` (the self-test
     entry must hold kernel log lines), both touchscreens and the switch, a night unplugged, then `summary` and
     `stalls`.
+- **`v27-combined` flashed on the spare (4 Dec 09:42, after the recharge reached `Full` at 09:41) and first
+  checks (t85, t86).** Vendor read back `45adf437`; boot, dtbo and system skipped as unchanged.
+  - t85, first boot: no new warning (same counts as the v26 first boot), no module load problem, the meter's line
+    in `misc.txt` has `stall_test=1`, the three daemons run, log buffers enlarged again (main 4 MiB, system 2 MiB).
+  - t86, 12 minutes asleep plugged: 13 suspends, no restart, backlight 0 at each, same daemon pid; time out of
+    suspend per minute cycle 1,233 ms median; `freeze_processes` 8 ms mean, 10 ms max. **The stall recorder
+    works**: `stalls` holds stall 1, phase `self-test`, 49,133 bytes of kernel log around the first suspend
+    (`t86-stalls.txt`); `summary` counts it. The watchdog grace has not had an occasion to act yet.
+    The wake-up loop needed 5 minutes to catch the phone (it is on USB about 1 s per minute while asleep
+    plugged): use `t86-catch.sh` (10-minute loop) after `t86-sleep-v27.sh start N`.
+  - **Drain while plugged, seen plainly at this boot with the cable in**: charger `Full`, type SDP, 500 mA limit,
+    VBUS and input current read 0, and the battery supplies the phone (-83 to -161 mA awake, -8.3 mA = zero
+    asleep). It lasts until the cable is pulled and put back. To fix in the charger driver (type detection and
+    input not taken up again at boot).
+  - Recharge after t84, final: `Full` at 09:41 with the current at 99 mA; 141 mAh in by the current from 08:49,
+    about 37 mAh more in the first 8 minutes not logged: about 178 mAh for the night = 16.6 mA over 10.7 h,
+    against 13.4 mA by the charge count. The gauge's battery SoC is not a plain coulomb count: it fell about
+    100 mAh at the start of this charge, and after `Full` it rose 43 mAh in 17 minutes with no current
+    (3,696 -> 3,739 mAh). So a night's average from the count is good to about 3 mA, not better; t80 (14.7) and
+    t84 (13.4) are the same within that.
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
   21.3 h without restart, 14.7 mA average. `v26-combined` is on the spare since 3 Dec 21:51 (t82-t84): no
   suspend entered with the backlight on in 10.7 h, 13.4 mA average. **First: the 20 s stalls entering suspend
   that restart the dual-screen daemon (new with v26), and the battery SoC going down while charging (4 Dec).**
-  For the stalls: `v27-combined` is staged (ask before flashing): the meter keeps the kernel's list of tasks that
-  refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze. To look at: the
+  For the stalls: `v27-combined` is on the spare since 4 Dec 09:42 (the meter keeps the kernel's list of tasks
+  that refuse to freeze, the daemon's watchdog no longer kills it after a failed freeze): after the next night,
+  read `summary` and `stalls`, and the daemon's `main loop away` lines. To look at: the
   battery draining while plugged after a boot with the cable in (and the false "100 %" it gives),
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
   the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
