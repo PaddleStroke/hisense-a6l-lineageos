@@ -962,10 +962,37 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       `the port is SDP, input limit 500000 uA` at 12.1 s, pull-up released at 15.8 s, guard at 90.1 s with its
       two lines in the kernel log; 135 modules; one kernel warning (the display-clock one); meter, gauge,
       e-ink clock, dual-screen daemon as before. **The plug-in itself needs hands.**
+    - **v30 replug by hand, 4 Dec 17:26 (t90): the write works, and USB data is back up 175 ms later.** Cable
+      out about 10 s, phone awake. `usb: cable out`, then `usb: soft_connect disconnect (online=0 ...
+      present=0 ...)`: no refusal, no `dac_override`. But the disconnect of a configured gadget ends adbd's
+      FunctionFS connection (`UsbFfs: connection terminated`), adbd reopens its control endpoint, the kernel
+      unbinds the gadget (`UDC had already stopped`), and the gadget HAL binds it again and releases the
+      pull-up (`gadget unbound (FunctionFS daemon restarted?), waiting to re-bind`, `bound to a800000.usb`,
+      `A6L_USB_CONNECT_RELEASE_END`), all between 1154.87 s and 1155.05 s. That is the case v29's notes listed
+      as not covered (unbind and bind inside one tick), and it is the normal case. At the plug-in the guard said
+      so: `usb: cable in, but the UDC already saw a USB host: the pull-up was up ... detection not trusted
+      (present=1 done=1 apsd=0x01/0x01 (SDP))`, and its `connect` met a started UDC (`UDC had already
+      started`). The outcome was right this time (SDP, 500 mA, adb back 1 s after the plug-in, laptop:
+      high speed, 500 mA) but the detection again ran with USB data up.
+  - **v31 built and staged 4 Dec 17:45, NOT flashed: USB data taken off a second time** (commit `886bf29`,
+    guard Q12). When the UDC had seen a host before the disconnect (so the gadget had a configuration and
+    adbd will reopen), the guard waits one tick (1 s) and writes `disconnect` again: the new binding has no
+    configuration, so nothing reopens and the pull-up stays off until the plug-in. A cable put back within
+    that second leaves USB data to the gadget's owner (logged); a second write that cannot be made is logged
+    as an error; a UDC that had seen no host gets one write only (a second would only log `UDC had already
+    stopped`). Vendor `243d285e` = v30 `0f487a4f` with `bin/a6l-chg-guard.sh` `32dc70b8` only (audit: 1,517
+    file records, one changed). Kits `v31-combined` and `v31-combined-revert` (back to vendor `0f487a4f`)
+    staged in WSL and verified on the laptop; the v29 pair and the WSL image v29 are removed. Checks: guard
+    simulation 187 ok three times (3 new Q12 cases: an owner that answers the first disconnect with a
+    connect is disconnected again; the next plug-in is then detected with USB data off; no second write
+    when no host was seen), static test 124 ok, the same 14 old failures.
+    - Not known until tried on the phone: whether the second disconnect really stays (nothing else binds the
+      gadget while unplugged), and how adbd and the gadget service take the guard's `connect` at the plug-in
+      (at boot the same order works: gadget bound, pull-up released later).
     - To test on the phone (hands needed): pull the cable 10 s, put it back in the laptop, press the power
-      button if the screen is off -> `A6L_CHG_GUARD usb: cable out`, `usb: soft_connect disconnect`, then
-      `usb: cable in, detection done with USB data off: ... (SDP)`, `usb: soft_connect connect`, `[SDP]`
-      500 mA, no `dac_override` denial (`look-v30-replug.sh`); then a wall charger.
+      button if the screen is off -> `A6L_CHG_GUARD usb: cable out`, `usb: soft_connect disconnect`, `usb:
+      USB data taken off a second time`, then `usb: cable in, detection done with USB data off: ... (SDP)`,
+      `usb: soft_connect connect`, `[SDP]` 500 mA, adb back (`look-v31-replug.sh`); then a wall charger.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1028,8 +1055,10 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   a phone asleep at the plug-in stays off adb (known "USB while asleep"; the spare is in that state, the
   power button wakes it), and that the charger driver can end at the 2 A wall-charger limit on a result
   that says standard port. `v30-combined` (guard in group system, refused writes logged) is on the spare
-  since 4 Dec 17:05 (t90: boots as v29, the guard has group system). Owed: the replug on the laptop
-  (`look-v30-replug.sh`), a wall charger
+  since 4 Dec 17:05 (t90: boots as v29, the guard has group system; replug at 17:26: the write works, but
+  adbd and the gadget service put USB data back up 175 ms later). `v31-combined` (second disconnect after
+  that rebind) is staged since 4 Dec 17:45, not flashed. Owed: flash v31, the replug on the laptop
+  (`look-v31-replug.sh`), a wall charger
   (the guard's wall-charger rules act for the first time), the driver correction for the 2 A case, then the
   same hand tests and night. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
