@@ -199,12 +199,14 @@ exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hv
 # clean port detection at every plug-in (4 Dec 2026, guard Q10): the driver gives the cable and the detection state,
 # the guard holds the USB pull-up off while the cable is out
 exp "usb-port: the driver patch adds both parameters" "$(grep -c -E '^\+module_param_cb\((usb_port, &a6l_port_ops, NULL, 0444|guard_log, &a6l_guard_log_ops, NULL, 0200)\);' $D/../kernel/power/smbx/qcom_smbx-a6l-usb-port.patch)" 2
-exp "usb-port: the guard reads the cable from usb_port, not from online" "$(grep -c 'pp=$(rd $HVP/usb_port)' $D/../power/rom/a6l-chg-guard.sh)/$(grep -c '\[ "$pu" = disconnect \] || pu_write disconnect' $D/../power/rom/a6l-chg-guard.sh)" 1/1
+exp "usb-port: the guard reads the cable from usb_port, not from online" "$(grep -c 'pp=$(rd $HVP/usb_port)' $D/../power/rom/a6l-chg-guard.sh)/$(grep -c 'if pu_write disconnect && \[ $hs = 1 \]; then' $D/../power/rom/a6l-chg-guard.sh)" 1/1
 exp "usb-port: the parameters are covered by the guard's SELinux label" "$(grep -c '^genfscon sysfs /module/qcom_smbx/parameters  *u:object_r:sysfs_a6l_chg_param:s0' $D/sepolicy/vendor/genfs_contexts)" 1
 # t89 (4 Dec 2026): the guard's pull-up writes were refused (dac_override): soft_connect is system:system 0220, so the
 # guard's service must be in group system, and a refused write must be logged
 exp "usb-port: soft_connect belongs to group system, group-writable" "$(grep -c -E '^    (chown system system|chmod 0220) /sys/class/udc/a800000.usb/soft_connect$' $D/init/init.a6l.usb.rc)" 2
 exp "usb-port: the guard's service is in group system" "$(grep -A8 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    group root system')/$(grep -A8 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    user root')" 1/1
+# t90: the gadget's owner binds again right after the disconnect; the guard writes it a second time
+exp "usb-port: the guard takes USB data off a second time after the owner's rebind" "$(grep -c 'log "usb: USB data taken off a second time' $D/../power/rom/a6l-chg-guard.sh)/$(grep -c 'REBIND_WAIT=${REBIND_WAIT:-$TICK}' $D/../power/rom/a6l-chg-guard.sh)" 1/1
 exp "usb-port: a refused pull-up write is logged" "$(grep -c 'log "ERROR: usb: write soft_connect $1 refused' $D/../power/rom/a6l-chg-guard.sh)" 1
 # sleep wiring (4 Dec 2026): what makes the phone sleep at about 14 mA is part of a full build, not only of test images
 exp "sleep: the meter line holds the three pins low and has no test parameter" "$(grep -v '^#' $D/modules/misc.txt | grep '^a6l_sleepmeter.ko' | tr -d '\r')" "a6l_sleepmeter.ko klog=1 ab_always=74,56,42"

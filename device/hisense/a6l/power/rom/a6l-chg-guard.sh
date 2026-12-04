@@ -94,6 +94,14 @@
 #     plug-in was detected with USB data up again. The same denial is in the v24 and v25 kernel logs: the pull-up was
 #     never taken off on these builds, on wall chargers either. The service is now in group system
 #     (init.a6l-power.rc), and a refused soft_connect write is logged (once per direction and unplug).
+#  Q12 (4 Dec 2026, t90, first replug on v30): the disconnect was written, and 175 ms later USB data was up again: the
+#     disconnect of a configured gadget ends adbd's FunctionFS connection, adbd reopens its control endpoint (the
+#     kernel unbinds the gadget: "UDC had already stopped"), and the gadget HAL binds it again and releases the pull-up
+#     ("gadget unbound (FunctionFS daemon restarted?), waiting to re-bind" / "bound to a800000.usb"), all inside one
+#     TICK, so the binding flag never showed it; the plug-in then logged "the UDC already saw a USB host". Now, when
+#     the UDC had seen a host before the disconnect, the guard waits REBIND_WAIT (= TICK, 1 s) and writes disconnect a
+#     second time: the new binding has no configuration, so nothing reopens and the pull-up stays off. (A UDC that had
+#     seen no host has no configuration either: one write is enough, and a second would only log a kernel error.)
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
 PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
@@ -105,7 +113,7 @@ WARM_VMAX=4100000; WARM_VRES=4050000; OV=4420000; OV_RES=4350000
 COOL_ICL=700000; WARM_ICL=750000; SRC_DEFAULT=500000
 HVP=${HVP:-/sys/module/qcom_smbx/parameters}; UDCC=${UDCC:-/sys/class/udc}
 HVHYST=20; HV_WAIT_N=${HV_WAIT_N:-20}; HV_WAIT_STEP=${HV_WAIT_STEP:-0.2}
-OUT_WAIT=${OUT_WAIT:-$TICK}; APSD_WAIT_N=${APSD_WAIT_N:-15}; APSD_WAIT_STEP=${APSD_WAIT_STEP:-0.2}
+OUT_WAIT=${OUT_WAIT:-$TICK}; APSD_WAIT_N=${APSD_WAIT_N:-15}; APSD_WAIT_STEP=${APSD_WAIT_STEP:-0.2}; REBIND_WAIT=${REBIND_WAIT:-$TICK}
 # Q10: through the driver's log channel when it is there (kernel log on every build), else stdout (init: stdio_to_kmsg)
 log() { [ -e $HVP/guard_log ] && ( echo "$*" > $HVP/guard_log ) 2>/dev/null && return 0; echo "A6L_CHG_GUARD $*"; }
 rd() { cat "$1" 2>/dev/null; }
@@ -184,7 +192,16 @@ pullup() {          # Q4: gadget D+ pull-up off on wall chargers / unplugged, on
     if [ "$pres" = 0 ]; then                                          # Q10: cable out -> USB data off for the next detection
         [ "${out:-0}" = 0 ] && { log "usb: cable out ($pp)"; pu_err=""; }
         out=1; clean=0; nodone=0; rr=0; pu_off=0; unplug_seen=1; pu_hold=0
-        [ "$pu" = disconnect ] || pu_write disconnect
+        if [ "$pu" != disconnect ]; then
+            host_seen && hs=1 || hs=0
+            if pu_write disconnect && [ $hs = 1 ]; then               # Q12: the owner binds again at once, pull-up up
+                sleep $REBIND_WAIT; port
+                if [ "$pres" != 0 ]; then pu=""; log "usb: cable back in ${REBIND_WAIT}s after the disconnect: USB data left to the gadget's owner ($pp)"
+                elif gadget_bound && wr $UDCC/$(udc_name)/soft_connect disconnect; then
+                    log "usb: USB data taken off a second time, ${REBIND_WAIT}s after the first (the gadget's owner binds it again at once, pull-up up)"
+                else log "ERROR: usb: second disconnect not written (gadget bound: $(gadget_bound && echo yes || echo no)): USB data may be up at the next plug-in"; fi
+            fi
+        fi
         return 0
     fi
     if [ "$pres" = 1 ] && [ "${out:-0}" = 1 ]; then                   # Q10: plug-in after a confirmed unplug

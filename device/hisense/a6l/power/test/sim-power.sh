@@ -337,7 +337,7 @@ UF=$U2/a800000.usb; pt() { echo "$1" > $H2/usb_port; }; sc() { cat $UF/soft_conn
 OUTP="present=0 done=0 apsd=0x00/0x00 (none)"; SDPP="present=1 done=1 apsd=0x01/0x01 (SDP)"; RUNP="present=1 done=0 apsd=0x00/0x00 (none)"
 out10() { pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.2; sc; echo "not attached" > $UF/state; }
 host10() { pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2; sc; echo configured > $UF/state; }
-Q10G() { OUT_WAIT=0.3 APSD_WAIT_N=15 APSD_WAIT_STEP=0.1 QG; }
+Q10G() { OUT_WAIT=0.3 REBIND_WAIT=0.3 APSD_WAIT_N=15 APSD_WAIT_STEP=0.1 QG; }
 echo 250 > $G/b/temp; echo 3900000 > $G/b/voltage_now; echo 1 > $H2/hvdcp_enable; : > $H2/hvdcp_rerun
 echo "state=idle qc=0 apsd=0x01/0x01" > $H2/hvdcp_status; echo g1 > $UF/function; echo connect > $UF/soft_connect; echo configured > $UF/state
 echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; pt "$SDPP"
@@ -391,8 +391,21 @@ pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; 
 exp "Q11 plug-in after that: logged as detected with USB data up" "$(grep -c 'cable in with USB data up (pull-up not held by the guard)' $W/q11.log)" 1
 pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6
 exp "Q11 next unplug: said again (once per unplug), the guard keeps running" "$(grep -c 'ERROR: usb: write soft_connect disconnect refused' $W/q11.log)/$(kill -0 $GP 2>/dev/null && echo alive)" 2/alive
-rmdir $UF/soft_connect; echo connect > $UF/soft_connect; sleep 0.3; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2
+rmdir $UF/soft_connect; echo connect > $UF/soft_connect; sleep 1.0; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2
 exp "Q11 writes work again: the next unplug turns USB data off, no new error" "$(out10)/$(grep -c 'ERROR' $W/q11.log)" disconnect/2
+# Q12 (4 Dec 2026, t90): right after the first disconnect of a configured gadget its owner binds it again with the
+# pull-up up (adbd reopens FunctionFS, the gadget HAL binds). Played by a loop that answers the first "disconnect" with
+# "hal-connect". The guard writes disconnect a second time, REBIND_WAIT later.
+pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2; echo configured > $UF/state
+n0=$(grep -c 'USB data taken off a second time' $W/q11.log); c0=$(grep -c 'detection done with USB data off' $W/q11.log)
+( i=0; while [ $i -lt 150 ]; do [ "$(cat $UF/soft_connect)" = disconnect ] && { echo hal-connect > $UF/soft_connect; exit 0; }; sleep 0.02; i=$((i + 1)); done; exit 1 ) & HP=$!
+pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6; wait $HP; hal=$?
+exp "Q12 the owner binds again after the disconnect: USB data taken off a second time, logged" "$hal/$(sc)/$(( $(grep -c 'USB data taken off a second time' $W/q11.log) - n0 ))" 0/disconnect/1
+echo "not attached" > $UF/state; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2
+exp "Q12 the next plug-in is detected with USB data off, then connected" "$(sc)/$(( $(grep -c 'detection done with USB data off' $W/q11.log) - c0 ))/$(grep -c 'already saw a USB host' $W/q11.log)" connect/1/1
+n0=$(grep -c 'USB data taken off a second time' $W/q11.log)       # UDC state left "not attached": no host seen since
+pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6
+exp "Q12 no host seen before the unplug (no configuration): one disconnect, no second write" "$(sc)/$(( $(grep -c 'USB data taken off a second time' $W/q11.log) - n0 ))/$(grep -c 'ERROR' $W/q11.log)" disconnect/0/2
 kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/usb_port
 echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo "not attached" > $UF/state; echo connect > $UF/soft_connect
 # without the HVDCP parameters (older qcom_smbx, charger not loaded yet) the guard behaves as before
