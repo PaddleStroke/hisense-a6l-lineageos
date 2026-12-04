@@ -719,9 +719,48 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     on the e-ink side, power, power again within a second), then `summary` (`suspends_entered_lit` must stay 0)
     and the kernel log for the daemon's line; a night unplugged; `pm660-charger/current_max` right after the boot
     (the cable will be in: the drain-while-plugged case).
+- **`v26-combined` flashed on the spare (3 Dec 21:51-21:54) and its first night (t82-t84).** Vendor read back
+  `be848b5b`; boot, dtbo and system unchanged; booted 21:53:51, no restart since.
+  - t82, first boot: no kernel warning or message of level 4 or below that the v25 first boot did not have, no
+    module load problem, the three daemons run, the meter names the backlight device after its first suspend.
+    Charger right after this boot with the cable in: `Full`, type SDP, `current_max` 500 mA, VBUS and input
+    current read 0, charge count falling 7-14 mA in the first 3.5 minutes. At the replug of 4 Dec 08:41 the same
+    laptop port is read as CDP, 1.275 A (3 Dec: DCP). Lead: the charger type detection is not run again at boot.
+  - t83 (8 minutes asleep, plugged): not done, the phone was unplugged 30 s after it began (start of t84).
+  - t84, unplugged asleep 3 Dec 21:57:59 -> 4 Dec 08:41:20 (10.72 h), e-ink clock live: no restart; 681 suspends,
+    **LCD backlight 0 at every one, `suspends_entered_lit=0`**; charge count 3,762 -> 3,618 mAh = 13.4 mA average
+    (v25 t80: 14.7); 100 -> 96 %; time out of suspend per minute cycle, median 1,502 ms (v25: 1,495); system vmin
+    714 times, 37,372 s; all clock frames OK; the meter's early resume 25.9 ms mean (was 31). The profile header
+    says `restarted=156` (which entries: not recorded, no label).
+  - **New in this night, cause not found: two entries into suspend stalled 20 s, and the dual-screen daemon was
+    restarted at the end of each** (pid 870 at boot -> 8631 at about 23:20:21 -> 9053 at 23:39:21). Awake gaps of
+    21.6 s (from 23:20:00) and 21.7 s (from 23:39:00); `freeze_processes` max 20.02 s in the profile = the
+    freezer's 20 s limit (v25 night: max 71 ms in 1,383 cycles, same daemon pid for 21 h); system_server logged a
+    19.9 s slow delivery at 23:39:21. The kernel log of those minutes is overwritten (the meter's `kmsg` keeps
+    about 3 h), the daemon's logcat too (about 100 min), no tombstone: **which task refused to freeze is not
+    known**. Read from the code: the daemon's watchdog forgives an expiry only if the kernel's suspend counter
+    changed or CLOCK_BOOTTIME ran ahead of CLOCK_MONOTONIC; after a freeze that fails, tasks are thawed before
+    the failure is counted and no time was suspended, so the daemon is killed by its own SIGALRM whoever blocked
+    the freezer (if it was itself stuck in a kernel call for 20 s, the same). So the restarts follow from the
+    stalls; what is new in v26 that stalls (the daemon's `bl_power` write with Android asleep is the only new
+    path at that moment) is a suspicion, not a finding. Other awake gaps: 23:00:56 (32.3 s), 01:01:27 (33.2 s),
+    05:01:57 (30.2 s). One suspend at 110 mA at 23:18:31 (29.6 s, 314 mA just before, backlight 0): the v25
+    night had the same at 23:20:32 on 2 Dec (111 mA), so something runs at that hour on both.
+  - The daemon's kernel-log lines (`kmark`) are denied by SELinux on user builds (v24 to v26): its "blanked"
+    line can only be in logcat, which was overwritten by the morning. Whether the new rule fired in the night is
+    not known; the meter says no suspend was entered with the backlight on.
+  - Recharge after t84 (4 Dec, CDP): from the replug the battery charges (4.40 V, 305 then 250 mA in by the
+    gauge's current, 0.46-0.62 A drawn from the port) **while the gauge's battery SoC register goes down**
+    (`0xf36c` at 08:42 -> `0xf090` at 08:51, 42 mAh, 96 -> 95 %), at about the rate the current goes in. After
+    t80 (3 Dec, DCP, from 93 %) the same register rose with the current. Not explained; `t84-recharge.log`
+    follows it to `Full`.
+  - Still owed on v26 by hand: both touchscreens and the switch; the 2 Dec sequence several times.
 - **OPEN.** (00) `v25-combined` is on the spare (2 Dec 19:06) and judged (t78-t81): status right, touch right,
-  21.3 h without restart, 14.7 mA average. `v26-combined` is staged (ask before flashing): the backlight rule
-  in `a6l_dualux`, the backlight in the meter's history, the profiler's unmatched start. To look at: the
+  21.3 h without restart, 14.7 mA average. `v26-combined` is on the spare since 3 Dec 21:51 (t82-t84): no
+  suspend entered with the backlight on in 10.7 h, 13.4 mA average. **First: the 20 s stalls entering suspend
+  that restart the dual-screen daemon (new with v26), and the battery SoC going down while charging (4 Dec).**
+  For the stalls: read the meter's `kmsg` within 3 h of one (the kernel names the tasks that refuse to freeze),
+  or keep that list in the meter; make the daemon's watchdog forgive a failed freeze. To look at: the
   battery draining while plugged after a boot with the cable in (and the false "100 %" it gives),
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
   the e-ink is used. To decide with the owner: a faster e-ink refresh mode for the minute updates.
