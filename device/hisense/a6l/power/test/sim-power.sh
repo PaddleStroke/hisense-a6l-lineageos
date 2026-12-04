@@ -380,7 +380,20 @@ exp "Q10 persist.vendor.a6l.chg.pullup=0 -> gadget untouched while unplugged" "$
 kill $GP 2>/dev/null; wait $GP 2>/dev/null
 : > $H2/guard_log; echo connect > $UF/soft_connect; Q10G > $W/q10l.log 2>&1 & GP=$!; sleep 1.2
 exp "Q10 guard_log present: the guard's lines go to the driver's log channel, not to stdout" "$(grep -c . $W/q10l.log)/$(grep -c '^usb: soft_connect disconnect (online=0 .*present=0 done=0' $H2/guard_log)" 0/1
-kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/guard_log $H2/usb_port
+kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/guard_log
+# Q11 (4 Dec 2026, t89): the pull-up write is refused (on the phone: soft_connect system:system 0220, guard root:root
+# without dac_override). A directory in its place refuses the write for every user, root included.
+pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; echo configured > $UF/state
+rm -f $UF/soft_connect; mkdir $UF/soft_connect; Q10G > $W/q11.log 2>&1 & GP=$!; sleep 1.2
+pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 2.4
+exp "Q11 pull-up write refused at the unplug: said once, with the cable state" "$(grep -c 'cable out' $W/q11.log)/$(grep -c 'ERROR: usb: write soft_connect disconnect refused.*present=0' $W/q11.log)" 1/1
+pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2
+exp "Q11 plug-in after that: logged as detected with USB data up" "$(grep -c 'cable in with USB data up (pull-up not held by the guard)' $W/q11.log)" 1
+pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6
+exp "Q11 next unplug: said again (once per unplug), the guard keeps running" "$(grep -c 'ERROR: usb: write soft_connect disconnect refused' $W/q11.log)/$(kill -0 $GP 2>/dev/null && echo alive)" 2/alive
+rmdir $UF/soft_connect; echo connect > $UF/soft_connect; sleep 0.3; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2
+exp "Q11 writes work again: the next unplug turns USB data off, no new error" "$(out10)/$(grep -c 'ERROR' $W/q11.log)" disconnect/2
+kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/usb_port
 echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo "not attached" > $UF/state; echo connect > $UF/soft_connect
 # without the HVDCP parameters (older qcom_smbx, charger not loaded yet) the guard behaves as before
 rm -rf $H2; QG > $W/q5.log 2>&1 & GP=$!

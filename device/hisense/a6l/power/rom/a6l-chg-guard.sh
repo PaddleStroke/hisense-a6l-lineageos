@@ -89,6 +89,11 @@
 #     and not seen (unbind + bind inside one TICK). Without usb_port (older qcom_smbx) nothing changes.
 #     The guard's lines also go to the driver's guard_log parameter when it exists: on a user build this script's
 #     output does not reach the kernel log (write to /dev/kmsg_debug denied), so the decisions could not be read back.
+#  Q11 (4 Dec 2026, t89, first replug on v29): "usb: cable out" was logged, the pull-up write was refused without a word
+#     (avc: denied { dac_override }: soft_connect is system:system 0220 since r6c and the service was root:root), and the
+#     plug-in was detected with USB data up again. The same denial is in the v24 and v25 kernel logs: the pull-up was
+#     never taken off on these builds, on wall chargers either. The service is now in group system
+#     (init.a6l-power.rc), and a refused soft_connect write is logged (once per direction and unplug).
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
 PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
@@ -163,8 +168,11 @@ pu_write() {        # $1 = connect/disconnect; Q6: only on a gadget bound at thi
     [ "$1" = connect ] && [ "$pu" != disconnect ] && return 0        # never pull up what the gadget owner did not hand us
     if wr $UDCC/$u/soft_connect $1; then
         [ "$pu" != "$1" ] && log "usb: soft_connect $1 (online=$(rd $CHG/online) $(rd $CHG/usb_type)${pp:+ $pp})"
-        pu=$1; return 0
+        pu=$1; pu_err=""; return 0
     fi
+    # Q11: a refused write is said once per direction (again after an unplug or a write that worked)
+    [ "${pu_err:-}" = "$1" ] || log "ERROR: usb: write soft_connect $1 refused, the pull-up stays as it is (online=$(rd $CHG/online)${pp:+ $pp})"
+    pu_err=$1
     return 1
 }
 pullup() {          # Q4: gadget D+ pull-up off on wall chargers / unplugged, on for USB hosts; one APSD rerun per plug-in
@@ -174,7 +182,7 @@ pullup() {          # Q4: gadget D+ pull-up off on wall chargers / unplugged, on
     port
     if [ "$pres" = 0 ] && [ "${out:-0}" = 0 ]; then sleep $OUT_WAIT; port; fi   # Q10: an unplug counts when read twice
     if [ "$pres" = 0 ]; then                                          # Q10: cable out -> USB data off for the next detection
-        [ "${out:-0}" = 0 ] && log "usb: cable out ($pp)"
+        [ "${out:-0}" = 0 ] && { log "usb: cable out ($pp)"; pu_err=""; }
         out=1; clean=0; nodone=0; rr=0; pu_off=0; unplug_seen=1; pu_hold=0
         [ "$pu" = disconnect ] || pu_write disconnect
         return 0

@@ -2,7 +2,10 @@
 # Only when the charger driver is enabled (persist.vendor.a6l.charger=1), after the misc+charger module group.
 service a6l_chg_guard /vendor/bin/a6l-chg-guard.sh
     user root
-    group root
+    # group system (4 Dec 2026, t89): the UDC's soft_connect is system:system 0220 since r6c (init.a6l.usb.rc, for the
+    # gadget HAL), and this service has no dac_override: as root:root every pull-up write of the guard was refused
+    # (avc: denied { dac_override }, seen from v24 on), so USB data was never taken off.
+    group root system
     disabled
     stdio_to_kmsg
     seclabel u:r:vendor_modprobe:s0
