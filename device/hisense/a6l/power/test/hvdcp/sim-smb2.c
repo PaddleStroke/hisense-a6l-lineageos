@@ -11,6 +11,7 @@
 #include "shim.h"
 
 char sim_log[1 << 20]; size_t sim_log_len; unsigned long jiffies = 1000;
+int sim_awake, sim_awake_n;	/* qc-awake: wakeup source held now / times taken */
 struct workqueue_struct *system_wq;
 static int trace_on; static FILE *trace_f;
 
@@ -31,6 +32,7 @@ static struct {
 	int overshoot_uv;	/* added on FORCE_9V */
 	int pulse_uv;		/* QC3 step (200 mV normally) */
 	int noraise, stuck_hi;	/* adapter ignores raise / ignores FORCE_5V */
+	int fall_uv_per_ms, vmeas; unsigned long vmeas_t;	/* qc-awake: the USBIN reading falls this slowly towards the adapter's level (t98) */
 	int qc3_force5_noop;	/* qc3-hold: FORCE_5V does not move a QC3 adapter in continuous mode (t95: 4.06 V after it) */
 	int vbus_read_fail, ramp_icl_fail;
 	int load_ua, ignore_icl;
@@ -146,14 +148,23 @@ int regmap_bulk_read(struct regmap *map, unsigned int reg, void *val, size_t n)
 }
 static struct iio_channel ch_v = { 0 }, ch_i = { 1 };
 struct iio_channel *devm_iio_channel_get(struct device *d, const char *name) { (void)d; return strcmp(name, "usbin_v") ? &ch_i : &ch_v; }
+/* qc-awake: what the ADC reads of USBIN: the adapter's level, or on its way down to it when fall_uv_per_ms is set */
+static int vbus_meas(void)
+{
+	long v = m.vmeas - (long)(jiffies - m.vmeas_t) * m.fall_uv_per_ms;
+
+	m.vmeas = (!m.fall_uv_per_ms || v <= m.vbus) ? m.vbus : (int)v;
+	m.vmeas_t = jiffies;
+	return m.vmeas;
+}
 int iio_read_channel_processed(struct iio_channel *c, int *val)
 {
 	int icl = R(0x370) * 25000;
 	model_update();
 	if (c->which == 0 && m.vbus_read_fail) return -EIO;
 	if (!m.plugged) { *val = 0; return 0; }
-	if (R(0x340) & 1) { *val = c->which == 0 ? m.vbus : 0; return 0; }	/* suspended: VBUS still measured */
-	*val = c->which == 0 ? m.vbus : (m.ignore_icl ? m.load_ua : min_t(int, m.load_ua, icl));
+	if (R(0x340) & 1) { *val = c->which == 0 ? vbus_meas() : 0; return 0; }	/* suspended: VBUS still measured */
+	*val = c->which == 0 ? vbus_meas() : (m.ignore_icl ? m.load_ua : min_t(int, m.load_ua, icl));
 	return 0;
 }
 static struct power_supply the_psy; static struct power_supply_battery_info bi;
@@ -199,7 +210,7 @@ static void reset_world(int ad, int hv_enable, unsigned int icl, unsigned int ma
 {
 	int i;
 	memset(&m, 0, sizeof(m)); nworks = 0; nactions = 0;
-	m.pulse_uv = 200000; m.load_ua = 3000000; jiffies = 1000;
+	m.pulse_uv = 200000; m.load_ua = 3000000; jiffies = 1000; sim_awake = 0; sim_awake_n = 0;
 	R(0x360) = 3;	/* bootloader leaves 5V_OR_9V (unknown on the phone; 12 V must never be requested anyway) */
 	R(0x362) = BIT(3);	/* AUTO_SRC_DETECT */
 	bi.voltage_max_design_uv = 4400000; bi.constant_charge_current_max_ua = 2000000;
@@ -662,6 +673,48 @@ static void run_all(void)
 		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(5000);
 		EXPECT("hold: a normal return to 5 V sends no extra pulse", m.vbus == 5000000 && m.n_dec == 20 && m.n_inc == 20 && !strstr(sim_log + mark, "QC3 back to 5 V"));
 		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
+
+		/* qc-awake (t97/t98): no system suspend from the first voltage request until the cable is pulled */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); do_probe(); run_for(12000);
+		EXPECT("awake: QC3 raised -> the wakeup source is held once, logged", !strcmp(st(), "active") && sim_awake == 1 && sim_awake_n == 1 &&
+		       strstr(sim_log + mark, "A6L_HVDCP Quick Charge adapter raised: no system suspend until the cable is pulled") != NULL);
+		m.noraise = 1; m.vbus -= 1200000; run_for(8000);
+		EXPECT("awake: after an abort the adapter is still plugged -> still held", !strcmp(st(), "failed") && sim_awake == 1);
+		unplug(); run_for(3000);
+		EXPECT("awake: cable out -> released, logged", sim_awake == 0 && strstr(sim_log + mark, "A6L_HVDCP system suspend allowed again") != NULL);
+		m.noraise = 0; plug(AD_QC3); run_for(12000);
+		EXPECT("awake: the next plug-in holds it again", !strcmp(st(), "active") && sim_awake == 1 && sim_awake_n == 2);
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(6000);
+		EXPECT("awake: hvdcp_enable=0 with the cable in -> back to 5 V, still held", !strcmp(st(), "off") && m.vbus == 5000000 && sim_awake == 1);
+		unplug(); run_for(3000);
+		EXPECT("awake: cable out while disabled -> released", sim_awake == 0);
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
+		reset_world(AD_QC2, 1, 1000000, 9000000); do_probe(); run_for(10000);
+		EXPECT("awake: QC2 at 9 V -> held", !strcmp(st(), "active") && m.vbus == 9000000 && sim_awake == 1);
+		actions[0](action_data[0]);
+		EXPECT("awake: unbind -> released", sim_awake == 0);
+		reset_world(AD_DCP, 1, 1000000, 9000000); do_probe(); run_for(12000); unplug(); run_for(3000);
+		EXPECT("awake: a plain 5 V wall charger never holds it", sim_awake == 0 && sim_awake_n == 0);
+		reset_world(AD_SDP, 1, 1000000, 9000000); do_probe(); run_for(12000);
+		EXPECT("awake: a USB host never holds it", sim_awake == 0 && sim_awake_n == 0);
+		reset_world(AD_QC3, 1, 2000000, 9000000); hvdcp_awake = false; do_probe(); run_for(12000);
+		EXPECT("awake: hvdcp_awake=0 -> 9 V without the wakeup source", !strcmp(st(), "active") && m.vbus == 9000000 && sim_awake_n == 0);
+		hvdcp_awake = true;
+		/* the return to 5 V on a reading that is still moving (t98: 5.68 V read, 15 pulses down sent, 4.16 V) */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); m.qc3_force5_noop = 1; do_probe(); run_for(12000);
+		m.vbus -= 800000; m.vmeas = m.vbus; m.fall_uv_per_ms = 1000;
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(15000);
+		EXPECT("settle: USBIN still falling after the pulses down -> waited for, no pulse down, trimmed up into 4.7-5.4 V", m.n_dec == 20 && m.vbus == 4800000 &&
+		       strstr(sim_log + mark, "A6L_HVDCP QC3 back to 5 V: usbin 4200000 uV after 20 pulses down, 3 more pulse(s), now 4800000 uV") != NULL &&
+		       !strstr(sim_log + mark, "still moving"));
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
+		/* a reading that never settles above the window: no pulse down at all */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); m.qc3_force5_noop = 1; do_probe(); run_for(12000);
+		m.vbus += 800000; m.vmeas = m.vbus; m.fall_uv_per_ms = 400;
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(4500);
+		EXPECT("settle: USBIN above the window and still moving -> no extra pulse down, said", m.n_dec == 20 && strstr(sim_log + mark, "0 more pulse(s), now") != NULL &&
+		       strstr(sim_log + mark, "(still moving)") != NULL);
+		m.fall_uv_per_ms = 0; set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
 
 		/* the charger's raw state in the log: one line per change, the first state of every plug-in */
 		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000); plug(AD_SDP); run_for(5000); (void)STATUS();

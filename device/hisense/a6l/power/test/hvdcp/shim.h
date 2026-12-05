@@ -27,6 +27,10 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int64_t 
 #define clamp_t(t, v, lo, hi) min_t(t, max_t(t, v, lo), hi)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+/* qc-awake (5 Dec 2026): the wakeup source of the charger device, counted by the test */
+struct device; extern int sim_awake, sim_awake_n;
+static inline void pm_stay_awake(struct device *d) { (void)d; sim_awake++; sim_awake_n++; }
+static inline void pm_relax(struct device *d) { (void)d; sim_awake--; }
 #define MAX_ERRNO 4095
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-MAX_ERRNO)
 #define PTR_ERR(p) ((long)(p))

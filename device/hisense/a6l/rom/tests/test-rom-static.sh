@@ -195,7 +195,7 @@ chg=$(awk '/^charger\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
 exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o 'load_list [a-z]*' <<< "$chg" | sort -u | tr '
 ' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
 exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
-exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state qcom_smbx-a6l-charge-restart qcom_smbx-a6l-qc3-hold; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state qcom_smbx-a6l-charge-restart qcom_smbx-a6l-qc3-hold qcom_smbx-a6l-qc-awake; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
 # plug state (5 Dec 2026, t89/t92/t93): a detection that ends on a USB host gets the host limit; no charge inhibit and an
 # inhibited charger is not "Full"; the type and voltage Android reads follow the port; huge pages as on Android's kernel
 PSP=$D/../kernel/power/smbx/qcom_smbx-a6l-plug-state.patch
@@ -213,7 +213,12 @@ exp "charge-restart: the raw state is logged at each change and reset at the unp
 QHP=$D/../kernel/power/smbx/qcom_smbx-a6l-qc3-hold.patch
 exp "qc3-hold: the active state holds the level, QC3 only, before the under-voltage count" "$(grep -A2 '^+		if (chip->hv_qc == 3)$' $QHP | grep -c -E '^\+			a6l_hv_qc3_hold\(chip, &uv\);|^ 		chip->hv_bad_v = uv < ')" 2
 exp "qc3-hold: at most five pulses a poll, only under the level reached, never under 5.6 V" "$(grep -c -E '^\+#define A6L_HV_HOLD_MAX					5	|^\+	if \(!chip->hv_ref_uv \|\| was < A6L_HV_MIN_UV \|\| was >= chip->hv_ref_uv - A6L_HV_HOLD_UV\)$' $QHP)" 2
-exp "qc3-hold: the return to 5 V is trimmed into 4.7-5.4 V, both ways, bounded" "$(grep -c -E '^\+		for \(t = 0; t < A6L_HV_TRIM_MAX; t\+\+\) \{$|^\+			if \(uv < A6L_HV_5V_GONE_UV \|\| \(uv >= A6L_HV_5V_LO_UV && uv <= A6L_HV_5V_HI_UV\)\)$|uv < A6L_HV_5V_LO_UV \? SINGLE_INCREMENT_BIT : SINGLE_DECREMENT_BIT\);$' $QHP)" 3
+# qc-awake (5 Dec 2026, t97/t98): no system suspend while a raised Quick Charge adapter is plugged; the return to 5 V waits
+# for USBIN to settle, one pulse at a time, a pulse down only on a settled reading
+QAP=$D/../kernel/power/smbx/qcom_smbx-a6l-qc-awake.patch
+exp "qc-awake: the wakeup source is taken before the first voltage request (QC2 and QC3), default on" "$(grep -c -E '^\+		a6l_hv_stay_awake\(chip, true\);$|^\+static bool hvdcp_awake = true;$' $QAP)" 3
+exp "qc-awake: released at the unplug (both branches), on a USB host and at the teardown" "$(grep -c -E '^\+	*a6l_hv_stay_awake\(chip, false\);$' $QAP)" 4
+exp "qc-awake: the return to 5 V is trimmed into 4.7-5.4 V, bounded, a pulse down only on a settled reading" "$(grep -c -E '^\+		while \(t < A6L_HV_TRIM_MAX && uv >= A6L_HV_5V_GONE_UV &&$|^\+		       \(uv < A6L_HV_5V_LO_UV \|\| \(uv > A6L_HV_5V_HI_UV && settled\)\)\) \{$|^\+			settled = a6l_hv_settle\(chip, &uv, 5\);$' $QAP)" 3
 exp "huge pages: madvise at early-init, before any service" "$(block '^on early-init$' | grep -n -E '^ *(write /sys/kernel/mm/transparent_hugepage/enabled madvise|start a6l_modules_display)$' | sed 's/^[0-9]*: *//' | tr '
 ' ' ')" "write /sys/kernel/mm/transparent_hugepage/enabled madvise start a6l_modules_display "
 # clean port detection at every plug-in (4 Dec 2026, guard Q10): the driver gives the cable and the detection state,
