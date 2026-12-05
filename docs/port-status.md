@@ -1230,6 +1230,55 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     one `udc a800000.usb: UDC had already stopped` line every 19 s (36 lines in this test). Log noise, to tidy
     in the guard.
   - To do again with the screen put off by the power button after the plug-in (5+ minutes).
+- **Quick Charge 3 on v33 with the screen off, 5 Dec 15:45:52-15:53:13 (t98, by hand, from 97 %): the hold
+  runs and fights, the loss is larger than one step per suspend, it still ends in the abort, and the new
+  trimmed return to 5 V overshoots. v33 is not the fix for a sleeping phone.**
+  - 14 suspend entries in 7 minutes, 8 of 50 s or more (410 s asleep, +235 mA into the battery on average
+    while asleep), 9 with `HS-PHY not in L2` and `A6L QSCRATCH restore` at the resume.
+  - `ACTIVE QC3 usbin 8925781 uV`; then at each resume USBIN read 8.71, 8.32, 8.13, 8.11, 7.93 V: **0.4 to
+    0.8 V lower per real suspend** (t95 on v32 looked like 0.2 V). Hold lines: 1, 3, 4, 4, 5 pulses up gave
+    +0, +0.41, +0.41, +0.63, +0.61 V, so about two pulses in three show in the reading 100 ms later (pulses
+    lost, or the reading lags; not known). Several holds ran while the system was already entering suspend.
+  - The PMIC does send increment pulses beyond its "limit" (`HVDCP_PULSE_COUNT_MAX` reads 0x54 = 9 V / 20):
+    pulses 21+ raised USBIN. Its pulse counter (`QC_PULSE_COUNT_STATUS_1`) reads 0x00/0x00 before and after
+    every hold: of no use here.
+  - After 7 minutes (22+ hold pulses): `ABORT undervoltage 3x, uV 8125000`. Return: `QC3 back to 5 V: usbin
+    5683593 uV after 20 pulses down, 15 more pulse(s), now 4160156 uV`: the 20 pulses down had only brought
+    8.13 V to 5.68 V when it was read, the trim then sent 15 more decrements on a reading that was still
+    moving and ended at 4.16 V: input lost (`plug=none`) until the cable was pulled 9 s later. **The trim as
+    written in v33 makes this case worse, not better** (wrong: it trusts a reading taken 100 ms after a pulse).
+    The whole return ran inside a suspend attempt (3.3 s with the driver's lock held: "3 tasks refusing to
+    freeze").
+  - What holds: awake (t97) the same charger, cable and image keep 9 V for 11.5 minutes without one hold. So
+    the disturbance comes with system suspend. Lead to follow (from memory of Qualcomm's downstream QUSB2
+    PHY driver, not re-read): it forces the PHY to non-driving mode while the charger owns D+/D-, because a
+    controller power collapse otherwise disturbs the data lines; this kernel's PHY path has nothing of the
+    kind. Not proven here that this is the mechanism.
+- **v34 built and staged, 5 Dec 16:06 (commit `deb919b`; NOT flashed): vendor `22990ca3` = v33 `bd69229e` with
+  `lib/modules/qcom_smbx.ko` only (audit: 1,517 records, one file differs; boot unchanged `903db5a0`).** Third
+  charger patch of the day, `qcom_smbx-a6l-qc-awake.patch`:
+  - **no system suspend while a raised Quick Charge adapter is plugged**: a wakeup source is held from the
+    first voltage request (QC2 or QC3) until the cable is pulled (also released when the port turns out to be
+    a USB host and at the driver's removal). Screen off as usual; plain 5 V chargers and USB hosts sleep as
+    before. `hvdcp_awake=0` gives the old behaviour. Log: `A6L_HVDCP Quick Charge adapter raised: no system
+    suspend until the cable is pulled` / `system suspend allowed again`. **This is a stopgap** resting on t97
+    (awake: 11.5 minutes clean); the cause is in the USB controller/PHY suspend path and stays open;
+  - back to 5 V: USBIN read every 200 ms until two readings agree within 60 mV (at most 3 s) before any trim
+    pulse, then one pulse at a time with the same wait; a pulse down only on a settled reading (v33 sent 15 on
+    a moving one);
+  - hold log without the PMIC counter and limit; the hold stays as a second line.
+  - Checks: driver host test 179 checks pass (new "awake": held once, kept after an abort and with
+    `hvdcp_enable=0` while plugged, released at the unplug and the unbind, never on a plain wall charger or a
+    host, off with `hvdcp_awake=0`; new "settle": a reading that falls for two more seconds is waited for and
+    trimmed up without one pulse down, a reading that never settles gets no pulse down), off trace equal to
+    upstream's 23 writes; static tests 138 ok (the same 14 old failures); module 77,752 bytes, ABI pass
+    (new imports `pm_stay_awake`, `pm_relax`).
+  - Cost to know: on a Quick Charge charger the phone does not suspend, so it uses its awake idle current
+    from the charger for as long as it is plugged, e.g. a whole night.
+  - Kits `v34-combined` / `v34-combined-revert` (back to `bd69229e`) staged in WSL and verified on the laptop;
+    `flash-v34.sh` / `flash-v34-revert.sh` written; the v32 kits and image are removed (kept: v33 and v34
+    pairs). To test after the flash: the Quick Charge charger with the screen off for 10 minutes (wanted: no
+    suspend, no hold line, no abort), then the unplug (wanted: `system suspend allowed again`).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
