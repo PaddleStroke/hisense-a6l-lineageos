@@ -1288,7 +1288,21 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   one). The two level-3 lines not in v33's first boot (`dwc3 ... request was not queued to ep0out`,
   `qcom_q6v5_pas ... Handover signaled, but it already happened`) are old intermittent ones (in the v31 and
   v32 captures too). The lock screen before the first unlock redraws at 60 frames/s on this boot too (303
-  frames in 5 s). The two changes themselves need the Quick Charge charger and hands: not tested yet.
+  frames in 5 s). The two changes themselves need the Quick Charge charger and hands: see the next entry.
+- **Quick Charge 3 on v34 with the screen off, 5 Dec 21:25-21:36 by hand (t100): 9 V kept for 10.7 minutes, no
+  suspend, no correction, no abort.** Screen off at 21:25:24, charger in at 21:25:25 (from 98 %): `QC3
+  detected`, `Quick Charge adapter raised: no system suspend until the cable is pulled` (once), `ACTIVE QC3
+  usbin 8925781 uV, ICL 2000000 uA`, Android `plug=ac`. Until the unplug 642 s later: 0 suspend entries (Android's
+  history stays `+running`), 0 hold lines, 0 aborts, no return to 5 V needed. At the unplug: `unplugged (state
+  active) -> idle`, `system suspend allowed again`, and the phone suspended 6 ms later; a second suspend
+  followed, so sleep is free again. Charge 3,741 -> 3,762 mAh (taper at 98-99 %), battery 36.3 -> 31.3 degC.
+  Back on the laptop: SDP, 500 mA, Charging. The two warnings of the run are the old `mdss_ahb_clk status stuck
+  at 'on'` of each suspend. **Not covered by this run:** the settle-aware return to 5 V on the phone (it only
+  runs after an abort or with `hvdcp_enable=0`; host-tested only), a Quick Charge 2 adapter, a long session
+  (a night) on the charger. **Still a stopgap:** the loss of the adapter's voltage across system suspend is
+  not explained (USB controller/PHY suspend path). Noise left: the guard's `UDC had already stopped` every
+  19 s awake on a wall charger (35 lines here); the guard's `qc` line keeps the last `target_uV` / `icl_uA`
+  after the unplug (shown values only; the applied limit on the laptop port is 500 mA).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
