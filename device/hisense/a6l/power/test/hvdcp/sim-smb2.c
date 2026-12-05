@@ -42,6 +42,8 @@ static struct {
 	int max_vbus;
 	int res_override;	/* boot-apsd: APSD result left by the bootloader (until the next APSD run), e.g. SDP on a CDP port */
 	int udc_free;		/* boot-apsd: the USB controller has no gadget driver bound (D+ pull-up off) */
+	int near_full;		/* plug-state: battery voltage above the inhibit threshold: the charger does not start if CHARGER_INHIBIT is set */
+	int terminated;		/* plug-state: end of charge reached */
 } m;
 static struct regmap *fake_map = (struct regmap *)0x1;
 #define R(off) m.r[(off)]
@@ -79,6 +81,8 @@ static void model_update(void)
 	R(0x306) = R(0x606 + 1) = 0;
 	R(0x607) = R(0x370);	/* ICL_STATUS follows the setting */
 	R(0x07) = 0; R(0x06) = 2;	/* fast charge */
+	if (m.terminated) R(0x06) = 5;	/* TERMINATE_CHARGE */
+	else if (m.near_full && (R(0x51) & BIT(0))) R(0x06) = 6;	/* INHIBIT_CHARGE */
 	R(0x07) = m.hot ? BIT(1) : 0;
 	if (m.vbus > m.max_vbus) m.max_vbus = m.vbus;
 }
@@ -505,6 +509,77 @@ static void run_all(void)
 			 strstr(sim_log + mark, "A6L_CHG_GUARD xxxxxxxxxx?xxx") && sim_log_len - mark < 300); }
 		EXPECT("port/guard_log: no charger command", nw == m.n_force12 + m.n_force9 + m.n_force5 + m.n_inc + m.n_dec + m.n_apsd_rerun);
 	}
+
+	/* ---- plug state (5 Dec 2026, qcom_smbx-a6l-plug-state.patch) ---- */
+	{
+		union power_supply_propval v = { 0 };
+		#define STATUS() (the_psy.desc->get_property(&the_psy, POWER_SUPPLY_PROP_STATUS, &v), v.intval)
+		#define VMAX() (the_psy.desc->get_property(&the_psy, POWER_SUPPLY_PROP_VOLTAGE_MAX, &v), v.intval)
+		#define HOSTLOG "A6L_HVDCP the detection ends on a USB host"
+
+		/* host 1 (phone t89): a standard port first read as FLOAT (data lines disturbed), the sequence waits for a QC
+		 * result, then the detection ends on SDP: no "plain DCP", no 2 A; idle with 500 mA */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		plug(AD_SDP); m.res_override = BIT(4); run_for(2000);
+		EXPECT("host 1: first read FLOAT -> wait state, ramp limit 1 A", !strcmp(st(), "wait") && icl_reg() == 1000000);
+		m.res_override = 0; run_for(8000);
+		EXPECT("host 1: the detection ends on SDP -> idle, 500 mA", !strcmp(st(), "idle") && icl_reg() == 500000);
+		EXPECT("host 1: logged, and never called plain DCP", strstr(sim_log + mark, HOSTLOG " (APSD ") && strstr(sim_log + mark, "SDP, state wait): input limit 500000 uA") && !strstr(sim_log + mark, "plain DCP"));
+		EXPECT("host 1: type USB, usb_type SDP, no APSD run, no HVDCP command", the_psy.desc->type == POWER_SUPPLY_TYPE_USB && m.n_apsd_rerun == 0 && m.n_force9 + m.n_inc == 0);
+		run_for(20000);
+		EXPECT("host 1: still 500 mA 20 s later", icl_reg() == 500000 && !strcmp(st(), "idle"));
+		/* host 2: the wrong reading lasts until "plain DCP" (2 A), then the result becomes CDP: 1.5 A within the 2 s poll */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		plug(AD_CDP); m.res_override = BIT(4); run_for(10000);
+		EXPECT("host 2: FLOAT for 10 s -> plain DCP 2 A, type USB_DCP", !strcmp(st(), "dcp-5v") && icl_reg() == 2000000 && the_psy.desc->type == POWER_SUPPLY_TYPE_USB_DCP);
+		m.res_override = 0; run_for(2500);
+		EXPECT("host 2: result now CDP -> idle, 1.5 A, type USB_CDP", !strcmp(st(), "idle") && icl_reg() == 1500000 && the_psy.desc->type == POWER_SUPPLY_TYPE_USB_CDP);
+		EXPECT("host 2: logged from the plain-DCP state", strstr(sim_log + mark, "CDP, state dcp-5v): input limit 1500000 uA") != NULL);
+		/* host 3: hvdcp_rerun from plain DCP on a port read as FLOAT; the new run says SDP: 500 mA, not the 1 A ramp limit */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		plug(AD_SDP); m.res_override = BIT(4); run_for(10000);
+		EXPECT("host 3: plain DCP 2 A before the rerun", !strcmp(st(), "dcp-5v") && icl_reg() == 2000000);
+		set_param(&a6l_hv_rerun_ops, &__param_hvdcp_rerun, "1"); run_for(5000);
+		EXPECT("host 3: rerun says SDP -> idle, 500 mA, one APSD run", !strcmp(st(), "idle") && icl_reg() == 500000 && m.n_apsd_rerun == 1);
+		EXPECT("host 3: logged from idle", strstr(sim_log + mark, "SDP, state idle): input limit 500000 uA") != NULL);
+		/* host 4: an ordinary SDP plug-in is not touched by the new path; an ordinary wall charger keeps 2 A */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		plug(AD_SDP); run_for(10000);
+		EXPECT("host 4: ordinary SDP: 500 mA, idle, new path silent", icl_reg() == 500000 && !strcmp(st(), "idle") && !strstr(sim_log + mark, HOSTLOG));
+		unplug(); run_for(3000); plug(AD_DCP); run_for(30000);
+		EXPECT("host 4: ordinary wall charger: plain DCP, 2 A after 30 s, new path silent", !strcmp(st(), "dcp-5v") && icl_reg() == 2000000 && !strstr(sim_log + mark, HOSTLOG));
+
+		/* type and voltage for Android: the type follows the detection, voltage_max is 9 V only while Quick Charge is up */
+		reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		EXPECT("type: no cable -> USB, voltage_max 5 V", the_psy.desc->type == POWER_SUPPLY_TYPE_USB && VMAX() == 5000000);
+		plug(AD_SDP); run_for(5000);
+		EXPECT("type: SDP -> USB", the_psy.desc->type == POWER_SUPPLY_TYPE_USB);
+		unplug(); run_for(3000); plug(AD_DCP); run_for(10000);
+		EXPECT("type: wall charger -> USB_DCP, voltage_max 5 V", the_psy.desc->type == POWER_SUPPLY_TYPE_USB_DCP && VMAX() == 5000000);
+		unplug(); run_for(3000);
+		EXPECT("type: unplugged -> USB again", the_psy.desc->type == POWER_SUPPLY_TYPE_USB);
+		plug(AD_CDP); run_for(5000);
+		EXPECT("type: charging port -> USB_CDP", the_psy.desc->type == POWER_SUPPLY_TYPE_USB_CDP);
+		unplug(); run_for(3000); plug(AD_QC3); run_for(10000);
+		EXPECT("type: Quick Charge 3 active -> USB_DCP, voltage_max 9 V", !strcmp(st(), "active") && the_psy.desc->type == POWER_SUPPLY_TYPE_USB_DCP && VMAX() == 9000000);
+		unplug(); run_for(3000);
+		EXPECT("type: unplugged from Quick Charge -> USB, voltage_max 5 V", the_psy.desc->type == POWER_SUPPLY_TYPE_USB && VMAX() == 5000000);
+		{ int n = 0; size_t i; for (i = 0; i < the_psy.desc->num_properties; i++) n += the_psy.desc->properties[i] == POWER_SUPPLY_PROP_VOLTAGE_MAX;
+		  EXPECT("type: voltage_max is a listed property", n == 1); }
+
+		/* charge inhibit: off by default (the charger starts with the battery near full); an inhibited charger is not "Full" */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000);
+		EXPECT("inhibit: default -> CHARGER_INHIBIT clear, logged", !(R(0x51) & BIT(0)) && strstr(sim_log + mark, "A6L_CHG: charge inhibit off (charging starts at every plug-in)") != NULL);
+		m.near_full = 1; plug(AD_SDP); run_for(5000);
+		EXPECT("inhibit: default, battery near full at the plug-in -> Charging", STATUS() == POWER_SUPPLY_STATUS_CHARGING);
+		m.terminated = 1;
+		EXPECT("inhibit: end of charge -> Full", STATUS() == POWER_SUPPLY_STATUS_FULL);
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); chg_inhibit = true; do_probe(); run_for(3000);
+		EXPECT("inhibit: chg_inhibit=1 -> CHARGER_INHIBIT set as upstream, logged", (R(0x51) & BIT(0)) && strstr(sim_log + mark, "A6L_CHG: charge inhibit on") != NULL);
+		m.near_full = 1; plug(AD_SDP); run_for(5000);
+		EXPECT("inhibit: chg_inhibit=1, near full at the plug-in -> Not charging, never Full", STATUS() == POWER_SUPPLY_STATUS_NOT_CHARGING);
+		chg_inhibit = false;
+	}
 }
 #endif
 
@@ -512,6 +587,9 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "trace-off")) {
 		trace_f = stdout;
+#ifndef A6L_OLD_DRIVER
+		chg_inhibit = true;	/* plug-state: the one register write it adds (CHARGER_INHIBIT off) is checked in run_all */
+#endif
 		reset_world(AD_QC2, 0, 1000000, 9000000); trace_on = 1; do_probe(); run_for(10000);
 		unplug(); run_for(3000); plug(AD_DCP); run_for(10000);
 		return 0;

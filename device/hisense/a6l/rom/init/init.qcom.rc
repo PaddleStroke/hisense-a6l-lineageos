@@ -18,6 +18,12 @@ on early-init
     setprop ro.hw_timeout_multiplier ${ro.boot.hw_timeout_multiplier:-2}
     # firmware for request_firmware(): GPU zap/pm4/pfp, ADSP, modem, WLAN, BT (also tqftpserv's search root)
     write /sys/module/firmware_class/parameters/path /vendor/firmware
+    # 5 Dec 2026 (sleep-wake-20261124 t93): transparent huge pages "madvise", the setting of Android's generic kernel
+    # (the stock 4.4 kernel has none). This kernel is built with "always": its khugepaged thread merged pages all the
+    # time (383 MB of file huge pages after ten hours) and, waiting for a file page, held up one entry into suspend for
+    # the freezer's 20 s (task:khugepaged in collapse_single_pmd). Set before any process starts: bionic reads the
+    # file once per process. vendor_init may write sysfs_transparent_hugepage (sysfs_type).
+    write /sys/kernel/mm/transparent_hugepage/enabled madvise
     # r6b boot fix (30 Sep 2026, docs/rom-r6b-bootfix-20260930.md): NON-blocking. Was `exec_start a6l_modules_display`: an
     # insmod that never returns (r6 first boot: after the msm probe) kept init in early-init for ever -> no mount_all, no
     # USB gadget, no adbd, no log. Ordering that needed the group finished is now explicit and bounded:

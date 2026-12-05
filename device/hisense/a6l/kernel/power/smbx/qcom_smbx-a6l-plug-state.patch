@@ -1,0 +1,241 @@
+# A6L plug state (5 Dec 2026, sleep-wake-20261124 t89, t92, t93; applies on top of qcom_smbx-a6l-usb-port.patch).
+# Three corrections to what happens after a plug-in:
+#  1. A detection that ends on a USB host gets the host limit. The Quick Charge sequence entered its wait state on a
+#     first reading of the wall-charger class and then made the port "plain DCP" on the HVDCP timeout alone: 2 A asked
+#     from a standard 500 mA port (t89). A finished SDP/CDP result now ends the sequence (wait and plain-DCP states,
+#     and idle after a rerun) with 500 mA / 1.5 A. Log: A6L_HVDCP the detection ends on a USB host ...
+#  2. No charge inhibit. Upstream sets CHARGER_INHIBIT_BIT and reports the inhibited state as "Full": plugged in at
+#     97 % (4.32 V) after a night, the phone showed 100 % and was not topped up (t93). Stock has the inhibit off.
+#     Parameter chg_inhibit (0444, default 0; 1 = upstream setting). An inhibited charger reads "Not charging".
+#     Log: A6L_CHG: charge inhibit off ...
+#  3. What Android reads: the power supply's type follows the detection (USB_DCP, USB_CDP, USB) and voltage_max says
+#     9 V while Quick Charge is up. With the fixed type USB a wall charger was shown as a USB port (t92).
+# Host test: power/test/hvdcp/run-hvdcp-sim.sh (scenarios "host", "type", "inhibit").
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -411,6 +411,17 @@
+ static bool jeita_soft = true;
+ module_param(jeita_soft, bool, 0444);
+ MODULE_PARM_DESC(jeita_soft, "A6L: PMIC JEITA soft-limit FCC reduction in the FG cool/warm zones (0 = leave as booted)");
++/*
++ * A6L (5 Dec 2026, sleep-wake-20261124 t93): no charge inhibit. The upstream init sequence sets CHARGER_INHIBIT_BIT:
++ * at a plug-in with the battery voltage already near the float voltage the charger does not start, and that state was
++ * reported as "Full". After a night unplugged (97 %, 4.32 V) the phone showed 100 % at once and was not topped up; the
++ * limit is near 4.30 V (a charge did start from 96 %). The stock kernel has the inhibit off (no
++ * qcom,chg-inhibit-threshold-mv in its device tree) and charges at every plug-in until the end-of-charge current.
++ * chg_inhibit=1 keeps the upstream setting. An inhibited charger is reported as "Not charging", never "Full".
++ */
++static bool chg_inhibit;
++module_param(chg_inhibit, bool, 0444);
++MODULE_PARM_DESC(chg_inhibit, "A6L: 0 (default) = charge at every plug-in, as stock; 1 = upstream charge inhibit near full (no charge at a plug-in above about 4.30 V)");
+ #define JEITA_FVCOMP_CFG				0x91	/* msm-4.4 smb-reg.h JEITA_FVCOMP_CFG_REG (CHGR_BASE + 0x91) */
+ #define JEITA_CCCOMP_CFG				0x92	/* msm-4.4 smb-reg.h JEITA_CCCOMP_CFG_REG (CHGR_BASE + 0x92) */
+ #define A6L_JEITA_SOFT_FCC_UA				850000	/* stock qcom,cool-fcc-ua (warm-fcc-ua is 900000) */
+@@ -541,6 +552,8 @@
+ 	bool hv_rerun_req;	/* hvdcp_rerun written */
+ 	bool hv_susp;		/* USBIN suspend set by the abort path (was clear before): released at the unplug */
+ 	bool boot_apsd_run;	/* APSD was run again at probe (cable in, USB data not started): log what the port is */
++	bool hv_dcp_icl;	/* the HVDCP sequence set the input limit for a wall charger on this plug-in */
++	struct power_supply_desc *psy_desc;	/* our copy of the description: its type follows the port (a6l_psy_type_update) */
+ 	int hv_reruns;
+ 	int hv_apsd_log;	/* last logged APSD status << 8 | result, -1 = none */
+ 	unsigned int hv_apsd;
+@@ -560,6 +573,7 @@
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+ };
+ 
+ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+@@ -660,8 +674,10 @@
+ 	case DISABLE_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return rc;
++	case INHIBIT_CHARGE:	/* A6L: the charger did not start (battery near full at the plug-in): that is not "Full" */
++		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		return rc;
+ 	case TERMINATE_CHARGE:
+-	case INHIBIT_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_FULL;
+ 		return rc;
+ 	default:
+@@ -670,6 +686,31 @@
+ 	}
+ }
+ 
++/*
++ * A6L (5 Dec 2026, sleep-wake-20261124 t92): what Android is told about the port. Its health service reads the power
++ * supply's `type` (USB_DCP and USB_CDP are "AC", USB is "USB") and voltage_max, not usb_type. With the fixed type USB a
++ * Quick Charge wall charger was shown as a USB port (healthd chg=u, battery history plug=usb) and its 9 V were counted
++ * as 5 V. The type now follows the detection, as the stock driver's does; voltage_max says 9 V while Quick Charge is
++ * up. Returns true when the type changed.
++ */
++static bool a6l_psy_type_update(struct smb_chip *chip)
++{
++	int t = POWER_SUPPLY_USB_TYPE_UNKNOWN, type = POWER_SUPPLY_TYPE_USB;
++
++	if (!chip->psy_desc)
++		return false;
++	if (!smb_apsd_get_charger_type(chip, &t)) {
++		if (t == POWER_SUPPLY_USB_TYPE_DCP)
++			type = POWER_SUPPLY_TYPE_USB_DCP;
++		else if (t == POWER_SUPPLY_USB_TYPE_CDP)
++			type = POWER_SUPPLY_TYPE_USB_CDP;
++	}
++	if ((int)chip->psy_desc->type == type)
++		return false;
++	chip->psy_desc->type = type;
++	return true;
++}
++
+ static inline int smb_get_current_limit(struct smb_chip *chip,
+ 					 unsigned int *val)
+ {
+@@ -1073,6 +1114,31 @@
+ 	chip->hv_deadline = jiffies + msecs_to_jiffies(A6L_HV_VERIFY_MS);
+ }
+ 
++/*
++ * A6L (5 Dec 2026, sleep-wake-20261124 t89): the detection can end on a USB host after this sequence took the port for
++ * a wall charger (a first reading of the DCP class while the data lines were disturbed, then SDP). The wait state then
++ * made it "plain DCP" on the HVDCP timeout alone, without looking at the result again: 2 A asked from a 500 mA port
++ * ("A6L_HVDCP plain DCP (APSD 0x11/0x01), 5 V, ICL 2000000 uA"). A finished detection that says SDP or CDP now ends
++ * the sequence with the host limit: from the wait and plain-DCP states, and in idle when the sequence had set a
++ * wall-charger limit on this plug-in (after a rerun). Called with hv_lock held; true when the port is a host.
++ */
++static bool a6l_hv_host_port(struct smb_chip *chip, unsigned int apsd, unsigned int res)
++{
++	unsigned int ua;
++
++	if (!(apsd & APSD_DTC_STATUS_DONE_BIT) || !(res & (SDP_CHARGER_BIT | CDP_CHARGER_BIT)))
++		return false;
++	ua = (res & CDP_CHARGER_BIT) ? CDP_CURRENT_UA : SDP_CURRENT_UA;
++	dev_info(chip->dev, "A6L_HVDCP the detection ends on a USB host (APSD 0x%02x/0x%02x %s, state %s): input limit %u uA\n",
++		 apsd, res, a6l_hv_apsd_name(res), a6l_hv_state_names[chip->hv_state], ua);
++	a6l_hv_set_icl(chip, ua);
++	a6l_hv_reset(chip, A6L_HV_IDLE);
++	chip->hv_dcp_icl = false;
++	a6l_psy_type_update(chip);
++	power_supply_changed(chip->chg_psy);
++	return true;
++}
++
+ static void a6l_hvdcp_work(struct work_struct *work)
+ {
+ 	struct smb_chip *chip = container_of(work, struct smb_chip, hvdcp_work.work);
+@@ -1137,6 +1203,7 @@
+ 		chip->hv_apsd_stale = false;	/* the next plug-in runs APSD with HVDCP_EN on */
+ 		chip->hv_plugged = false;
+ 		chip->hv_rerun_req = false;
++		chip->hv_dcp_icl = false;
+ 		chip->hv_reruns = 0;
+ 		chip->hv_apsd_log = -1;
+ 		chip->hv_uv = 0;
+@@ -1181,8 +1248,10 @@
+ 			chip->hv_reruns++;
+ 			a6l_hv_reset(chip, A6L_HV_IDLE);
+ 			chip->hv_apsd_stale = false;
+-			if (chip->dcp_icl_ua)
++			if (chip->dcp_icl_ua) {
+ 				a6l_hv_set_icl(chip, min_t(unsigned int, chip->dcp_icl_ua, A6L_HV_RAMP_ICL_UA));
++				chip->hv_dcp_icl = true;
++			}
+ 			regmap_update_bits(chip->regmap, chip->base + CMD_APSD, APSD_RERUN_BIT, APSD_RERUN_BIT);
+ 			chip->hv_deadline = jiffies + msecs_to_jiffies(A6L_HV_PLUG_MS);
+ 			dev_info(chip->dev, "A6L_HVDCP APSD rerun #%d requested (was 0x%02x/0x%02x %s)\n",
+@@ -1203,8 +1272,11 @@
+ 				next = A6L_HV_FAST_MS;
+ 			break;
+ 		}
+-		if (res & (SDP_CHARGER_BIT | CDP_CHARGER_BIT))
++		if (res & (SDP_CHARGER_BIT | CDP_CHARGER_BIT)) {
++			if (chip->hv_dcp_icl)	/* a wall-charger limit was set before this result: put the host limit back */
++				a6l_hv_host_port(chip, apsd, res);
+ 			break;		/* USB host: nothing to do at 5 V */
++		}
+ 		if (!(res & (A6L_HV_APSD_DCP_CLASS | A6L_HV_APSD_QC))) {
+ 			if (time_before(jiffies, chip->hv_deadline))
+ 				next = A6L_HV_FAST_MS;
+@@ -1226,6 +1298,7 @@
+ 		if (!chip->dcp_icl_ua)
+ 			chip->dcp_icl_ua = chip->batt_info->constant_charge_current_max_ua;
+ 		a6l_hv_set_icl(chip, min_t(unsigned int, chip->dcp_icl_ua, A6L_HV_RAMP_ICL_UA));
++		chip->hv_dcp_icl = true;
+ 		chip->hv_state = A6L_HV_WAIT;
+ 		chip->hv_deadline = jiffies + msecs_to_jiffies(A6L_HV_DETECT_MS);
+ 		chip->hv_auth_deadline = 0;
+@@ -1233,6 +1306,8 @@
+ 		break;
+ 	case A6L_HV_WAIT:
+ 		a6l_hv_read_apsd(chip, &apsd, &res);
++		if (a6l_hv_host_port(chip, apsd, res))
++			break;
+ 		chip->hv_qc = (res & QC_3P0_BIT) ? 3 : (res & QC_2P0_BIT) ? 2 : 0;
+ 		/* HVDCP seen (QC_CHARGER) but the QC2/QC3 authentication not finished yet: wait for QC_AUTH_DONE */
+ 		if (chip->hv_qc && (apsd & QC_CHARGER_BIT) && !(apsd & QC_AUTH_DONE_STATUS_BIT)) {
+@@ -1277,6 +1352,11 @@
+ 		break;
+ 	case A6L_HV_DCP:
+ 	case A6L_HV_FAILED:
++		if (chip->hv_state == A6L_HV_DCP) {
++			a6l_hv_read_apsd(chip, &apsd, &res);
++			if (a6l_hv_host_port(chip, apsd, res))
++				break;
++		}
+ 		if (uv >= A6L_HV_LOW_OK_UV && chip->hv_state == A6L_HV_DCP)
+ 			a6l_hv_abort(chip, "unexpected high USBIN at 5 V, uV", uv);
+ 		else if (chip->hv_state == A6L_HV_FAILED && !chip->hv_susp &&
+@@ -1382,6 +1462,8 @@
+ 
+ 	smb_get_prop_usb_online(chip, &usb_online);
+ 	if (!usb_online) {
++		if (a6l_psy_type_update(chip))	/* A6L: back to type USB once the cable is out */
++			power_supply_changed(chip->chg_psy);
+ 		if (a6l_hv_wants_events(chip))
+ 			a6l_hv_kick(chip, 0);	/* A6L: unplug resets the HVDCP state */
+ 		return;
+@@ -1437,6 +1519,7 @@
+ 		smb_set_current_limit(chip, current_ua);
+ 	chip->hv_plugged = false;	/* A6L: every plug-in event re-arms the HVDCP APSD poll window */
+ 	mutex_unlock(&chip->hv_lock);
++	a6l_psy_type_update(chip);	/* A6L: type USB_DCP / USB_CDP / USB for Android */
+ 	power_supply_changed(chip->chg_psy);
+ 	if (a6l_hv_wants_events(chip))
+ 		a6l_hv_kick(chip, 0);
+@@ -1526,6 +1609,10 @@
+ 		return smb_get_prop_health(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
++		/* A6L: the adapter's voltage for Android's charging power: 9 V once Quick Charge is up, else 5 V */
++		val->intval = READ_ONCE(chip->hv_state) == A6L_HV_ACTIVE ? READ_ONCE(chip->hv_target_uv) : A6L_HV_5V_UV;
++		return 0;
+ 	default:
+ 		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1982,6 +2069,7 @@
+ 			       (const char *)device_get_match_data(chip->dev));
+ 	if (!desc->name)
+ 		return -ENOMEM;
++	chip->psy_desc = desc;
+ 
+ 	chip->chg_psy =
+ 		devm_power_supply_register(chip->dev, desc, &supply_config);
+@@ -2108,6 +2196,16 @@
+ 		 fcc_max_ua, chip->batt_info->voltage_max_design_uv,
+ 		 jeita_hard ? "on" : "off");
+ 
++	/* A6L: no charge inhibit near full unless chg_inhibit=1 (see the parameter) */
++	if (!chg_inhibit) {
++		rc = regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2, CHARGER_INHIBIT_BIT, 0);
++		if (rc < 0)
++			return dev_err_probe(chip->dev, rc, "Couldn't switch the charge inhibit off\n");
++	}
++	dev_info(chip->dev, "A6L_CHG: charge inhibit %s\n",
++		 chg_inhibit ? "on (no charge at a plug-in with the battery near full)" :
++			       "off (charging starts at every plug-in)");
++
+ 	/* A6L HVDCP: only touched when hvdcp_enable=1 */
+ 	hvdcp_icl_ua = clamp_t(unsigned int, hvdcp_icl_ua, A6L_HV_ICL_MIN_UA, A6L_HV_ICL_MAX_UA);
+ 	if (hvdcp_enable) {

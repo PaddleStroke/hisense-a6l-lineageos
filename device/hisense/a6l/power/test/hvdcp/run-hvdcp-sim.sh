@@ -9,6 +9,9 @@ cp $W/old.c $W/new.c; tr -d '\r' < $P/qcom_smbx-a6l-hvdcp.patch | patch -s -p4 -
 tr -d '\r' < $P/qcom_smbx-a6l-boot-apsd.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
 # usb-port (4 Dec 2026): usb_port / guard_log parameters for the charger guard (scenarios "port"; no register write)
 tr -d '\r' < $P/qcom_smbx-a6l-usb-port.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
+# plug-state (5 Dec 2026): a detection that ends on a USB host gets the host limit, the type and voltage_max Android reads,
+# no charge inhibit (scenarios "host", "type", "inhibit"; the off trace runs with chg_inhibit=1 = the upstream setting)
+tr -d '\r' < $P/qcom_smbx-a6l-plug-state.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
 CF="-g -O1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-pointer-sign -fsanitize=address,undefined -fno-sanitize-recover=all -I$S"
 gcc $CF -DQCOM_SMBX_C="\"$W/new.c\"" -o $W/sim-new $S/sim-smb2.c
 gcc $CF -DA6L_OLD_DRIVER -DQCOM_SMBX_C="\"$W/old.c\"" -o $W/sim-old $S/sim-smb2.c
