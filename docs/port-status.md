@@ -1033,6 +1033,35 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       - Log noise only: on the wall charger the guard's repeated `disconnect` writes each log `UDC had
         already stopped` (469, 473, 492, 511 s: once at the detection, once when Quick Charge is active,
         then about every 19 s).
+- **Night unplugged on v31 (t93: 4 Dec 22:06:25 -> 5 Dec 07:37:04, 9 h 31 min, airplane mode, e-ink clock
+  live): no restart, 20.0 mA asleep, one 20 s stall with its culprit named, and a false 100 % at the plug-in.**
+  Files `t93-*` on the laptop (`t93-read.sh`, `look-t93-stall.sh`, `look-t93-thp-charge.sh`).
+  - Sleep: uptime continuous (36,096 s for a boot at 21:36); 605 suspends, 33,179 s asleep, 20.04 mA
+    time-weighted (median 20.02), no suspend above 40 mA, none entered with the backlight on, `system vmin` for
+    34,092 s; 595 lock frames, all `OK`. Charge count 3,750 -> 3,628 mAh (12.9 mA average), 100 -> 97 %.
+    Awake gaps of about 31 s at 23:09:59, 01:10:31 and 05:11:00 (as in earlier nights, not looked into).
+  - **The 20 s stall is `khugepaged`.** One stall, 5 Dec 01:48:00-01:48:20, kept by the stall recorder
+    (`t93-stalls.txt`): `Freezing remaining freezable tasks failed after 20.008 seconds (1 tasks refusing to
+    freeze, wq_busy=0)`, `task:khugepaged state:D`, stack `khugepaged -> collapse_single_pmd ->
+    __filemap_get_folio_mpol -> folio_wait_bit_common -> io_schedule`: the kernel thread that merges pages
+    into 2 MB pages was waiting for a file page and never reached its freeze point. Transparent huge pages
+    are `[always]` on this kernel (`CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y`; 383 MB of file huge pages, 2,937
+    pages collapsed since boot); Android's generic kernel uses `madvise`. Why the page never arrived is not
+    shown by the log (likely its read was queued behind something already frozen; 53 loop devices carry the
+    APEX files). The daemon logged `main loop away 20.2 s ... it runs again, no restart (#1)`: the v27
+    correction holds. To correct with the next image: `madvise` (init, and the kernel configuration for the
+    next kernel build). The two stalls of the v26 night were not recorded with a task, so they are the same
+    only by likeness.
+  - **Plug-in at 07:37:04: clean detection, then a false 100 %.** `usb: cable in, detection done with USB
+    data off ... (SDP)`, `soft_connect connect`, 500 mA, adb back (the cable woke the phone). But `healthd`
+    went from `l=97 st=4` to `l=100 st=5` in 1.5 s and the battery does not recharge: `Full`, -9 mA, 4.32 V,
+    charge count 3,627 mAh, battery SoC 95.46 %, `full_ref` re-latched to that value. Cause read in the
+    sources: the charger driver sets `CHARGER_INHIBIT_BIT` (no charge when the battery voltage is already
+    near the float voltage at the plug-in) and reports the inhibited state as `Full`; the gauge patch reports
+    100 % and takes a new full reference whenever the charger says `Full`. After t84 (from 96 %) the charge
+    did start, so the limit is near 4.30 V. Effect: up to about 5 % shown too high, and no top-up from 96-99
+    %. To correct with the next image (charge at every plug-in as the stock kernel does; a full reference only
+    from a real end of charge).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
