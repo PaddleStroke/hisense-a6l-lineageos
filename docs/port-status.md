@@ -1279,6 +1279,16 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     `flash-v34.sh` / `flash-v34-revert.sh` written; the v32 kits and image are removed (kept: v33 and v34
     pairs). To test after the flash: the Quick Charge charger with the screen off for 10 minutes (wanted: no
     suspend, no hold line, no abort), then the unplug (wanted: `system suspend allowed again`).
+- **v34 flashed on the spare, 5 Dec 21:09-21:13 (t99; vendor only, read back and verified; boot, dtbo, system
+  skipped as unchanged; data kept).** First boot with the cable in the laptop, from 100 %: as v33. `A6L_CHG
+  boot: cable in, charger inhibited (status 0x46/0x80 ...)` at 11.11 s, restarted 0.1 s later, `disabled ->
+  full-on` at 12.74 s after the APSD rerun (SDP, 500 mA); status Charging, 99 %, 470 mA from the port. The
+  wakeup source is not taken on the laptop port (0 lines), guard running, 135 modules, no load problem, no new
+  denial, no freezer stall. One `clk-rcg2.c` warning (v33's boot: three; the old intermittent display clock
+  one). The two level-3 lines not in v33's first boot (`dwc3 ... request was not queued to ep0out`,
+  `qcom_q6v5_pas ... Handover signaled, but it already happened`) are old intermittent ones (in the v31 and
+  v32 captures too). The lock screen before the first unlock redraws at 60 frames/s on this boot too (303
+  frames in 5 s). The two changes themselves need the Quick Charge charger and hands: not tested yet.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
