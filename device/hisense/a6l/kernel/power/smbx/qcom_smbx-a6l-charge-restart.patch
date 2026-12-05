@@ -1,0 +1,178 @@
+# A6L charge restart (5 Dec 2026, sleep-wake-20261124 t94; applies on top of qcom_smbx-a6l-plug-state.patch).
+# v32 cleared CHARGER_INHIBIT_BIT after the upstream init sequence had set it. Its first boot came with the cable in
+# and the charger already in its inhibit state (v31 had left it there): the charger stayed in that state with the bit
+# clear, no charge for three hours (95 -> 87 %, 4.19 V), until the cable was pulled and plugged back. The driver's
+# status ("Not charging") did not say which state the charger was in.
+#  1. The init sequence does not set the bit unless chg_inhibit=1 (no set-then-clear).
+#  2. At probe the raw charger state is logged (A6L_CHG boot: cable in/out, charger <state> (status, cfg2, enable,
+#     input cmd)). A charger found inhibited with the cable in is restarted as Qualcomm's driver forces a recharge:
+#     CHARGING_ENABLE_CMD off, 50 ms, on; if still inhibited after 500 ms, the input is suspended for 100 ms.
+#     Log: A6L_CHG boot: the charger was inhibited, charge restarted (...): now <state>, or a warning if it stays.
+#  3. Every change of the raw state is logged when the status is read: A6L_CHG state: <old> -> <new> (status ...).
+# Host test: power/test/hvdcp/run-hvdcp-sim.sh (scenarios "restart", "state log").
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -554,6 +554,7 @@
+ 	bool boot_apsd_run;	/* APSD was run again at probe (cable in, USB data not started): log what the port is */
+ 	bool hv_dcp_icl;	/* the HVDCP sequence set the input limit for a wall charger on this plug-in */
+ 	struct power_supply_desc *psy_desc;	/* our copy of the description: its type follows the port (a6l_psy_type_update) */
++	int chg_raw_last;	/* last charger state logged (BATTERY_CHARGER_STATUS_1 bits 2:0), -1 = none since the plug-in */
+ 	int hv_reruns;
+ 	int hv_apsd_log;	/* last logged APSD status << 8 | result, -1 = none */
+ 	unsigned int hv_apsd;
+@@ -636,6 +637,92 @@
+ 	return 0;
+ }
+ 
++/*
++ * A6L (5 Dec 2026, sleep-wake-20261124 t94): the charger's own state in the kernel log, and no boot left without
++ * charge. v32 switched the charge inhibit off, but its first boot came with the cable in and the charger already in
++ * its inhibit state: clearing CHARGER_INHIBIT_BIT did not take it out of that state (no charge for three hours,
++ * 95 -> 87 %, 4.19 V; pulling the cable and plugging it back started the charge at once), and nothing in the log said
++ * which state the charger was in. So:
++ *  - the init sequence no longer sets the bit unless chg_inhibit=1 (smb_init_hw), instead of setting then clearing it;
++ *  - at probe the raw state is logged, and a charger found inhibited with the cable in is restarted the way
++ *    Qualcomm's driver forces a recharge: charging off, 50 ms, on (CHARGING_ENABLE_CMD). If it is still inhibited
++ *    half a second later the input is suspended for 100 ms, which the charger takes as a new plug-in;
++ *  - every change of the raw state is logged when the status is read (healthd and the gauge read it).
++ */
++static const char * const a6l_chg_raw_names[] = {
++	"trickle", "pre-charge", "fast", "full-on", "taper", "end of charge", "inhibited", "disabled",
++};
++
++static void a6l_chg_note(struct smb_chip *chip, u8 s1, u8 s2)
++{
++	int now = s1 & BATTERY_CHARGER_STATUS_MASK, was = READ_ONCE(chip->chg_raw_last);
++
++	if (now == was)
++		return;
++	WRITE_ONCE(chip->chg_raw_last, now);
++	dev_info(chip->dev, "A6L_CHG state: %s -> %s (status 0x%02x/0x%02x)\n",
++		 was < 0 ? "none" : a6l_chg_raw_names[was], a6l_chg_raw_names[now], s1, s2);
++}
++
++static int a6l_chg_read_raw(struct smb_chip *chip, unsigned char st[2])
++{
++	int rc = regmap_bulk_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_1, st, 2);
++
++	return rc < 0 ? rc : (st[0] & BATTERY_CHARGER_STATUS_MASK);
++}
++
++static int a6l_chg_wait_not_inhibited(struct smb_chip *chip, unsigned char st[2])
++{
++	int i, raw = INHIBIT_CHARGE;
++
++	for (i = 0; i < 10 && raw == INHIBIT_CHARGE; i++) {
++		msleep(50);
++		raw = a6l_chg_read_raw(chip, st);
++	}
++	return raw;
++}
++
++static void a6l_chg_boot_state(struct smb_chip *chip)
++{
++	unsigned char st[2] = { 0, 0 };
++	unsigned int cfg2 = 0, en = 0, il = 0;
++	const char *how = "charging off and on";
++	int online = 0, raw;
++
++	smb_get_prop_usb_online(chip, &online);
++	raw = a6l_chg_read_raw(chip, st);
++	if (raw < 0)
++		return;
++	regmap_read(chip->regmap, chip->base + CHGR_CFG2, &cfg2);
++	regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &en);
++	regmap_read(chip->regmap, chip->base + USBIN_CMD_IL, &il);
++	dev_info(chip->dev, "A6L_CHG boot: cable %s, charger %s (status 0x%02x/0x%02x, cfg2 0x%02x, enable 0x%02x, input cmd 0x%02x)\n",
++		 online ? "in" : "out", a6l_chg_raw_names[raw], st[0], st[1], cfg2, en, il);
++	if (chg_inhibit || !online || raw != INHIBIT_CHARGE)
++		return;
++
++	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT, 0);
++	msleep(50);
++	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT,
++			   CHARGING_ENABLE_CMD_BIT);
++	raw = a6l_chg_wait_not_inhibited(chip, st);
++	if (raw == INHIBIT_CHARGE && !(il & USBIN_SUSPEND_BIT)) {
++		how = "charging off and on, then the input suspended for 100 ms";
++		regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL, USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
++		msleep(100);
++		regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL, USBIN_SUSPEND_BIT, 0);
++		raw = a6l_chg_wait_not_inhibited(chip, st);
++	}
++	if (raw < 0)
++		return;
++	if (raw == INHIBIT_CHARGE)
++		dev_warn(chip->dev, "A6L_CHG boot: the charger was inhibited and stays so after %s (status 0x%02x/0x%02x): no charge until the cable is pulled\n",
++			 how, st[0], st[1]);
++	else
++		dev_info(chip->dev, "A6L_CHG boot: the charger was inhibited, charge restarted (%s): now %s (status 0x%02x/0x%02x)\n",
++			 how, a6l_chg_raw_names[raw], st[0], st[1]);
++}
++
+ static int smb_get_prop_status(struct smb_chip *chip, int *val)
+ {
+ 	unsigned char stat[2];
+@@ -656,6 +743,8 @@
+ 		return rc;
+ 	}
+ 
++	a6l_chg_note(chip, stat[0], stat[1]);	/* A6L: the raw state in the log, at each change */
++
+ 	if (stat[1] & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+ 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return 0;
+@@ -1462,6 +1551,7 @@
+ 
+ 	smb_get_prop_usb_online(chip, &usb_online);
+ 	if (!usb_online) {
++		WRITE_ONCE(chip->chg_raw_last, -1);	/* A6L: the next plug-in logs its first charger state */
+ 		if (a6l_psy_type_update(chip))	/* A6L: back to type USB once the cable is out */
+ 			power_supply_changed(chip->chg_psy);
+ 		if (a6l_hv_wants_events(chip))
+@@ -1848,12 +1938,17 @@
+ 	int rc, i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(smb_init_seq); i++) {
++		u8 val = smb_init_seq[i].val;
++
++		/* A6L: the charge inhibit is never switched on unless chg_inhibit=1 (a charger that enters it stays in it) */
++		if (smb_init_seq[i].addr == CHGR_CFG2 && !chg_inhibit)
++			val &= ~CHARGER_INHIBIT_BIT;
+ 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
+-			smb_init_seq[i].val, smb_init_seq[i].addr);
++			val, smb_init_seq[i].addr);
+ 		rc = regmap_update_bits(chip->regmap,
+ 					chip->base + smb_init_seq[i].addr,
+ 					smb_init_seq[i].mask,
+-					smb_init_seq[i].val);
++					val);
+ 		if (rc < 0)
+ 			return dev_err_probe(chip->dev, rc,
+ 					     "%s: init command %d failed\n",
+@@ -2028,6 +2123,7 @@
+ 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
+ 	if (!chip)
+ 		return -ENOMEM;
++	chip->chg_raw_last = -1;
+ 
+ 	chip->dev = &pdev->dev;
+ 	chip->name = pdev->name;
+@@ -2196,15 +2292,11 @@
+ 		 fcc_max_ua, chip->batt_info->voltage_max_design_uv,
+ 		 jeita_hard ? "on" : "off");
+ 
+-	/* A6L: no charge inhibit near full unless chg_inhibit=1 (see the parameter) */
+-	if (!chg_inhibit) {
+-		rc = regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2, CHARGER_INHIBIT_BIT, 0);
+-		if (rc < 0)
+-			return dev_err_probe(chip->dev, rc, "Couldn't switch the charge inhibit off\n");
+-	}
++	/* A6L: no charge inhibit near full unless chg_inhibit=1 (see the parameter; smb_init_hw leaves the bit clear) */
+ 	dev_info(chip->dev, "A6L_CHG: charge inhibit %s\n",
+ 		 chg_inhibit ? "on (no charge at a plug-in with the battery near full)" :
+ 			       "off (charging starts at every plug-in)");
++	a6l_chg_boot_state(chip);
+ 
+ 	/* A6L HVDCP: only touched when hvdcp_enable=1 */
+ 	hvdcp_icl_ua = clamp_t(unsigned int, hvdcp_icl_ua, A6L_HV_ICL_MIN_UA, A6L_HV_ICL_MAX_UA);

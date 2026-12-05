@@ -195,7 +195,7 @@ chg=$(awk '/^charger\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
 exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o 'load_list [a-z]*' <<< "$chg" | sort -u | tr '
 ' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
 exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
-exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state qcom_smbx-a6l-charge-restart; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
 # plug state (5 Dec 2026, t89/t92/t93): a detection that ends on a USB host gets the host limit; no charge inhibit and an
 # inhibited charger is not "Full"; the type and voltage Android reads follow the port; huge pages as on Android's kernel
 PSP=$D/../kernel/power/smbx/qcom_smbx-a6l-plug-state.patch
@@ -203,6 +203,12 @@ exp "plug-state: the wait and plain-DCP states look at the finished result again
 exp "plug-state: charge inhibit off by default, read-only parameter" "$(grep -c -E '^\+(static bool chg_inhibit;|module_param\(chg_inhibit, bool, 0444\);)$' $PSP)/$(grep -c '^+.*regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2, CHARGER_INHIBIT_BIT, 0);' $PSP)" 2/1
 exp "plug-state: an inhibited charger is Not charging, only the end of charge is Full" "$(grep -A1 '^+	case INHIBIT_CHARGE:' $PSP | grep -c 'POWER_SUPPLY_STATUS_NOT_CHARGING')/$(grep -A2 '^ 	case TERMINATE_CHARGE:$' $PSP | grep -c -E '^-	case INHIBIT_CHARGE:$|^ 		\*val = POWER_SUPPLY_STATUS_FULL;$')" 1/2
 exp "plug-state: type follows the port, voltage_max listed" "$(grep -c -E '^\+.*type = POWER_SUPPLY_TYPE_USB_(DCP|CDP);$' $PSP)/$(grep -c '^+	POWER_SUPPLY_PROP_VOLTAGE_MAX,$' $PSP)" 2/1
+# charge-restart (5 Dec 2026, t94): the inhibit bit is not set then cleared, a charger found inhibited at boot is restarted, raw state logged
+CRP=$D/../kernel/power/smbx/qcom_smbx-a6l-charge-restart.patch
+exp "charge-restart: the init sequence leaves the inhibit bit clear, no second write" "$(grep -c '^+			val &= ~CHARGER_INHIBIT_BIT;$' $CRP)/$(grep -c '^-		rc = regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2, CHARGER_INHIBIT_BIT, 0);$' $CRP)" 1/1
+exp "charge-restart: forced recharge at probe (charging off, 50 ms, on), only when inhibited with the cable in" "$(grep -c '^+	if (chg_inhibit || !online || raw != INHIBIT_CHARGE)$' $CRP)/$(grep -A2 '^+	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT, 0);$' $CRP | grep -c -E '^\+	msleep\(50\);$|CHARGING_ENABLE_CMD_BIT,$')/$(grep -c '^+	a6l_chg_boot_state(chip);$' $CRP)" 1/2/1
+exp "charge-restart: the input suspend of the fallback is released" "$(grep -A2 'USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);$' $CRP | grep -c -E '^\+		msleep\(100\);$|USBIN_SUSPEND_BIT, 0\);$')" 2
+exp "charge-restart: the raw state is logged at each change and reset at the unplug" "$(grep -c '^+	a6l_chg_note(chip, stat\[0\], stat\[1\]);' $CRP)/$(grep -c '^+		WRITE_ONCE(chip->chg_raw_last, -1);' $CRP)/$(grep -c '^+	chip->chg_raw_last = -1;$' $CRP)" 1/1/1
 exp "huge pages: madvise at early-init, before any service" "$(block '^on early-init$' | grep -n -E '^ *(write /sys/kernel/mm/transparent_hugepage/enabled madvise|start a6l_modules_display)$' | sed 's/^[0-9]*: *//' | tr '
 ' ' ')" "write /sys/kernel/mm/transparent_hugepage/enabled madvise start a6l_modules_display "
 # clean port detection at every plug-in (4 Dec 2026, guard Q10): the driver gives the cable and the detection state,

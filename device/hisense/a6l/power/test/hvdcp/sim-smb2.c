@@ -44,6 +44,11 @@ static struct {
 	int udc_free;		/* boot-apsd: the USB controller has no gadget driver bound (D+ pull-up off) */
 	int near_full;		/* plug-state: battery voltage above the inhibit threshold: the charger does not start if CHARGER_INHIBIT is set */
 	int terminated;		/* plug-state: end of charge reached */
+	int inhibited;		/* charge-restart: the charger is in its inhibit state; it stays there when CHARGER_INHIBIT is cleared (t94) */
+	int chg_off;		/* charge-restart: CHARGING_ENABLE_CMD is 0 */
+	int toggle_ignored;	/* charge-restart: charging off and on does not take the charger out of the inhibit state */
+	int suspend_ignored;	/* charge-restart: neither does an input suspend */
+	int n_chg_off, n_susp, inhibit_bit_set;	/* charge-restart: writes seen (charging off, input suspend, CHARGER_INHIBIT set) */
 } m;
 static struct regmap *fake_map = (struct regmap *)0x1;
 #define R(off) m.r[(off)]
@@ -55,6 +60,8 @@ static int allow_max_uv(void)
 	}
 }
 
+/* the charger starts a charge cycle (plug-in, charging switched on again, input released): inhibited only if the bit is set */
+static void chg_start(void) { m.inhibited = m.plugged && m.near_full && (m.r[0x51] & BIT(0)); }
 static void apsd_start(void) { m.res_override = 0; m.apsd_t0 = jiffies; m.pu_seen = m.pullup; m.hv_seen = !!(R(0x362) & BIT(2)); if (m.ad == AD_QC2 || m.ad == AD_QC3) m.vbus = m.plugged ? 5000000 : 0; }
 
 static void model_update(void)
@@ -81,8 +88,10 @@ static void model_update(void)
 	R(0x306) = R(0x606 + 1) = 0;
 	R(0x607) = R(0x370);	/* ICL_STATUS follows the setting */
 	R(0x07) = 0; R(0x06) = 2;	/* fast charge */
-	if (m.terminated) R(0x06) = 5;	/* TERMINATE_CHARGE */
-	else if (m.near_full && (R(0x51) & BIT(0))) R(0x06) = 6;	/* INHIBIT_CHARGE */
+	if (!m.plugged) m.inhibited = 0;
+	if (m.chg_off) R(0x06) = 7;	/* DISABLE_CHARGE */
+	else if (m.terminated) R(0x06) = 5;	/* TERMINATE_CHARGE */
+	else if (m.inhibited) R(0x06) = 6;	/* INHIBIT_CHARGE, latched */
 	R(0x07) = m.hot ? BIT(1) : 0;
 	if (m.vbus > m.max_vbus) m.max_vbus = m.vbus;
 }
@@ -112,6 +121,15 @@ int regmap_write(struct regmap *map, unsigned int reg, unsigned int val)
 	if (trace_on) fprintf(trace_f, "W 0x%04x 0x%02x\n", reg, val & 0xff);
 	if (off == 0x343) { cmd_hvdcp(val); return 0; }
 	if (off == 0x341) { if (val & 1) { m.n_apsd_rerun++; apsd_start(); } return 0; }
+	if (off == 0x51 && (val & BIT(0))) { m.inhibit_bit_set++; if (m.plugged && m.near_full) m.inhibited = 1; }
+	if (off == 0x42) {
+		if (!(val & 1)) { if (!m.chg_off) m.n_chg_off++; m.chg_off = 1; }
+		else if (m.chg_off) { m.chg_off = 0; if (!m.toggle_ignored) chg_start(); }
+	}
+	if (off == 0x340) {
+		if ((val & 1) && !(m.r[0x340] & 1)) m.n_susp++;
+		if (!(val & 1) && (m.r[0x340] & 1) && !m.suspend_ignored) chg_start();
+	}
 	m.r[off] = val;
 	return 0;
 }
@@ -194,11 +212,12 @@ static void reset_world(int ad, int hv_enable, unsigned int icl, unsigned int ma
 	apsd_start(); m.apsd_t0 -= 20000;	/* cable in since boot, APSD done by the bootloader (HVDCP_EN off) */
 }
 static void do_probe(void) { int rc = smb_probe(&pdev); assert(rc == 0); }
-static void plug(int ad) { m.ad = ad; m.plugged = 1; m.vbus = 5000000; apsd_start(); smb_handle_usb_plugin(0, pdev.drvdata); }
+static void plug(int ad) { m.ad = ad; m.plugged = 1; m.vbus = 5000000; apsd_start(); chg_start(); smb_handle_usb_plugin(0, pdev.drvdata); }
 static void unplug(void) { m.plugged = 0; m.vbus = 0; smb_handle_usb_plugin(0, pdev.drvdata); }
 static int icl_reg(void) { return R(0x370) * 25000; }
 
 #ifndef A6L_OLD_DRIVER
+static int log_count(const char *h, const char *n) { int c = 0; while ((h = strstr(h, n))) { c++; h++; } return c; }
 static void set_param(const struct kernel_param_ops *ops, const struct kernel_param *kp, const char *v) { assert(ops->set(v, kp) == 0); }
 static void run_all(void)
 {
@@ -579,6 +598,46 @@ static void run_all(void)
 		m.near_full = 1; plug(AD_SDP); run_for(5000);
 		EXPECT("inhibit: chg_inhibit=1, near full at the plug-in -> Not charging, never Full", STATUS() == POWER_SUPPLY_STATUS_NOT_CHARGING);
 		chg_inhibit = false;
+
+		/* charge restart (t94): a boot with the cable in and the charger already in its inhibit state */
+		mark = sim_log_len; reset_world(AD_SDP, 1, 2000000, 9000000); m.near_full = 1; m.inhibited = 1; do_probe();
+		EXPECT("restart: boot, cable in, charger inhibited -> logged, charging off and on, charging",
+		       strstr(sim_log + mark, "A6L_CHG boot: cable in, charger inhibited (status 0x06/0x00") != NULL &&
+		       strstr(sim_log + mark, "the charger was inhibited, charge restarted (charging off and on): now fast") != NULL &&
+		       m.n_chg_off == 1 && m.n_susp == 0 && (R(0x42) & 1) && STATUS() == POWER_SUPPLY_STATUS_CHARGING);
+		EXPECT("restart: the inhibit bit is never set by this boot", m.inhibit_bit_set == 0 && !(R(0x51) & BIT(0)));
+		run_for(5000);
+		EXPECT("restart: still charging after the boot's port detection, host limit", STATUS() == POWER_SUPPLY_STATUS_CHARGING && icl_reg() == 500000);
+		mark = sim_log_len; reset_world(AD_SDP, 1, 2000000, 9000000); m.near_full = 1; m.inhibited = 1; m.toggle_ignored = 1; do_probe();
+		EXPECT("restart: charging off and on is not enough -> the input suspended once and released, charging",
+		       strstr(sim_log + mark, "charge restarted (charging off and on, then the input suspended for 100 ms): now fast") != NULL &&
+		       m.n_chg_off == 1 && m.n_susp == 1 && !(R(0x340) & 1) && (R(0x42) & 1) && STATUS() == POWER_SUPPLY_STATUS_CHARGING);
+		mark = sim_log_len; reset_world(AD_SDP, 1, 2000000, 9000000); m.near_full = 1; m.inhibited = 1; m.toggle_ignored = 1; m.suspend_ignored = 1; do_probe();
+		EXPECT("restart: nothing takes it out -> a warning, Not charging, charging left enabled, input not left suspended",
+		       strstr(sim_log + mark, "the charger was inhibited and stays so after charging off and on, then the input suspended for 100 ms") != NULL &&
+		       !(R(0x340) & 1) && (R(0x42) & 1) && STATUS() == POWER_SUPPLY_STATUS_NOT_CHARGING);
+		mark = sim_log_len; reset_world(AD_SDP, 1, 2000000, 9000000); m.near_full = 1; do_probe();
+		EXPECT("restart: boot, cable in, charger charging -> state logged, nothing written",
+		       strstr(sim_log + mark, "A6L_CHG boot: cable in, charger fast (status 0x02/0x00") != NULL && !strstr(sim_log + mark, "restarted") &&
+		       m.n_chg_off == 0 && m.n_susp == 0);
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); m.near_full = 1; do_probe();
+		EXPECT("restart: boot without a cable -> state logged, nothing written",
+		       strstr(sim_log + mark, "A6L_CHG boot: cable out, charger ") != NULL && m.n_chg_off == 0 && m.n_susp == 0);
+		mark = sim_log_len; reset_world(AD_SDP, 1, 2000000, 9000000); m.near_full = 1; m.inhibited = 1; chg_inhibit = true; do_probe();
+		EXPECT("restart: chg_inhibit=1 -> the bit set once as upstream, the inhibited charger left alone",
+		       m.inhibit_bit_set == 1 && m.n_chg_off == 0 && m.n_susp == 0 && STATUS() == POWER_SUPPLY_STATUS_NOT_CHARGING &&
+		       strstr(sim_log + mark, "A6L_CHG boot: cable in, charger inhibited") != NULL);
+		chg_inhibit = false;
+
+		/* the charger's raw state in the log: one line per change, the first state of every plug-in */
+		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000); plug(AD_SDP); run_for(5000); (void)STATUS();
+		EXPECT("state log: the first state after the plug-in", log_count(sim_log + mark, "A6L_CHG state: none -> fast (status 0x02/0x00)") == 1);
+		(void)STATUS(); m.terminated = 1; (void)STATUS(); (void)STATUS();
+		EXPECT("state log: one line per change", log_count(sim_log + mark, "A6L_CHG state: fast -> end of charge (status 0x05/0x00)") == 1 &&
+		       log_count(sim_log + mark, "A6L_CHG state: ") == 2);
+		unplug(); run_for(3000); m.terminated = 0; plug(AD_SDP); run_for(5000); (void)STATUS();
+		EXPECT("state log: a new plug-in logs its first state again", log_count(sim_log + mark, "A6L_CHG state: none -> fast") == 2 &&
+		       log_count(sim_log + mark, "A6L_CHG state: ") == 3);
 	}
 }
 #endif
@@ -588,7 +647,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "trace-off")) {
 		trace_f = stdout;
 #ifndef A6L_OLD_DRIVER
-		chg_inhibit = true;	/* plug-state: the one register write it adds (CHARGER_INHIBIT off) is checked in run_all */
+		chg_inhibit = true;	/* plug-state, charge-restart: with 0 the init sequence writes CHARGER_INHIBIT clear (checked in run_all) */
 #endif
 		reset_world(AD_QC2, 0, 1000000, 9000000); trace_on = 1; do_probe(); run_for(10000);
 		unplug(); run_for(3000); plug(AD_DCP); run_for(10000);
