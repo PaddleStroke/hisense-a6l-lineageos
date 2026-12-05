@@ -1062,6 +1062,39 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     did start, so the limit is near 4.30 V. Effect: up to about 5 % shown too high, and no top-up from 96-99
     %. To correct with the next image (charge at every plug-in as the stock kernel does; a full reference only
     from a real end of charge).
+- **v32 built and staged 5 Dec 08:00, not flashed: charge at every plug-in, the host limit after a disturbed
+  detection, the charger type for Android, huge pages `madvise`** (commit `894438d`; vendor `19ebe930` = v31
+  `243d285e` with two files changed, `lib/modules/qcom_smbx.ko` `22df95d0` and `etc/init/hw/init.qcom.rc`; boot
+  unchanged). One new charger patch, `qcom_smbx-a6l-plug-state.patch`, on top of the four:
+  - **2 A on a standard port (t85/t88).** The wait state and the plain-DCP state look at the finished detection
+    again: when a re-run detection ends on a USB host (SDP or CDP) after the driver had already set the wall
+    charger limit, the limit goes back to the host's (500 mA / 1.5 A) and the state machine to idle. Log line
+    `A6L_HVDCP the detection ends on a USB host (...): input limit ... uA`.
+  - **False 100 % and no top-up (t93).** The driver no longer sets the charge inhibit (`chg_inhibit`, read-only
+    parameter, default 0 = as the stock device tree, which has no inhibit threshold; 1 = the upstream
+    behaviour), and an inhibited charger reads `Not charging`; only the end of charge reads `Full`, so the
+    gauge's 100 % and its full reference come from a real end of charge only. Log line `A6L_CHG: charge
+    inhibit off (charging starts at every plug-in)`. The gauge module is unchanged.
+  - **Wall charger shown as USB (t92).** The power supply's `type` follows the detected port (`USB_DCP` on a
+    wall charger, `USB_CDP`, else `USB`) and `voltage_max` is listed (5 V, or the Quick Charge target while it
+    is active); Android's health service reads both.
+  - **The 20 s stall (t93).** `init.qcom.rc` writes `madvise` to `transparent_hugepage/enabled` at early-init
+    (before any process starts). `khugepaged` still runs for regions that ask for huge pages, so a stall is
+    less likely, not excluded; `never` is the next step if one comes back with the same stack. The tracked
+    kernel configuration is unchanged (`CONFIG_TRANSPARENT_HUGEPAGE_MADVISE` for the next kernel build).
+  - Checks: driver host test 145 checks pass (new: host result in the wait and DCP states, type per port,
+    inhibit off/on), the trace with everything off equals upstream's 23 register writes with `chg_inhibit=1`;
+    static tests 129 ok (the same 14 old B10/B12-B14/R6D failures); module ABI pass; repack audit: 1,517 file
+    records, only the two files differ. The installed `init.qcom.rc` is not the repository's file (older radio
+    comment, a `printk` block at its end, no seclabel lines), so the repack inserts the commit's six lines
+    after the same line of the installed file and checks that nothing else changed.
+  - Kits `v32-combined` and `v32-combined-revert` (back to vendor `243d285e`) staged in WSL and verified on the
+    laptop; `flash-v32.sh` / `flash-v32-revert.sh` written. The v30 kits and the WSL image v30 are removed
+    (kept: v31 and v32 pairs).
+  - **Not known until it runs on the phone:** that clearing the inhibit bit starts a charge at once on a
+    battery near full (also at a boot with the cable in); that Android shows "AC" and the right power on the
+    Quick Charge charger; that `madvise` is enough against the stall; the real charging current, heat and
+    taper from well under 100 %.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1131,7 +1164,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   22:00: detected with data off, 9 V, 2 A limit, but at 100 % so no real charging current seen, and Android
   labels it "USB"). Owed: a charge from well under 100 % on a wall charger, the charger type shown to
   Android (AC on a wall charger, the real voltage), a plain 5 V wall charger without Quick Charge,
-  the driver correction for the 2 A case, then the same hand tests and night. The new
+  the driver correction for the 2 A case, then the same hand tests and night. `v32-combined` (5 Dec, staged,
+  not flashed) carries the corrections for the 2 A case, the charger type, the false 100 % of the t93 night
+  and its 20 s stall (`khugepaged`); all four are to be seen on the phone. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
   `sync_filesystems` (113 ms per suspend), the DCP reading on the laptop port, the e-ink supplies on only while
