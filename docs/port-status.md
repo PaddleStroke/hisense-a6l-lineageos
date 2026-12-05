@@ -1195,6 +1195,25 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     and v33 pairs). To check after the flash: the `A6L_CHG boot:` line and charging after a boot with the
     cable in; whether the lock screen before the first unlock redraws at 60 frames/s again; then by hand the
     Quick Charge charger for 5+ minutes asleep, a plain 5 V charger, a night.
+- **v33 flashed on the spare, 5 Dec 13:00-13:04 (t96; vendor `bd69229e` read back, boot/dtbo/system skipped as
+  unchanged): a boot with the cable in now charges.**
+  - `A6L_CHG boot: cable in, charger inhibited (status 0x46/0x80, cfg2 0x00, enable 0x01, input cmd 0x00)` at
+    11.15 s: the charger is inhibited before the driver loads although the inhibit bit is clear and v32 was
+    charging before the flash, so the state comes from before the kernel (PMIC default or boot firmware, at
+    96 %), at every such boot.
+  - `charge restarted (charging off and on): now disabled (0x47)` 0.1 s later, then `A6L_CHG state: disabled ->
+    full-on (0x03)` at 12.77 s, after the port detection was run again. Status `Charging` from the first read
+    (v32: `Not charging` until a replug). The first restart method was enough; the input suspend was not used.
+  - Net battery current -4..-170 mA while "Charging": the laptop port gives 470 mA and the phone awake on the
+    lock screen takes more (next point). Not a charger fault.
+  - **The lock screen before the first unlock redraws at 60 frames/s on this boot too** (295 frames in 5 s,
+    user `RUNNING_LOCKED`, screen kept on by stay-awake), so it is not a one-off of the v32 boot. The system
+    image is the same as on v31/v32 (`4a2753bb`). Cause not looked for yet.
+  - Otherwise as v32: 135 modules, no load problem, no new SELinux denial, guard lines as before, `[madvise]`,
+    Android gets USB / 5 V / 500 mA. Three `clk-rcg2.c:136` warnings at display bring-up instead of one: the
+    old intermittent one (v17, v20, v23, v24, v29 first boots also had three).
+  - Not yet tested on v33: the Quick Charge hold (needs the wall charger and the phone asleep), a plain 5 V
+    charger, a night.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
