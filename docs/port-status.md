@@ -1214,6 +1214,22 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     old intermittent one (v17, v20, v23, v24, v29 first boots also had three).
   - Not yet tested on v33: the Quick Charge hold (needs the wall charger and the phone asleep), a plain 5 V
     charger, a night.
+- **Quick Charge 3 wall charger on v33, 5 Dec 15:00:21-15:11:48 (t97, by hand, from 92 %): 9 V held for the
+  whole 11.5 minutes, no abort; but the screen stayed on, so the phone never suspended and the hold was not
+  exercised.**
+  - DCP, then QC3 found, 20 pulses, `ACTIVE QC3 usbin 8828125 uV, ICL 2000000 uA` 5.5 s after the plug-in;
+    Android `plug=ac`; charger state `full-on -> taper` at once (4.40 V at 92 %); into the battery +929 mA at
+    the start, +506 mA at 94 %; 3,478 -> 3,570 mAh = about 480 mA on average; 34.5 -> 33.0 °C. Unplug:
+    `unplugged (state active) -> idle`, then the laptop port charges after 3 s.
+  - **No suspend at all in that stretch** (Android history: `+screen` from before the plug-in to after the
+    unplug; stay-awake keeps the screen on while plugged and it was not put off by hand). No
+    `A6L_HVDCP QC3 hold` line, so USBIN never read 150 mV under 8.83 V in 11.5 minutes awake. On v32 (t95) it
+    lost five steps in four minutes with four suspends: consistent with "one step per suspend/resume", still
+    not proven, and **the hold itself has not run on the phone yet**.
+  - Seen in passing: awake on a wall charger the guard writes the USB pull-up off again at every evaluation,
+    one `udc a800000.usb: UDC had already stopped` line every 19 s (36 lines in this test). Log noise, to tidy
+    in the guard.
+  - To do again with the screen put off by the power button after the plug-in (5+ minutes).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
