@@ -31,6 +31,7 @@ static struct {
 	int overshoot_uv;	/* added on FORCE_9V */
 	int pulse_uv;		/* QC3 step (200 mV normally) */
 	int noraise, stuck_hi;	/* adapter ignores raise / ignores FORCE_5V */
+	int qc3_force5_noop;	/* qc3-hold: FORCE_5V does not move a QC3 adapter in continuous mode (t95: 4.06 V after it) */
 	int vbus_read_fail, ramp_icl_fail;
 	int load_ua, ignore_icl;
 	int hot;
@@ -103,9 +104,9 @@ static void cmd_hvdcp(unsigned int v)
 	if (v & (BIT(5) | BIT(4) | BIT(0))) { if (!m.icl_at_first_raise) m.icl_at_first_raise = icl; }
 	if (v & BIT(5)) { m.n_force12++; if (qc && allow_max_uv() >= 12000000) m.vbus = 12000000; }
 	if (v & BIT(4)) { m.n_force9++; if (qc && !m.noraise) m.vbus = 9000000 + m.overshoot_uv; }
-	if (v & BIT(3)) { m.n_force5++; if (qc && !m.stuck_hi) m.vbus = 5000000; }
+	if (v & BIT(3)) { m.n_force5++; if (qc && !m.stuck_hi && !(m.qc3_force5_noop && m.ad == AD_QC3)) m.vbus = 5000000; }
 	if (v & BIT(0)) { m.n_inc++; if (qc && m.ad == AD_QC3 && !m.noraise && m.vbus + m.pulse_uv <= allow_max_uv() + 1000000) m.vbus += m.pulse_uv; }
-	if (v & BIT(1)) { m.n_dec++; if (qc && m.ad == AD_QC3 && !m.stuck_hi && m.vbus > 5000000) m.vbus -= 200000; }
+	if (v & BIT(1)) { m.n_dec++; if (qc && m.ad == AD_QC3 && !m.stuck_hi && m.vbus > 3600000) m.vbus -= 200000; }	/* qc3-hold: a QC3 adapter goes down to 3.6 V */
 }
 
 struct regmap *dev_get_regmap(struct device *d, const char *n) { (void)d; (void)n; return fake_map; }
@@ -628,6 +629,39 @@ static void run_all(void)
 		       m.inhibit_bit_set == 1 && m.n_chg_off == 0 && m.n_susp == 0 && STATUS() == POWER_SUPPLY_STATUS_NOT_CHARGING &&
 		       strstr(sim_log + mark, "A6L_CHG boot: cable in, charger inhibited") != NULL);
 		chg_inhibit = false;
+
+		/* Quick Charge 3 hold (t95): steps lost while the phone sleeps are made up, the return to 5 V is trimmed by USBIN */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); do_probe(); run_for(12000);
+		EXPECT("hold: active at 9.0 V", !strcmp(st(), "active") && m.vbus == 9000000 && m.n_inc == 20);
+		run_for(5000);
+		EXPECT("hold: nothing sent while the level holds", m.n_inc == 20 && !strstr(sim_log + mark, "QC3 hold"));
+		m.vbus -= 200000; run_for(1500);
+		EXPECT("hold: one step lost -> one pulse, 9.0 V again, logged", m.vbus == 9000000 && m.n_inc == 21 && !strcmp(st(), "active") &&
+		       strstr(sim_log + mark, "A6L_HVDCP QC3 hold: usbin 8800000 uV, 200000 uV under the level reached: 1 pulse(s) up, now 9000000 uV (1 since it was reached") != NULL);
+		m.vbus -= 1000000; run_for(1500);
+		EXPECT("hold: five steps lost (under the 8.4 V floor) -> five pulses, no abort", m.vbus == 9000000 && m.n_inc == 26 && !strcmp(st(), "active"));
+		m.vbus -= 1600000; run_for(2500);
+		EXPECT("hold: eight steps lost -> made up over two polls, no abort", m.vbus == 9000000 && m.n_inc == 34 && !strcmp(st(), "active"));
+		m.vbus += 200000; run_for(1500);
+		EXPECT("hold: above the level -> nothing sent", m.vbus == 9200000 && m.n_inc == 34 && m.n_dec == 0);
+		m.vbus -= 200000; m.noraise = 1; m.vbus -= 1000000; run_for(5000);
+		EXPECT("hold: pulses without effect -> under-voltage abort as before, 500 mA", !strcmp(st(), "failed") && icl_reg() == 500000 &&
+		       strstr(sim_log + mark, "ABORT undervoltage 3x") != NULL);
+		/* the return to 5 V of an adapter that lost five steps unseen: 20 pulses down would leave 4.0 V */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); m.qc3_force5_noop = 1; do_probe(); run_for(12000);
+		m.vbus -= 1000000; set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(5000);
+		EXPECT("hold: back to 5 V after lost steps -> trimmed up into 4.7-5.4 V, logged", m.vbus >= 4700000 && m.vbus <= 5400000 && m.n_dec == 20 &&
+		       strstr(sim_log + mark, "A6L_HVDCP QC3 back to 5 V: usbin 4000000 uV after 20 pulses down, 4 more pulse(s), now 4800000 uV") != NULL);
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
+		/* and of an adapter that was stepped up by the hold for a sagging cable: more pulses down */
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); m.qc3_force5_noop = 1; do_probe(); run_for(12000);
+		m.vbus += 800000; set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(5000);
+		EXPECT("hold: back to 5 V from above -> trimmed down into 4.7-5.4 V", m.vbus >= 4700000 && m.vbus <= 5400000 && m.n_dec == 22);
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
+		mark = sim_log_len; reset_world(AD_QC3, 1, 2000000, 9000000); do_probe(); run_for(12000);
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "0"); run_for(5000);
+		EXPECT("hold: a normal return to 5 V sends no extra pulse", m.vbus == 5000000 && m.n_dec == 20 && m.n_inc == 20 && !strstr(sim_log + mark, "QC3 back to 5 V"));
+		set_param(&a6l_hv_enable_ops, &__param_hvdcp_enable, "1");
 
 		/* the charger's raw state in the log: one line per change, the first state of every plug-in */
 		mark = sim_log_len; reset_world(AD_NONE, 1, 2000000, 9000000); do_probe(); run_for(3000); plug(AD_SDP); run_for(5000); (void)STATUS();

@@ -1,0 +1,150 @@
+# A6L Quick Charge 3 hold (5 Dec 2026, sleep-wake-20261124 t95; applies on top of qcom_smbx-a6l-charge-restart.patch).
+# On a QC3 wall charger with the phone asleep (v32, from 90 %), USBIN went from 8.85 V to 7.87 V in four minutes, about
+# 200 mV per suspend/resume cycle of the e-ink clock; the 8.4 V floor tripped three times, the sequence went back to
+# 5 V with its 20 pulses down and landed at 4.06 V: input lost for a minute, then 5 V / 500 mA for the rest of the
+# plug-in. Where the steps are lost is not proven (most likely a pulse on D- when the USB PHY suspends or resumes).
+#  1. Hold: in the active state a QC3 adapter is kept at the level read when the request was verified: more than
+#     150 mV under it, increment pulses are sent (at most five a poll) until it is back. The aborts are unchanged.
+#     Log (first twenty, then every fiftieth): A6L_HVDCP QC3 hold: usbin ..., N pulse(s) up, now ... (count since it
+#     was reached; the PMIC's own pulse counter before -> after, and its limit).
+#  2. Back to 5 V: after the pulses down, a QC3 adapter is trimmed into 4.7-5.4 V by what USBIN reads (at most 15
+#     pulses, either way), then FORCE_5V as before. Log: A6L_HVDCP QC3 back to 5 V: usbin ..., N more pulse(s) ...
+# Not known until it runs on the phone: whether the PMIC accepts pulses beyond its limit (20) when the steps were
+# lost outside it; the hold line shows it (USBIN does not move, the counter stays).
+# Host test: power/test/hvdcp/run-hvdcp-sim.sh (scenarios "hold").
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -495,6 +495,12 @@
+ #define A6L_HV_AUTH_MS					3000		/* extra wait for QC_AUTH_DONE after QC_CHARGER */
+ #define A6L_HV_MAX_RERUNS				3		/* hvdcp_rerun per plug-in */
+ #define A6L_HV_VERIFY_MS				3000
++#define A6L_HV_HOLD_UV					150000		/* QC3: this far under the level reached -> pulses up */
++#define A6L_HV_HOLD_MAX					5		/* QC3 hold: pulses per poll */
++#define A6L_HV_5V_LO_UV					4700000		/* QC3 back to 5 V: trimmed into 4.7 .. 5.4 V */
++#define A6L_HV_5V_HI_UV					5400000
++#define A6L_HV_5V_GONE_UV				3300000		/* under a QC3 adapter's lowest level (3.6 V): the cable is out, no pulses */
++#define A6L_HV_TRIM_MAX					15		/* QC3 back to 5 V: pulses at most */
+ 
+ enum a6l_hv_state {
+ 	A6L_HV_OFF = 0,		/* hvdcp_enable=0: nothing touched */
+@@ -538,6 +544,8 @@
+ 	int hv_state;
+ 	int hv_qc;
+ 	int hv_pulses;
++	int hv_ref_uv;		/* QC3: USBIN when the request was verified (the level to hold) */
++	unsigned int hv_held;	/* QC3: pulses sent to hold that level since it was reached */
+ 	int hv_target_uv;
+ 	int hv_uv;
+ 	int hv_ua;
+@@ -1041,7 +1049,7 @@
+ static bool a6l_hv_to_5v(struct smb_chip *chip, int next_state, unsigned int icl_ua, const char *reason)
+ {
+ 	int i, ret, uv = -1;
+-	bool safe;
++	bool safe, qc3 = chip->hv_qc == 3 && chip->hv_pulses > 0;
+ 
+ 	if (reason)
+ 		strscpy(chip->hv_reason, reason, sizeof(chip->hv_reason));
+@@ -1049,6 +1057,28 @@
+ 		regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, SINGLE_DECREMENT_BIT);
+ 		msleep(A6L_HV_PULSE_MS);
+ 	}
++	if (qc3) {
++		/*
++		 * A6L (t95): the adapter is not always where the pulse count says. It had lost five steps while the
++		 * phone slept, and the 20 pulses down left it at 4.06 V: input lost for a minute. Trim by what USBIN reads.
++		 */
++		int first = -1, t;
++
++		for (t = 0; t < A6L_HV_TRIM_MAX; t++) {
++			if (a6l_hv_read_uv(chip, &uv) < 0)
++				break;
++			if (first < 0)
++				first = uv;
++			if (uv < A6L_HV_5V_GONE_UV || (uv >= A6L_HV_5V_LO_UV && uv <= A6L_HV_5V_HI_UV))
++				break;
++			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
++				     uv < A6L_HV_5V_LO_UV ? SINGLE_INCREMENT_BIT : SINGLE_DECREMENT_BIT);
++			msleep(A6L_HV_PULSE_MS);
++		}
++		if (t)
++			dev_warn(chip->dev, "A6L_HVDCP QC3 back to 5 V: usbin %d uV after %d pulses down, %d more pulse(s), now %d uV\n",
++				 first, chip->hv_pulses, t, uv);
++	}
+ 	chip->hv_pulses = 0;
+ 	ret = regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, FORCE_5V_BIT);
+ 	if (ret < 0)
+@@ -1099,6 +1129,8 @@
+ 	chip->hv_state = state;
+ 	chip->hv_qc = 0;
+ 	chip->hv_pulses = 0;
++	chip->hv_ref_uv = 0;
++	chip->hv_held = 0;
+ 	chip->hv_bad_v = 0;
+ 	chip->hv_bad_i = 0;
+ 	chip->hv_reason[0] = '\0';
+@@ -1228,6 +1260,46 @@
+ 	return true;
+ }
+ 
++/*
++ * A6L (5 Dec 2026, sleep-wake-20261124 t95): Quick Charge 3 voltage hold. On a QC3 charger with the phone asleep,
++ * USBIN went from 8.85 V to 7.87 V in four minutes (four suspend/resume cycles of the e-ink clock: one 200 mV step
++ * down each, most likely a pulse on D- when the USB PHY is suspended or resumed; not proven), the 8.4 V floor
++ * tripped three times and the sequence gave up: 5 V and 500 mA for the rest of the plug-in. A QC3 adapter is made to
++ * be stepped all the time, so the level reached at the verification is held: when USBIN reads more than 150 mV under
++ * it, increment pulses are sent (at most five per poll) until it is back. The over-voltage, under-voltage and
++ * over-current aborts stay as they are; pulses that have no effect end in the under-voltage abort as before.
++ * The first twenty holds and every fiftieth are logged, with the count since the level was reached and the PMIC's
++ * own pulse counter before and after (QC_PULSE_COUNT_STATUS_1, two bytes) next to its limit: if the PMIC still
++ * counts the full number of pulses while USBIN is low, the steps were lost outside the PMIC, and it may refuse
++ * pulses beyond its limit (then USBIN does not move and the log shows it).
++ */
++static void a6l_hv_qc3_hold(struct smb_chip *chip, int *uv)
++{
++	unsigned char c0[2] = { 0, 0 }, c1[2] = { 0, 0 };
++	unsigned int max = 0;
++	int was = *uv, now = *uv, n, i;
++
++	if (!chip->hv_ref_uv || was < A6L_HV_MIN_UV || was >= chip->hv_ref_uv - A6L_HV_HOLD_UV)
++		return;
++	regmap_bulk_read(chip->regmap, chip->base + QC_PULSE_COUNT_STATUS_1, c0, 2);
++	n = min_t(int, (chip->hv_ref_uv - was + A6L_HV_STEP_UV / 2) / A6L_HV_STEP_UV, A6L_HV_HOLD_MAX);
++	for (i = 0; i < n && hvdcp_enable && !chip->hv_removing;) {
++		regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, SINGLE_INCREMENT_BIT);
++		i++;
++		msleep(A6L_HV_PULSE_MS);
++		if (a6l_hv_read_uv(chip, &now) >= 0 && now >= chip->hv_ref_uv - A6L_HV_STEP_UV / 2)
++			break;
++	}
++	chip->hv_held += i;
++	if (chip->hv_held <= 20 || !(chip->hv_held % 50)) {
++		regmap_bulk_read(chip->regmap, chip->base + QC_PULSE_COUNT_STATUS_1, c1, 2);
++		regmap_read(chip->regmap, chip->base + HVDCP_PULSE_COUNT_MAX, &max);
++		dev_info(chip->dev, "A6L_HVDCP QC3 hold: usbin %d uV, %d uV under the level reached: %d pulse(s) up, now %d uV (%u since it was reached; PMIC count 0x%02x/0x%02x -> 0x%02x/0x%02x, limit 0x%02x)\n",
++			 was, chip->hv_ref_uv - was, i, now, chip->hv_held, c0[0], c0[1], c1[0], c1[1], max);
++	}
++	*uv = now;
++}
++
+ static void a6l_hvdcp_work(struct work_struct *work)
+ {
+ 	struct smb_chip *chip = container_of(work, struct smb_chip, hvdcp_work.work);
+@@ -1457,6 +1529,8 @@
+ 		if (uv >= chip->hv_target_uv - A6L_HV_WINDOW_UV && uv <= chip->hv_target_uv + A6L_HV_WINDOW_UV) {
+ 			a6l_hv_set_icl(chip, hvdcp_icl_ua);
+ 			chip->hv_state = A6L_HV_ACTIVE;
++			chip->hv_ref_uv = min_t(int, uv, chip->hv_target_uv);	/* A6L: the level a QC3 adapter is held at */
++			chip->hv_held = 0;
+ 			chip->hv_bad_v = 0;
+ 			chip->hv_bad_i = 0;
+ 			dev_info(chip->dev, "A6L_HVDCP ACTIVE QC%d usbin %d uV, ICL %u uA\n",
+@@ -1480,6 +1554,8 @@
+ 			a6l_hv_abort(chip, "overvoltage, uV", uv);
+ 			break;
+ 		}
++		if (chip->hv_qc == 3)
++			a6l_hv_qc3_hold(chip, &uv);	/* A6L: steps lost while asleep are made up */
+ 		chip->hv_bad_v = uv < chip->hv_target_uv - A6L_HV_WINDOW_UV ? chip->hv_bad_v + 1 : 0;
+ 		if (chip->hv_bad_v >= 3) {
+ 			a6l_hv_abort(chip, "undervoltage 3x, uV", uv);

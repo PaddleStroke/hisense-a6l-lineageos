@@ -195,7 +195,7 @@ chg=$(awk '/^charger\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#')
 exp "boot-apsd: the charger case loads only the charger group, gated" "$(grep -o 'load_list [a-z]*' <<< "$chg" | sort -u | tr '
 ' ' ')/$(grep -c 'persist.vendor.a6l.charger' <<< "$chg")" "load_list charger /1"
 exp "boot-apsd: the misc group still loads the charger group (fallback)" "$(awk '/^misc\)/{f=1;next} f && /^ *;;/{f=0} f' $MS | grep -v '^ *#' | grep -c 'load_list charger')" 1
-exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state qcom_smbx-a6l-charge-restart; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
+exp "boot-apsd: the module build applies the patch" "$(grep -c 'qcom_smbx-a6l-hvdcp qcom_smbx-a6l-boot-apsd qcom_smbx-a6l-usb-port qcom_smbx-a6l-plug-state qcom_smbx-a6l-charge-restart qcom_smbx-a6l-qc3-hold; do' $D/../../../../tools/build-rom-runtime-modules.sh)" 1
 # plug state (5 Dec 2026, t89/t92/t93): a detection that ends on a USB host gets the host limit; no charge inhibit and an
 # inhibited charger is not "Full"; the type and voltage Android reads follow the port; huge pages as on Android's kernel
 PSP=$D/../kernel/power/smbx/qcom_smbx-a6l-plug-state.patch
@@ -209,6 +209,11 @@ exp "charge-restart: the init sequence leaves the inhibit bit clear, no second w
 exp "charge-restart: forced recharge at probe (charging off, 50 ms, on), only when inhibited with the cable in" "$(grep -c '^+	if (chg_inhibit || !online || raw != INHIBIT_CHARGE)$' $CRP)/$(grep -A2 '^+	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT, 0);$' $CRP | grep -c -E '^\+	msleep\(50\);$|CHARGING_ENABLE_CMD_BIT,$')/$(grep -c '^+	a6l_chg_boot_state(chip);$' $CRP)" 1/2/1
 exp "charge-restart: the input suspend of the fallback is released" "$(grep -A2 'USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);$' $CRP | grep -c -E '^\+		msleep\(100\);$|USBIN_SUSPEND_BIT, 0\);$')" 2
 exp "charge-restart: the raw state is logged at each change and reset at the unplug" "$(grep -c '^+	a6l_chg_note(chip, stat\[0\], stat\[1\]);' $CRP)/$(grep -c '^+		WRITE_ONCE(chip->chg_raw_last, -1);' $CRP)/$(grep -c '^+	chip->chg_raw_last = -1;$' $CRP)" 1/1/1
+# qc3-hold (5 Dec 2026, t95): a QC3 adapter is held at the level reached, the return to 5 V is trimmed by USBIN
+QHP=$D/../kernel/power/smbx/qcom_smbx-a6l-qc3-hold.patch
+exp "qc3-hold: the active state holds the level, QC3 only, before the under-voltage count" "$(grep -A2 '^+		if (chip->hv_qc == 3)$' $QHP | grep -c -E '^\+			a6l_hv_qc3_hold\(chip, &uv\);|^ 		chip->hv_bad_v = uv < ')" 2
+exp "qc3-hold: at most five pulses a poll, only under the level reached, never under 5.6 V" "$(grep -c -E '^\+#define A6L_HV_HOLD_MAX					5	|^\+	if \(!chip->hv_ref_uv \|\| was < A6L_HV_MIN_UV \|\| was >= chip->hv_ref_uv - A6L_HV_HOLD_UV\)$' $QHP)" 2
+exp "qc3-hold: the return to 5 V is trimmed into 4.7-5.4 V, both ways, bounded" "$(grep -c -E '^\+		for \(t = 0; t < A6L_HV_TRIM_MAX; t\+\+\) \{$|^\+			if \(uv < A6L_HV_5V_GONE_UV \|\| \(uv >= A6L_HV_5V_LO_UV && uv <= A6L_HV_5V_HI_UV\)\)$|uv < A6L_HV_5V_LO_UV \? SINGLE_INCREMENT_BIT : SINGLE_DECREMENT_BIT\);$' $QHP)" 3
 exp "huge pages: madvise at early-init, before any service" "$(block '^on early-init$' | grep -n -E '^ *(write /sys/kernel/mm/transparent_hugepage/enabled madvise|start a6l_modules_display)$' | sed 's/^[0-9]*: *//' | tr '
 ' ' ')" "write /sys/kernel/mm/transparent_hugepage/enabled madvise start a6l_modules_display "
 # clean port detection at every plug-in (4 Dec 2026, guard Q10): the driver gives the cable and the detection state,

@@ -15,6 +15,9 @@ tr -d '\r' < $P/qcom_smbx-a6l-plug-state.patch | patch -s -p4 --no-backup-if-mis
 # charge-restart (5 Dec 2026): the inhibit bit never set, a charger found inhibited at boot restarted, the raw charger state
 # in the log (scenarios "restart", "state log"; the off trace still runs with chg_inhibit=1)
 tr -d '\r' < $P/qcom_smbx-a6l-charge-restart.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
+# qc3-hold (5 Dec 2026): a QC3 adapter is held at the level reached (steps lost while the phone sleeps), the return to 5 V
+# is trimmed by what USBIN reads (scenarios "hold"; nothing changes with hvdcp_enable=0)
+tr -d '\r' < $P/qcom_smbx-a6l-qc3-hold.patch | patch -s -p4 --no-backup-if-mismatch $W/new.c
 CF="-g -O1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-pointer-sign -fsanitize=address,undefined -fno-sanitize-recover=all -I$S"
 gcc $CF -DQCOM_SMBX_C="\"$W/new.c\"" -o $W/sim-new $S/sim-smb2.c
 gcc $CF -DA6L_OLD_DRIVER -DQCOM_SMBX_C="\"$W/old.c\"" -o $W/sim-old $S/sim-smb2.c
