@@ -1062,7 +1062,7 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     did start, so the limit is near 4.30 V. Effect: up to about 5 % shown too high, and no top-up from 96-99
     %. To correct with the next image (charge at every plug-in as the stock kernel does; a full reference only
     from a real end of charge).
-- **v32 built and staged 5 Dec 08:00, not flashed: charge at every plug-in, the host limit after a disturbed
+- **v32 built and staged 5 Dec 08:00, flashed 5 Dec 08:31: charge at every plug-in, the host limit after a disturbed
   detection, the charger type for Android, huge pages `madvise`** (commit `894438d`; vendor `19ebe930` = v31
   `243d285e` with two files changed, `lib/modules/qcom_smbx.ko` `22df95d0` and `etc/init/hw/init.qcom.rc`; boot
   unchanged). One new charger patch, `qcom_smbx-a6l-plug-state.patch`, on top of the four:
@@ -1095,6 +1095,35 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     battery near full (also at a boot with the cable in); that Android shows "AC" and the right power on the
     Quick Charge charger; that `madvise` is enough against the stall; the real charging current, heat and
     taper from well under 100 %.
+  - **v32 flashed 5 Dec 08:31 (t94): boots as v31, but the battery does not charge at all.** Vendor only,
+    write acknowledged and read back (`19ebe930`), no data wipe; kernel log of v31 saved first
+    (`t94-kmsg-v31-before-v32.txt`). First boot with the cable in the laptop (`look-v32-boot.sh`,
+    `t94-kmsg-v32-first-boot.txt`): same warning counts as v31, 135 modules, guard running, `A6L_CHG: charge
+    inhibit off`, port SDP 500 mA, huge pages `[madvise]` (18 MB of file huge pages, the same 2 h 40 later;
+    v31: 383 MB), no freezer stall.
+    - Seen as wanted: the percentage is the real one (95 %, v31 showed 100 %); Android gets `type=USB`,
+      `voltage_max` 5 V, 500 mA on the laptop port (`USB powered: true`).
+    - **Not as wanted: `Not charging` from the boot on, and still at 11:15 (2 h 43 later): 95 -> 87 %,
+      4.29 -> 4.19 V, the battery giving 100-180 mA with the cable in** (`look-v32-charge.sh`,
+      `look-v32-charge2.sh`). 4.19 V is far under any inhibit threshold (float 4.40 V; v31 started a charge
+      from 96 %), so the charger did not simply stay inhibited by the battery voltage. `Not charging` is what
+      the driver reports for the charger states "inhibit" (new in v32), "disabled" and for a battery
+      over-voltage flag; the raw status register cannot be read on a user build, so which one is not known.
+      The charger was in the state v31 called `Full` (inhibit or end of charge) through the reboot: the cable
+      never left. Not yet tried: a fresh plug-in on v32. The charger's `voltage_now` / `current_now` read 0
+      whenever it is not charging (upstream behaviour), the input itself is there (guard: 4.90 V, 400 mA).
+      To add to the driver whatever the replug shows: the raw status and configuration registers in the log
+      (at probe and at every change), the inhibit bit never set (the upstream table sets it before v32
+      clears it), and a restart of the charge at probe when the cable is in.
+    - **Side finding: the lock screen before the first unlock redraws 60 times a second.**
+      `com.android.systemui` used 2 h 40 of CPU in 2 h 43 (surfaceflinger 52 min; 578,000 frames; windows
+      StatusBar and NotificationShade; user state `RUNNING_LOCKED`, "Unlock for all features and data"),
+      with stay-awake keeping the screen on; load average 3, battery 38 °C. That is where the 100-180 mA
+      go (`look-v32-load.sh`, `look-v32-sysui.sh`, screenshot `t94-v32-screen.png`). It does not depend on
+      the battery status: 59-60 frames/s with Android's battery service told Full, Charging or Discharging
+      (`look-v32-sysui2.sh`, values put back with `dumpsys battery reset`). Not comparable with v31, where
+      the phone had been unlocked (4 Dec 21:56) and gave 9-20 mA awake on the same port. To see: whether it
+      stops once the phone is unlocked.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1164,8 +1193,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   22:00: detected with data off, 9 V, 2 A limit, but at 100 % so no real charging current seen, and Android
   labels it "USB"). Owed: a charge from well under 100 % on a wall charger, the charger type shown to
   Android (AC on a wall charger, the real voltage), a plain 5 V wall charger without Quick Charge,
-  the driver correction for the 2 A case, then the same hand tests and night. `v32-combined` (5 Dec, staged,
-  not flashed) carries the corrections for the 2 A case, the charger type, the false 100 % of the t93 night
+  the driver correction for the 2 A case, then the same hand tests and night. `v32-combined` (on the spare since
+  5 Dec 08:31; it does not charge at all since that boot, cause not known yet) carries the corrections for the 2 A case, the charger type, the false 100 % of the t93 night
   and its 20 s stall (`khugepaged`); all four are to be seen on the phone. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
