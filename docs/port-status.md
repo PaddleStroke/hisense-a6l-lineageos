@@ -1140,6 +1140,24 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     - **The lock screen redraw stops with the first unlock** (11:29:34, user `RUNNING_UNLOCKED`): 0 frames/s
       afterwards (60 before). So it is the lock screen before the first unlock after a boot, with the
       screen kept on; whether v31 and older do the same is not known (to look at the next boot).
+- **v33 in preparation, 5 Dec 12:40 (commit `33a3d81`, nothing built into an image): no boot left without
+  charge, and the charger's own state in the log.** New charger patch `qcom_smbx-a6l-charge-restart.patch` on
+  top of plug-state:
+  - the init sequence leaves `CHARGER_INHIBIT_BIT` clear unless `chg_inhibit=1` (v32 set it, then cleared it);
+  - at probe: `A6L_CHG boot: cable in/out, charger <state> (status, cfg2, enable, input cmd)`; a charger found
+    inhibited with the cable in gets a forced recharge as Qualcomm's own driver does it (charging off, 50 ms,
+    on), then an input suspend of 100 ms if it is still inhibited after half a second; the outcome is logged
+    (`charge restarted (...): now <state>`, or a warning that it stays inhibited);
+  - `A6L_CHG state: <old> -> <new> (status ...)` at every change of the raw charger state, when the status is
+    read (healthd and the gauge read it); the first state of every plug-in is logged again.
+  - Checks: driver host test 156 checks pass (new: restart by charging off/on, by the input suspend, nothing
+    helps, charger already charging, no cable, `chg_inhibit=1` left alone, the state log), off trace equal to
+    upstream's 23 writes; static tests 133 ok (the same 14 old failures); trial module build and ABI pass.
+  - Not known: which of the two restarts the hardware answers to. After v33 the inhibit state can only come
+    from before the driver loads (boot firmware or the PMIC's own default), so the phone may never show it
+    again; the boot line will say what state every boot starts in.
+  - The image waits for the reading of the Quick Charge test of 11:40-12:05 on v32 (t95, done by hand), so
+    that its findings go into the same image: the laptop has not answered on the network since 12:08.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
