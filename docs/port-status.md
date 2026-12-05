@@ -1156,8 +1156,45 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   - Not known: which of the two restarts the hardware answers to. After v33 the inhibit state can only come
     from before the driver loads (boot firmware or the PMIC's own default), so the phone may never show it
     again; the boot line will say what state every boot starts in.
-  - The image waits for the reading of the Quick Charge test of 11:40-12:05 on v32 (t95, done by hand), so
-    that its findings go into the same image: the laptop has not answered on the network since 12:08.
+  - The image waited for the reading of the Quick Charge test on v32 (t95, next entry), so that its findings
+    go into the same image.
+- **Quick Charge 3 wall charger on v32, 5 Dec 12:03-12:08 (t95, by hand, from 90 %, phone asleep most of the
+  time): detection, the AC label and 9 V work; the voltage is lost step by step while the phone sleeps.**
+  - Works: DCP found with USB data off, Android `plug=ac`, QC3 found, 20 pulses, `ACTIVE QC3 usbin 8847656 uV,
+    ICL 2000000 uA`; into the battery +579..876 mA at 4.40 V, about 705 mA on average over four minutes
+    (90 -> 92 %, 3,438 -> 3,485 mAh).
+  - **Fails after four minutes:** USBIN went from 8.85 V to 7.87 V, `A6L_HVDCP ABORT undervoltage 3x, uV
+    7871093` at 12:07:03; the return to 5 V (20 pulses down, then FORCE_5V) left **4.06 V**: the input was lost
+    for about a minute (Android `plug=none`), then 5 V / 500 mA until the cable was pulled.
+  - In those four minutes: four real suspends, each with `dwc3-qcom-legacy a8f8800.usb: port-1 HS-PHY not in
+    L2` and `A6L QSCRATCH restore ...` at the resume. 8.85 -> 7.87 V is five 200 mV steps. Working hypothesis,
+    **not proven**: one decrement step is lost per suspend/resume cycle (a pulse on D- when the USB PHY is
+    suspended or resumed); FORCE_5V does not move a QC3 adapter in continuous mode, so the 20 pulses down
+    ended one volt under 5 V.
+- **v33 built and staged, 5 Dec 12:46 (commits `33a3d81` and `e750665`; NOT flashed): vendor `bd69229e` = v32
+  `19ebe930` with `lib/modules/qcom_smbx.ko` only (audit: 1,517 records, one file differs; boot unchanged
+  `903db5a0`).** On top of the charge restart above, a second charger patch
+  `qcom_smbx-a6l-qc3-hold.patch`:
+  - hold: in the active state a QC3 adapter is kept at the level read when the request was verified; more
+    than 150 mV under it, increment pulses are sent (at most five per one-second poll) until it is back. The
+    over-voltage, under-voltage and over-current aborts are unchanged. Log, first twenty then every fiftieth:
+    `A6L_HVDCP QC3 hold: usbin ..., N pulse(s) up, now ... (count; PMIC count before -> after, limit)`;
+  - back to 5 V: after the pulses down, a QC3 adapter is trimmed into 4.7-5.4 V by what USBIN reads (at most
+    15 pulses either way, none when USBIN reads under 3.3 V = cable out), then FORCE_5V as before. Log:
+    `A6L_HVDCP QC3 back to 5 V: usbin ... after N pulses down, M more pulse(s), now ...`.
+  - Checks: driver host test 166 checks pass (new scenarios "hold": one, five and eight lost steps, nothing
+    sent at or above the level, pulses without effect end in the old abort, trimmed return from below and from
+    above, a normal return sends nothing more), off trace equal to upstream's 23 writes; static tests 136 ok
+    (the same 14 old failures); module 74,744 bytes, ABI pass.
+  - **Not known until it runs on the phone:** whether the PMIC sends increment pulses beyond its own limit
+    (`HVDCP_PULSE_COUNT_MAX` = 20) when the steps were lost outside it; the hold line shows it (USBIN does not
+    move, the PMIC counter stays) and the old abort follows, now with a clean 5 V. Where the steps are lost
+    is also still open: the hold makes up for it, it does not remove it.
+  - Kits `v33-combined` and `v33-combined-revert` (back to `19ebe930`) staged in WSL and verified on the
+    laptop; `flash-v33.sh` / `flash-v33-revert.sh` written. The v31 kits and image are removed (kept: the v32
+    and v33 pairs). To check after the flash: the `A6L_CHG boot:` line and charging after a boot with the
+    cable in; whether the lock screen before the first unlock redraws at 60 frames/s again; then by hand the
+    Quick Charge charger for 5+ minutes asleep, a plain 5 V charger, a night.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
