@@ -1124,6 +1124,22 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       (`look-v32-sysui2.sh`, values put back with `dumpsys battery reset`). Not comparable with v31, where
       the phone had been unlocked (4 Dec 21:56) and gave 9-20 mA awake on the same port. To see: whether it
       stops once the phone is unlocked.
+    - **Replug by hand at 11:21 (unplugged 19 s): a fresh plug-in does start the charge.** Detection with USB
+      data off (SDP), connect, and `healthd` goes `st=4` -> `st=2` (Charging) 1.5 s after the plug-in; +295 mA
+      into the battery 3 s later, +484 mA after 11 s (screen off), 470 mA input at 4.88 V; 87 -> 88 %
+      (`look-v32-replug.sh`, `t94-kmsg-v32-replug-1.txt`, live capture). So the failure is the boot case only:
+      the charger was left in its inhibit state by v31 (or put there by the upstream table, which sets the
+      bit before v32 clears it), and clearing the bit does not take it out of that state, even at 4.19 V.
+      A phone restarted on its charger near full would stay without charge until the cable is pulled. To
+      correct in the next image: never set the bit, restart the charge at probe when the charger is found
+      inhibited (the stock driver's "force recharge" is charging off, 50 ms, on), and log the raw charger
+      state at probe and at every change.
+    - After the replug the screen went off and the phone slept while plugged: the laptop saw it for under a
+      second at each minute change (wake for the e-ink clock), adb unreachable until the screen was put on
+      by hand at 11:29 (the open "USB while asleep" item; the charge went on meanwhile).
+    - **The lock screen redraw stops with the first unlock** (11:29:34, user `RUNNING_UNLOCKED`): 0 frames/s
+      afterwards (60 before). So it is the lock screen before the first unlock after a boot, with the
+      screen kept on; whether v31 and older do the same is not known (to look at the next boot).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
@@ -1194,7 +1210,7 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   labels it "USB"). Owed: a charge from well under 100 % on a wall charger, the charger type shown to
   Android (AC on a wall charger, the real voltage), a plain 5 V wall charger without Quick Charge,
   the driver correction for the 2 A case, then the same hand tests and night. `v32-combined` (on the spare since
-  5 Dec 08:31; it does not charge at all since that boot, cause not known yet) carries the corrections for the 2 A case, the charger type, the false 100 % of the t93 night
+  5 Dec 08:31; no charge after a boot with the cable in until the cable is pulled, a fresh plug-in charges) carries the corrections for the 2 A case, the charger type, the false 100 % of the t93 night
   and its 20 s stall (`khugepaged`); all four are to be seen on the phone. The new
   kernel, the sleep overlays and the meter's parameters are wired into the tracked build (4 Dec, above); the
   first full build is still to run. To look at:
