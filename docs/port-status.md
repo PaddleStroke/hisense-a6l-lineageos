@@ -1303,6 +1303,20 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
   not explained (USB controller/PHY suspend path). Noise left: the guard's `UDC had already stopped` every
   19 s awake on a wall charger (35 lines here); the guard's `qc` line keeps the last `target_uV` / `icl_uA`
   after the unplug (shown values only; the applied limit on the laptop port is 500 mA).
+- **Night unplugged on v34, then the Quick Charge charger, 5 Dec 21:47 -> 6 Dec 10:31 (t101).**
+  - Night, 21:47 -> 08:16 (10.47 h, screen off, airplane mode): 634 suspends, 36,687 s asleep, **20.02 mA
+    asleep** by the meter (median 20.02; none above 40 mA; v31's night: 20.06), 99 % -> 96 %, gauge count
+    3,771 -> 3,655 mAh (11.1 mA average by the gauge). No stall, longest time awake between suspends 30 s,
+    backlight off at every suspend, e-ink clock 800 frames all OK, awake 1.5 s per minute cycle (median
+    1,498 ms). Same as the night on v31: v32-v34 changed nothing in the sleep drain.
+  - Morning on the Quick Charge 3 charger, 08:16 -> 10:31 (2 h 15, from 96 %, battery 20.5 degC): QC3 detected,
+    wakeup source taken once, `ACTIVE QC3 usbin 8886718 uV`, no hold line, no abort, 0 suspend entries in
+    8,122 s; `taper -> end of charge` after 50 minutes (Android `status=full` at 09:06), released at the unplug.
+    **The screen was on for the whole session** (woken by the power button before the plug-in, stay-awake 15
+    keeps it on while plugged), so this is a long awake session, not a second screen-off test (t100 is the
+    screen-off one). Guard noise: 421 `UDC had already stopped` lines.
+  - Not tested yet on any version: a Quick Charge session from a low battery (all runs started at 92-98 %,
+    where the charger tapers).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
