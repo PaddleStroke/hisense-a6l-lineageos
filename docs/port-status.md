@@ -1315,6 +1315,12 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     **The screen was on for the whole session** (woken by the power button before the plug-in, stay-awake 15
     keeps it on while plugged), so this is a long awake session, not a second screen-off test (t100 is the
     screen-off one). Guard noise: 421 `UDC had already stopped` lines.
+  - Why 96 % -> full took 50 minutes: the battery was at the float voltage (4.403 V of 4.40 V) within 8
+    minutes, so the whole session was the constant-voltage phase, where the battery sets the current, not the
+    adapter: 221 mA at 8 min, 172 mA at 22 min, 131 mA at 36 min, 102 mA at 49 min, end of charge at 50 min
+    (about 100 mA). About 122 mAh went in (3,654 -> 3,776 mAh, 3.2 % of the capacity). It continues the taper
+    of t97 (929 mA at 92 %, 506 mA at 94 %). The displayed level stayed at 98 % until the end of charge, then
+    went to 100 %. The configured fast-charge current (2.4 A) has never been seen: no run from a low battery.
   - Not tested yet on any version: a Quick Charge session from a low battery (all runs started at 92-98 %,
     where the charger tapers).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
