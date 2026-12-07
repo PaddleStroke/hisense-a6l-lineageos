@@ -1374,6 +1374,49 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     showing (needs the owner's unlock). Scripts `look-video-1..6.sh`.
   - Not tested yet on any version: a Quick Charge session from a low battery (all runs started at 92-98 %,
     where the charger tapers).
+- **Screen-off during playback redone by hand, and the poll fix built as `v35-combined`, 7 Dec 21:01-21:25
+  (t104; v34 on the laptop port). Not flashed.**
+  - The owner's sequence: video started 21:01:31, power button 21:01:37, power button again 21:01:51. No
+    spinning thread afterwards (no device thread left, no decoder held). It could not show the spin either
+    way: on the laptop port the phone suspended 3 s after the screen-off (`PM: suspend entry` at kernel
+    67165.85), which the Quick Charge adapter had prevented in the morning (v34 keeps the phone awake there).
+  - What it showed instead is the consequence noted with v21: `A6L venus: system suspend with 1 session(s)
+    open: 1 dropped (2 since probe)`. After the wake the gallery set a new surface, `VIDIOC_QBUF failed` on
+    CAPTURE at 21:01:54.56, the decoder went `Decoding => Error`, ExoPlayer reported a playback error
+    (`setSurface() is valid only at Executing states; currently at Released state`). **A video left open
+    across a sleep has to be reopened by hand.** Open: needs the firmware's own power collapse (PC_PREP and a
+    warm resume) or a decoder that re-creates its session.
+  - The spin mechanism, now checked in the sources (still not traced on the phone): the thread is the
+    poller (`V4L2DeviceThreadPoller`); in kernel 7.2.3 `v4l2_m2m_poll` only calls `v4l2_m2m_poll_for_data`
+    when POLLIN/POLLOUT are asked, and that returns EPOLLERR at once while neither queue is streaming with a
+    buffer queued; venus uses `v4l2_m2m_fop_poll`.
+  - **Fix: v4l2_codec2 patch 0012** (commit `a0a1a04`). After such a POLLERR the poller keeps the request
+    armed but waits without asking for buffers (10 ms doubling to 250 ms); `schedulePoll()` at every QBUF and
+    `stopPolling()` interrupt the wait, a device event ends it. Chosen over "do not re-arm" so that a wake-up
+    missed for any other reason costs at most 250 ms; idle cost 4 wake-ups a second. Two log lines:
+    `No buffer queued on either queue for N ms: polling every 250 ms until one is queued` (after 1 s) and
+    `Buffers queued again after N ms with none`.
+  - Build: `external/v4l2_codec2` = HEAD + 12/12 of the series (0011, the bound on pending parameter sets
+    committed on 20 Nov, applied and built for the first time; 0012 new). Only `libv4l2_codec2_v4l2.so` was
+    rebuilt, in the release build directory (`out-user`, the one the spare's vendor comes from), with that
+    build's own compile and link commands (`v35-ninja.sh`; ninja itself would also have rebuilt a libc object
+    whose source file has a newer date and unchanged content, left alone). 0 warnings. `7acfe169` ->
+    `9b0df48c`, same size, same NEEDED list and imports; the only export that differs is `V4L2Device::poll`
+    (two more parameters), which no other file imports.
+  - `v35-combined`: vendor `fa2f5773` = `22990ca3` with that one file (1,517 records compared), boot
+    `903db5a0` unchanged. Kits `v35-combined` / `v35-combined-revert` (back to `22990ca3`) staged and
+    verified on the laptop; `mk-flash-v35.sh`, `start-flash-v35.sh`, `poll-flash-v35.sh` written, not run.
+  - To check after the flash: a video plays, seeks, pauses, resumes and ends as before; power button during
+    playback on the laptop port (if the starved state arises within the 3 s before the suspend, the first log
+    line appears); the same on the Quick Charge adapter, then the poller thread's CPU time after ten minutes
+    (near zero expected, against one full core).
+  - How the video reaches the screen: with the player open (`ViewActivity` in front, not playing after its
+    error) SurfaceFlinger's table has four layers, all CLIENT, the video's surface (0,210-1080,2130)
+    included; the home screen was all CLIENT too. So every frame is composed by the GPU and none goes to a
+    display plane, which fits the GPU sitting at 370 MHz during playback. Why the composer puts nothing on
+    planes: not looked into. Not captured while a video was actually playing.
+  - Left on the phone: launcher in front, gallery in the background, no decoder held. Scripts
+    `look-video-7..9.sh`, `show-v4l2-*.sh`, `v35-*.sh`, `build-v35.sh`, `repack-vendor-v35.py`.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
