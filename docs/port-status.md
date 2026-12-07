@@ -1321,6 +1321,25 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     (about 100 mA). About 122 mAh went in (3,654 -> 3,776 mAh, 3.2 % of the capacity). It continues the taper
     of t97 (929 mA at 92 %, 506 mA at 94 %). The displayed level stayed at 98 % until the end of charge, then
     went to 100 %. The configured fast-charge current (2.4 A) has never been seen: no run from a low battery.
+- **A day asleep, a video drain and the first Quick Charge from a low battery on v34, 6 Dec 13:34 -> 7 Dec
+  14:01 (t102; same boot, uptime continuous).**
+  - Asleep unplugged 6 Dec 13:34 -> 7 Dec 08:57 (19.4 h): 100 % -> 93 %, 20.13 mA asleep by the meter (1,171
+    suspends, none above 40 mA), no stall, clock frames all OK.
+  - Video in a loop, screen on, 08:58 -> 11:58 (3.0 h, ExoPlayer, hardware decoder `c2.v4l2.avc.decoder`,
+    brightness 2084/4095, airplane mode): 93 % -> 33 %, 3,538 -> 1,265 mAh = **755 mA average** (healthd
+    readings 520-840 mA, mostly 660-680), battery 20 -> 35 degC. That is about 5 h of video from a full
+    battery. **Looks high for this class of phone; not investigated, and no stock figure to compare with.**
+  - **Quick Charge 3 from 33 %, screen off, 11:58 -> 14:01 (2 h 03):** QC3 detected, wakeup source taken,
+    `ACTIVE QC3 usbin 8769531 uV, ICL 2000000 uA`, one hold pulse as the load came on (8.61 V under 0.92 A
+    input), then none; no abort, 0 suspends in 7,371 s, released at the unplug. **2.50 A into the battery,
+    constant from 34 % to 71 %** (stock DT: fcc-max 2.4 A), battery voltage 4.12 -> 4.40 V; from 71 % the
+    constant-voltage taper: 2.0 A at 77 %, 1.0 A at 88 %, 0.54 A at 94 %, 0.24 A at 98 %, 0.15 A at 99 % when
+    unplugged (not yet at the 100 mA end of charge; the stock DT has the same `fg-chg-term-current` 100 mA).
+    Times from the plug-in: 50 % at 12.6 min, 60 % at 21 min, 70 % at 29 min, 80 % at 38 min, 90 % at 58 min,
+    95 % at 77 min, 99 % at 116 min. Battery 35.5 degC at the plug-in (warm from the video), peak 43.3 degC
+    at 60-70 %, 34.3 degC at the end; the guard stayed `normal`.
+  - Not seen: the warm limit (the battery stayed under 45 degC), a charge from below 33 %, the end of charge
+    of this run.
   - Not tested yet on any version: a Quick Charge session from a low battery (all runs started at 92-98 %,
     where the charger tapers).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
