@@ -1340,6 +1340,38 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     at 60-70 %, 34.3 degC at the end; the guard stayed `normal`.
   - Not seen: the warm limit (the battery stayed under 45 degC), a charge from below 33 %, the end of charge
     of this run.
+- **Awake power, first look, 7 Dec 14:19-14:35 (t103; v34 on the laptop port, screen on, backlight 2084/4095;
+  system power estimated as 0.88 x USB input power minus the power into the battery, good for comparing).**
+  - **Found: the codec service's `V4L2DeviceThread` spinning at 100 % of a fast core** (policy1 held at
+    2,150,400 kHz; 85 % system time, no voluntary context switch in 5 s) with the gallery (Glimpse, ExoPlayer)
+    paused in the background and still holding `c2.v4l2.avc.decoder`. Its CPU time (8,606 s at 14:21:31)
+    places the start at 11:58, when the screen was turned off with the power button during playback; from
+    09:23 to 11:58 (playing) the same thread used about 20 s. So it did not cost anything during the video
+    loop, but it ran through the two hours of Quick Charge (the phone is awake there) and until 14:23.
+    Home screen with the thread spinning: about 2.06 W; without it: 1.37-1.44 W, so **about 0.65 W** for it.
+  - It ended when the gallery came back to the front (decoder released at 14:23:29). Not reproduced by
+    MEDIA_PAUSE followed by Home after 30 s of playback. Not yet reproduced with the power button: the key sent
+    over adb put the phone to sleep and onto its secure lock screen (adb only came back at a minute wake-up,
+    four tries; the laptop port drops at every suspend, the known "USB while asleep" item).
+  - **Likely mechanism (source read, not traced: no root shell).** `V4L2DevicePoller::devicePollTask`
+    (external/v4l2_codec2, upstream code) polls the device with POLLIN|POLLOUT whenever buffer polling was
+    scheduled, and re-arms it at once when no buffer was reported. The kernel's `v4l2_m2m_poll_for_data`
+    answers EPOLLERR immediately while neither queue has a buffer queued. With the screen off during
+    playback the output surface is gone, the capture buffers are all handed out and none comes back, the
+    input runs dry: both queues are empty, poll returns at once, the task re-arms and loops. A pause with the
+    capture buffers still queued in the driver blocks normally, which fits the failed reproduction.
+    Fix to write: do not re-arm on POLLERR; the next queued buffer schedules the poll again (it already
+    calls `schedulePoll`). Needs a vendor image (the service's library), not built.
+  - Playback itself (30 s, 1280x720 H.264, hardware decoder): about 2.24 W against 1.4 W on the home screen.
+    GPU at 370 MHz for 97 % of the time (19 MHz on the home screen), all eight cores 17-20 % busy (6-8 % on
+    the home screen), gallery process 32 % of a core, SurfaceFlinger 17 %. On the battery this morning the
+    same loop read 660-680 mA (about 2.6 W). The layer table during playback was not captured (the second
+    start of the video failed: the gallery reopened on its grid).
+  - Also seen on the home screen: `glink-smem` about 300 interrupts/s and 1,200 function-call IPIs/s with
+    airplane mode on (`com.android.phone` and a `qmi_msg_handler` worker steadily busy); the three
+    home-screen layers are all composed by the GPU (CLIENT). Not looked into.
+  - Left on the phone: gallery force-stopped twice and reopened on its grid, screen woken, lock screen
+    showing (needs the owner's unlock). Scripts `look-video-1..6.sh`.
   - Not tested yet on any version: a Quick Charge session from a low battery (all runs started at 92-98 %,
     where the charger tapers).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
