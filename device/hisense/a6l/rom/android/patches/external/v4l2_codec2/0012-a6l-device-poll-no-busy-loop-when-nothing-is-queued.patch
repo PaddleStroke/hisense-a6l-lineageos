@@ -1,0 +1,137 @@
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Device.h
+@@ -434,7 +434,11 @@
+     // - |pollBuffers| is true and |pollDevice| is true and there is new data to
+     //   be read from the device; in this case |*buffersPending| will be set to true.
+     // Returns false on error, true otherwise. This method should be called from a separate thread.
+-    bool poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending);
++    // A6L patch 0012: |*nothingQueued| (optional) is set when the device answers a buffer poll with
++    // POLLERR, which a mem2mem driver does at once while neither queue has a buffer queued (or is
++    // streaming); |timeoutMs| bounds the wait (-1: no limit).
++    bool poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending,
++              bool* nothingQueued = nullptr, int timeoutMs = -1);
+ 
+     // These methods are used to interrupt the thread sleeping on poll() and force it to return
+     // regardless of device state, which is usually when the client is no longer interested in what
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -1190,7 +1190,8 @@
+     return HANDLE_EINTR(::ioctl(mDeviceFd.get(), request, arg));
+ }
+ 
+-bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending) {
++bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending,
++                      bool* nothingQueued, int timeoutMs) {
+     struct pollfd pollfds[2];
+     nfds_t nfds;
+     int pollfd = -1;
+@@ -1211,12 +1212,15 @@
+         nfds++;
+     }
+ 
+-    if (HANDLE_EINTR(::poll(pollfds, nfds, -1)) == -1) {
++    if (HANDLE_EINTR(::poll(pollfds, nfds, timeoutMs)) == -1) {
+         ALOGE("poll() failed");
+         return false;
+     }
+     *eventPending = (pollfd != -1 && pollfds[pollfd].revents & POLLPRI);
+     *buffersPending = (pollfd != -1 && pollfds[pollfd].revents & (POLLIN | POLLOUT));
++    if (nothingQueued) {
++        *nothingQueued = (pollfd != -1 && pollBuffers && (pollfds[pollfd].revents & POLLERR));
++    }
+     return true;
+ }
+ 
+--- a/v4l2/V4L2DevicePoller.cpp
++++ b/v4l2/V4L2DevicePoller.cpp
+@@ -8,16 +8,25 @@
+ 
+ #include <v4l2_codec2/v4l2/V4L2DevicePoller.h>
+ 
++#include <algorithm>
+ #include <string>
+ 
+ #include <base/bind.h>
+ #include <base/threading/sequenced_task_runner_handle.h>
+ #include <base/threading/thread_checker.h>
+ #include <log/log.h>
++#include <utils/Timers.h>
+ 
+ #include <v4l2_codec2/v4l2/V4L2Device.h>
+ 
+ namespace android {
++
++namespace {
++// A6L patch 0012: waits between two buffer polls while nothing is queued (see devicePollTask()).
++constexpr int kIdlePollMinMs = 10;
++constexpr int kIdlePollMaxMs = 250;
++constexpr nsecs_t kIdleLogAfterNs = 1000000000;
++}  // namespace
+ 
+ V4L2DevicePoller::V4L2DevicePoller(V4L2Device* const device, const std::string& threadName,
+                                    scoped_refptr<base::SequencedTaskRunner> taskRunner)
+@@ -113,6 +122,11 @@
+ void V4L2DevicePoller::devicePollTask() {
+     ALOG_ASSERT(mPollThread.task_runner()->RunsTasksInCurrentSequence());
+ 
++    // A6L patch 0012: state of the wait at the end of the loop.
++    int idleDelayMs = 0;
++    nsecs_t idleSinceNs = 0;
++    bool idleLogged = false;
++
+     while (true) {
+         ALOGV("Waiting for poll to be scheduled.");
+ 
+@@ -126,7 +140,9 @@
+ 
+         ALOGV("Polling device.");
+         bool poll_buffers = mPollBuffers.exchange(false);
+-        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending)) {
++        bool nothing_queued = false;
++        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending,
++                           &nothing_queued)) {
+             ALOGE("An error occurred while polling, calling error callback");
+             mClientTaskTunner->PostTask(FROM_HERE, mErrorCallback);
+             return;
+@@ -147,6 +163,41 @@
+                   event_pending, buffers_pending);
+             mClientTaskTunner->PostTask(FROM_HERE, base::Bind(mEventCallback, event_pending));
+         }
++
++        // A6L patch 0012: a mem2mem driver answers a buffer poll at once with POLLERR while neither
++        // queue has a buffer queued (a decoder starved of output buffers with the screen off, after
++        // a flush, at the end of a stream). The request is armed again above, so without a wait
++        // this thread polls in a tight loop and takes a whole core until the next QBUF: two hours
++        // on the A6L on 7 Dec 2026, after the screen was turned off during playback. Wait instead,
++        // without asking for buffers: schedulePoll() (called at every QBUF) and stopPolling()
++        // interrupt the wait, a device event ends it, and the delay bounds a wake-up missed for any
++        // other reason. The interrupt is left set: the next iteration's poll returns on it and
++        // clears it as before.
++        if (poll_buffers && nothing_queued && !buffers_pending && !event_pending) {
++            const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
++            if (idleDelayMs == 0) {
++                idleSinceNs = now;
++                idleLogged = false;
++            }
++            idleDelayMs = idleDelayMs == 0 ? kIdlePollMinMs
++                                           : std::min(idleDelayMs * 2, kIdlePollMaxMs);
++            if (!idleLogged && now - idleSinceNs >= kIdleLogAfterNs) {
++                idleLogged = true;
++                ALOGI("No buffer queued on either queue for %lld ms: polling every %d ms until one "
++                      "is queued",
++                      static_cast<long long>((now - idleSinceNs) / 1000000), kIdlePollMaxMs);
++            }
++            bool event_ignored = false;
++            bool buffers_ignored = false;
++            mDevice->poll(true, false, &event_ignored, &buffers_ignored, nullptr, idleDelayMs);
++        } else if (idleDelayMs != 0 && !nothing_queued) {
++            if (idleLogged) {
++                ALOGI("Buffers queued again after %lld ms with none",
++                      static_cast<long long>(
++                              (systemTime(SYSTEM_TIME_MONOTONIC) - idleSinceNs) / 1000000));
++            }
++            idleDelayMs = 0;
++        }
+     }
+ }
+ 
