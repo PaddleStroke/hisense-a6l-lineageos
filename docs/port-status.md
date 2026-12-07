@@ -1417,6 +1417,19 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     planes: not looked into. Not captured while a video was actually playing.
   - Left on the phone: launcher in front, gallery in the background, no decoder held. Scripts
     `look-video-7..9.sh`, `show-v4l2-*.sh`, `v35-*.sh`, `build-v35.sh`, `repack-vendor-v35.py`.
+- **`v35-combined` flashed on the spare, 7 Dec 21:30-21:34 (t105), with the owner's yes.** Vendor only
+  (`fa2f5773`, read back and verified; boot, dtbo, system skipped as unchanged), `worker_exit 0`.
+  - First boot (cable in the laptop) as v34: charger found inhibited at 10.9 s, restarted, `full-on` at
+    12.5 s, Charging at 99 %; the wakeup source not taken; guard 2 lines; 135 modules, no load problem;
+    warning counts identical to the v34 first boot; no freezer stall.
+  - Codec service: running since boot with the rebuilt library (one start, no linker error in the log),
+    its `c2.v4l2` codecs listed. Playback itself not tried: the phone is on its lock screen before the first
+    unlock (still redrawing at 60 frames/s there: 301 frames in 5 s).
+  - To do by hand: a video plays, seeks, pauses, resumes and ends as before; power button during playback
+    on the Quick Charge adapter for ten minutes, then back on the laptop to read the poller thread's CPU
+    time and the two new log lines.
+  - Superseded v33 kits and image removed in WSL and on the laptop (`clean-kits-v33.sh`); kept: v34 and
+    v35 kits with their reverts. Revert from v35: `flash-v35-revert.sh` (back to `22990ca3`).
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
