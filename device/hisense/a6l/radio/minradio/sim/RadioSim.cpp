@@ -282,7 +282,7 @@ ScopedAStatus RadioSim::supplyIccPukForApp(int32_t serial, const std::string&,
     return ok();
 }
 
-ScopedAStatus RadioSim::supplySimDepersonalization(int32_t, aidl::PersoSubstate,
+ScopedAStatus RadioSim::supplySimDepersonalization(int32_t serial, aidl::PersoSubstate,
                                                    const std::string&) {
     LOG_NOT_SUPPORTED;
     return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
