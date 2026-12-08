@@ -1641,6 +1641,32 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
          out, `.../main/updater/a6l.json`, 90 bytes; the two tests that pin it follow.
       The third run was a real incremental build: about 9,750 actions, 32 min to reach 17 %. The fourth ran
       with ninja's keep-going (`A6L_JOBS="8 -k"`) and reported defect 4 as its only error.
+    - **Build passed (8 Dec 16:28), sign passed (9 min, 217 key arguments, no APEX without a release key):**
+      platform signer = release, otacerts (system and recovery) = the release certificate only, user,
+      non-A/B, full recovery image with the installed `sdhci-msm.ko`. SystemUI recompiled (patch 0008 is in).
+    - **The update packaging step (`ota`) then found four more defects:**
+      5. `can't determine the cache partition size` then an assert in blockimgdiff: the release board file had
+         `BOARD_CACHEIMAGE_PARTITION_SIZE` empty. Real size 268435456 (256 MiB,
+         `firmware/raw-backup-20260914/partition-map.json`; adb on the user build cannot read partition
+         sizes). Setting it is not enough: the build writes `cache_size` to misc_info only when it builds a
+         cache image (`gsi_release.mk`: `PRODUCT_BUILD_CACHE_IMAGE := false`), so
+         `make-ota-from-signed.sh` reads the board value and adds it to the copy it packages (4ebb10e, c37055d).
+      6. VINTF check, kernel part: `No kernel entry found for kernel version 7.2`. With a kernel in the build
+         the target-files record its version and config. `PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS :=
+         false` in `release.mk` (4e92f01).
+      7. VINTF check, manifest part: `Device manifest does not specify Shipping FCM Version`. The built vendor
+         manifest has no `target-level`; assemble_vintf in this tree no longer derives it from
+         `PRODUCT_SHIPPING_API_LEVEL` (the comments in `BoardConfig.mk` and `lineage_gsi_a6l.mk` that say so
+         are out of date). The packaging step now passes `--skip_compatibility_check` (581967f). **Open:**
+         declaring a target-level (202604) is a compatibility decision that changes what the phone reports
+         and turns the HAL requirements of that level into build errors; not done, not assessed.
+      8. Our own last check never matched: a literal backspace byte stood where `\b` was meant in the
+         boot-path pattern of `make-ota-from-signed.sh` (since 20 Nov). Now an exact match of the quoted path.
+      A trial on a copy of the signed build then passed every check of the script (package 1,635 MiB:
+      system and vendor block data, our boot 903db5a0 body, recovery, `pre-device=a6l`, `post-sdk-level=37`).
+    - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
+      reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
+      fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
     - OTA is unchanged since 4 Dec: scripts written, `check` passed, nothing after it run, nothing verified on
       a phone. An OTA-capable system must be built with `A6L_RELEASE=1` (Updater address, gatekeeper, Lineage
       recovery, `/cache`); the 13 Oct system can never see a feed.
