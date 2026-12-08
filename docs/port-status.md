@@ -1518,6 +1518,36 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     - A fix is a change in system UI (frameworks/base), so a system image; not written. The shell cannot set
       `persist.debug.trace_layouts` on this build (SELinux), and system UI is not profileable: the view dumps
       were the way in. Scripts `t108-*.sh`; nothing left changed on the phone.
+    - **After the owner's unlock (8 Dec 12:41-12:46, `t108-after-unlock.sh`, `t108-shade-2.sh`,
+      `t108-shade-3.sh`): the misplaced guidelines are not a lock-screen state, they are there all the time.**
+      - Home screen: 0 system UI frames in 5 s; the loop stops with the lock screen.
+      - Shade pulled down (`cmd statusbar expand-notifications`, header state `QQS Header`): the date is still
+        0 px wide (left = right = 40) in ten dumps of ten and does not flip; `center_left` and `center_right`
+        are still both at x = -957. So the date is missing from the pulled-down shade on this build. With quick
+        settings fully open the date is 180 px wide (40-220): that constraint set does not tie it to the centre
+        guide.
+      - Frames with the shade down: about 470 in the first 10 s, then 0 (counted every 5 s for 40 s). Those
+        frames have `animation` callbacks and no `measure` / `layout` (3 s trace, `t108-trace-2.txt`): an
+        animation that ends, not the date loop. What animates for 10 s is not looked at.
+      - **Probable cause (source and library read, not yet shown on the phone):**
+        `ShadeHeaderController.updateConstraintsForInsets` computes the guide offset as
+        `(view.width - paddings - cutout width) / 2`. It runs from the inset listener, which is installed in
+        `onViewAttached`, and again only when the insets change, on a density or font-scale change, or on a
+        large-screen switch. If the first insets arrive before the header's first layout, `view.width` is 0
+        and the offset is (0 - 40 - 40 - 240) / 2 = -160. The layout library ignores a negative offset
+        (`Guideline.setGuideBegin` / `setGuideEnd` in constraintlayout-core 1.1.0-alpha05 only store values
+        above -1, checked with `javap`), so both guides are left with no position at all, and the date, tied
+        by `centerCutoutConstraints` to end at `center_left`, gets no room. The path taken is the centre one:
+        the barrier sits at 900, yet the date is not given the 147-900 span the no-cutout path would give.
+      - Not explained: why the text flips only before the first unlock (same 0 px afterwards, no flip), and
+        why other phones with a centre cutout would not show the same (nothing here says they do not).
+      - A test that would show it without a build: a density change and back (`wm density`), which re-runs
+        the computation with the header laid out; the guides should move to 420 / 660 and the date get its
+        width. Not done: it changes a display setting, to ask first.
+      - Fix to write (frameworks/base, next to patches 0003 / 0006 which already touch this area): recompute
+        the guides when the header's width changes, and do not apply the centre constraints while the width
+        is 0. With the guides right the date has 147-420 to live in, the long date fits, and the flip cannot
+        start in either state.
   - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
     long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
     sessions end.
