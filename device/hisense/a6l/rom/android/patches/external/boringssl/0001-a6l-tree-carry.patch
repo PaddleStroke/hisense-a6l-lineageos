@@ -1,0 +1,12 @@
+diff --git a/Android.bp b/Android.bp
+index 2f7a86c..8f2a8ba 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -350,6 +350,7 @@ cc_library {
+ cc_library_static {
+     name: "libcrypto_static",
+     visibility: [
++        "//device/hisense/a6l", // RAM-only bring-up SHA-256 checks.
+         "//art/dex2oat",
+         "//art/tools/hiddenapi",
+         "//bootable/recovery/updater",

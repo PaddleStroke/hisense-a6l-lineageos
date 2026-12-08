@@ -1,0 +1,100 @@
+diff --git a/hwc3/CommandResultWriter.h b/hwc3/CommandResultWriter.h
+index 43999c4..cb7080d 100644
+--- a/hwc3/CommandResultWriter.h
++++ b/hwc3/CommandResultWriter.h
+@@ -33,6 +33,7 @@ enum class Error;
+ struct DisplayChanges {
+   std::optional<ChangedCompositionTypes> composition_changes;
+   std::optional<DisplayRequest> display_request_changes;
++  std::optional<ClientTargetPropertyWithBrightness> client_target_property;
+ 
+   void AddLayerCompositionChange(int64_t display_handle, int64_t layer_id,
+                                  Composition layer_composition) {
+@@ -53,12 +54,13 @@ struct DisplayChanges {
+ 
+   bool HasAnyChanges() const {
+     return composition_changes.has_value() ||
+-           display_request_changes.has_value();
++           display_request_changes.has_value() || client_target_property.has_value();
+   }
+ 
+   void Reset() {
+     composition_changes.reset();
+     display_request_changes.reset();
++    client_target_property.reset();
+   }
+ };
+ 
+@@ -125,6 +127,9 @@ class CommandResultWriter {
+     if (changes.display_request_changes) {
+       results_->emplace_back(*changes.display_request_changes);
+     }
++    if (changes.client_target_property) {
++      results_->emplace_back(*changes.client_target_property);
++    }
+   }
+ 
+   void AddPresentOrValidateResult(int64_t display_handle,
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index 0e5d7d9..7127372 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "ComposerClient.h"
+ 
++#include <drm_fourcc.h>
+ #include <cinttypes>
+ #include <cmath>
+ #include <memory>
+@@ -465,8 +466,18 @@ static auto GetBufferCache(HwcDisplay* parent, HwcLayer& layer)
+   auto frontend_private_data = layer.GetFrontendPrivateData();
+   if (!frontend_private_data) {
+     frontend_private_data = std::make_shared<GrallocBufferCache>(
+-        [parent](auto& bi)
++        [parent, client_target = (&layer == &parent->GetClientLayer())](auto& bi)
+             -> std::shared_ptr<::android::drm_hwcomposer::DrmFbIdHandle> {
++          // simpleDRM exposes an opaque primary plane. A fully composed BGRA
++          // client target has the same color-byte layout as XRGB scanout.
++          // Adapt only this private cached view, never application metadata
++          // or individual device-composed layers.
++          if (client_target && !parent->IsInHeadlessMode() &&
++              parent->GetPipe().device->GetName() == "simpledrm" &&
++              bi.format == DRM_FORMAT_ARGB8888) {
++            bi.format = DRM_FORMAT_XRGB8888;
++            bi.blend_mode = BufferBlendMode::kNone;
++          }
+           return ImportFb(parent, bi);
+         });
+     layer.SetFrontendPrivateData(frontend_private_data);
+@@ -796,6 +807,19 @@ void ComposerClient::ExecuteDisplayCommand(const DisplayCommand& command) {
+                                         static_cast<Composition>(
+                                             composition_type));
+     }
++    // SurfaceFlinger otherwise keeps its default RGBA client target, which
++    // simpleDRM cannot scan out. Negotiate BGRA through the standard HWC result;
++    // the existing client-target-only ARGB->XRGB view preserves its color bytes.
++    if (!display->IsInHeadlessMode() &&
++        display->GetPipe().device->GetName() == "simpledrm") {
++      ClientTargetPropertyWithBrightness target{};
++      target.display = display_handle;
++      target.clientTargetProperty.pixelFormat = common::PixelFormat::BGRA_8888;
++      target.clientTargetProperty.dataspace = common::Dataspace::SRGB;
++      target.brightness = 1.0F;
++      target.dimmingStage = DimmingStage::LINEAR;
++      changes.client_target_property = target;
++    }
+     cmd_result_writer_->AddChanges(changes);
+     auto hwc3_display = DrmHwcThree::GetHwc3Display(*display);
+     hwc_->ClearMustValidateDisplay(display_handle);
+@@ -1725,6 +1749,10 @@ void ComposerClient::ExecuteSetDisplayClientTarget(
+       .colorspace = AidlToColorspace(command.dataspace),
+       .transfer_func = AidlToTransferFunc(command.dataspace),
+   };
++  if (!display->IsInHeadlessMode() &&
++      display->GetPipe().device->GetName() == "simpledrm") {
++    properties.blend_mode = BufferBlendMode::kNone;
++  }
+   client_layer.SetLayerProperties(properties);
+ }
+ 

@@ -1,5 +1,5 @@
---- a/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.cpp
-+++ b/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.cpp
+--- a/media/codec2/components/avc/C2SoftAvcEnc.cpp
++++ b/media/codec2/components/avc/C2SoftAvcEnc.cpp
 @@ -21,6 +21,8 @@
  #include <utils/misc.h>
  
@@ -151,8 +151,8 @@
  }
  
  c2_status_t C2SoftAvcEnc::drainInternal(
---- a/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.h
-+++ b/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.h
+--- a/media/codec2/components/avc/C2SoftAvcEnc.h
++++ b/media/codec2/components/avc/C2SoftAvcEnc.h
 @@ -153,6 +153,8 @@
  
      std::shared_ptr<IntfImpl> mIntf;
@@ -163,7 +163,7 @@
  
      nsecs_t mTimeStart = 0;   // Time at the start of decode()
 --- /dev/null
-+++ b/frameworks/av/media/codec2/components/avc/A6lAvcProfile.h
++++ b/media/codec2/components/avc/A6lAvcProfile.h
 @@ -0,0 +1,87 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once

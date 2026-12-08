@@ -51,7 +51,7 @@ for m in $(c $H/Android.bp | grep -o 'manifest: "[^"]*"\|main: "[^"]*"' | sed 's
   exp "Android.bp path $m" "$([ -e $H/$m ] && echo y)" y; done
 exp "updater placeholder only for non-release" "$(c $H/android.mk | sed -n '/^ifneq ($(A6L_RELEASE),1)/,/^endif/p' | grep -c 'lineage.updater.uri=.*/unpublished/{device}.json')" 1
 exp "release URI unchanged" "$(c $A/rom/release/release.mk | grep -c 'lineage.updater.uri=https://raw.githubusercontent.com/PaddleStroke/hisense-a6l-lineageos/main/updater/{device}.json')" 1
-exp "pipeline applies rom/android/patches" "$(c $A/../../../tools/rom-v2-pipeline.sh | grep -c 'rom/android/patches/$P4')" 1
+exp "pipeline applies rom/android/patches" "$(c $A/../../../tools/rom-v2-pipeline.sh | grep -c 'rom/android/patches/$PRJ"')" 1
 exp "gapps knob" "$(c $A/rom/rom.mk | grep -c '^ifneq ($(A6L_NO_GAPPS),1)')" 1
 
 # ---- 5. APN fix-up (host)

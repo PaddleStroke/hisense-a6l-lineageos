@@ -1,5 +1,5 @@
---- a/external/tinyalsa_new/src/pcm.c
-+++ b/external/tinyalsa_new/src/pcm.c
+--- a/src/pcm.c
++++ b/src/pcm.c
 @@ -431,6 +431,7 @@
   * */
  int pcm_set_config(struct pcm *pcm, const struct pcm_config *config)

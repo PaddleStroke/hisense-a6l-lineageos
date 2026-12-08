@@ -98,11 +98,8 @@ if [[ $PH == *" prep "* ]]; then
     python3 $R/tools/release/a6l_selinux_prep.py services $T --aosp $L/system/sepolicy --prep --lineage $L/device/lineage/sepolicy/common/vendor | tail -1 || fail "selinux services"
   fi
   [ -f $T/eink/proprietary/lib64/libtcon_eink.so ] && [ -f $T/eink/proprietary/etc/epd-nor.bin ] || fail "eink blobs missing"
-  echo "== $(date) prep: composer patches (eink3 0001 lease, dualux 0002 lcd-blank hold)"
-  bash $T/eink/patches/apply-patches.sh $L || fail "eink 0001"
-  P2=$(ls $T/eink/switcher/patches/external/drm_hwcomposer/0002-*.patch)
-  ( cd $L/external/drm_hwcomposer && if git -c safe.directory='*' apply --reverse --check $P2 2>/dev/null; then echo "already applied: 0002"; else git -c safe.directory='*' apply --check $P2 && git -c safe.directory='*' apply $P2 && echo "applied: 0002"; fi ) || fail "dualux 0002"
-  ( cd $L/external/drm_hwcomposer && git -c safe.directory='*' diff --stat | tail -1 )
+  # 8 Dec 2026: the composer patches (eink3 0001 lease, dualux 0002 lcd-blank hold, rom/android 0003..) are ONE series
+  # on the same files; they are applied below with every other patched project, by the whole-series script.
   # merge3 (r3): audio HAL (hardware/interfaces StreamPrimary) opens capture on pcm ro.vendor.a6l.audio.capture_pcm (MultiMedia2)
   SERIES=$T/audio/patches/apply-hal-patches.sh
   bash "$SERIES" "$L" || fail "audio patch series"
@@ -110,9 +107,17 @@ if [[ $PH == *" prep "* ]]; then
     fail "Venus patch series"
   # overlays-carrier-updater (29 Sep 2026): Lineage tree patches of the android-side config, rom/android/patches/<project>/*.patch
   # (project = path in the tree, e.g. vendor/apn: Orange France APN IPv4v6). Idempotent like the audio patches.
-  for P4 in $(cd $D/rom/android/patches 2>/dev/null && find . -name '*.patch' | sort); do PRJ=$(dirname ${P4#./})
+  # 8 Dec 2026: one whole-series run per project instead of one reverse-check per patch: a later patch that rewrites
+  # lines of an earlier one made the per-patch test fail on a tree that held the whole series (Aperture, Settings).
+  # Patch paths are relative to the project. Tree changes in files no patch names are not looked at.
+  for PRJ in $(cd $D/rom/android/patches 2>/dev/null && find . -name '*.patch' | sed 's|^\./||; s|/[^/]*$||' | sort -u); do
     [ "$PRJ" != external/v4l2_codec2 ] || continue
-    ( cd $L/$PRJ && tr -d '\r' < $D/rom/android/patches/$P4 > /tmp/a6l-android.patch && if git -c safe.directory='*' apply --reverse --check /tmp/a6l-android.patch 2>/dev/null; then echo "already applied: $PRJ/$(basename $P4)"; else git -c safe.directory='*' apply --check /tmp/a6l-android.patch && git -c safe.directory='*' apply /tmp/a6l-android.patch && echo "applied: $PRJ/$(basename $P4)"; fi ) || fail "android patch $P4"; done
+    PD=(); [ "$PRJ" != external/drm_hwcomposer ] ||
+      PD=(--patch-dir="$D/eink/patches/external/drm_hwcomposer" --patch-dir="$D/eink/switcher/patches/external/drm_hwcomposer")
+    echo "== $(date) prep: patches $PRJ"
+    bash "$SERIES" "$L" --project="$PRJ" "${PD[@]}" --patch-dir="$D/rom/android/patches/$PRJ" || fail "android patches $PRJ"; done
+  grep -q LeaseServer.cpp $L/external/drm_hwcomposer/Android.bp || fail "composer lease patch missing"
+  ( cd $L/external/drm_hwcomposer && git -c safe.directory='*' diff --stat | tail -1 )
   echo "== $(date) prep: vendor/gapps"
   [ -d $W/src/vendor_gapps/arm64 ] || [ -d $L/vendor/gapps/arm64 ] || fail "MindTheGapps clone missing"
   # soong's finder does not follow directory symlinks: the clone must live INSIDE the tree (moved once, same filesystem)

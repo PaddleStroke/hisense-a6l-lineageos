@@ -1,5 +1,5 @@
---- a/frameworks/av/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
-+++ b/frameworks/av/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
+--- a/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
++++ b/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
 @@ -35,6 +35,7 @@
  #include <C2Debug.h>
  
@@ -21,7 +21,7 @@
  #define CLIP3(min,v,max) (((v) < (min)) ? (min) : (((max) > (v)) ? (v) : (max)))
      for (size_t y = 0; y < src.crop().height; ++y) {
 --- /dev/null
-+++ b/frameworks/av/media/codec2/sfplugin/utils/A6lRgbToI420.h
++++ b/media/codec2/sfplugin/utils/A6lRgbToI420.h
 @@ -0,0 +1,126 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once

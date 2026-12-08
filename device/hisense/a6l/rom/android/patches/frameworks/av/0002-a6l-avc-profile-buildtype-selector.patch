@@ -1,5 +1,5 @@
---- a/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.cpp
-+++ b/frameworks/av/media/codec2/components/avc/C2SoftAvcEnc.cpp
+--- a/media/codec2/components/avc/C2SoftAvcEnc.cpp
++++ b/media/codec2/components/avc/C2SoftAvcEnc.cpp
 @@ -47,11 +47,11 @@
  
  static int64_t a6lProfileClock() { return systemTime(SYSTEM_TIME_MONOTONIC); }
@@ -15,8 +15,8 @@
  }
  static void a6lProfileLog(const A6lAvcProfileRecord &r) {
      ALOGI("A6L_AVC_STAGE frame=%" PRIu64 " pts_us=%" PRId64
---- a/frameworks/av/media/codec2/components/avc/A6lAvcProfile.h
-+++ b/frameworks/av/media/codec2/components/avc/A6lAvcProfile.h
+--- a/media/codec2/components/avc/A6lAvcProfile.h
++++ b/media/codec2/components/avc/A6lAvcProfile.h
 @@ -28,8 +28,9 @@
  public:
      using Clock = int64_t (*)();
