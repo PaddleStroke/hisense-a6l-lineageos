@@ -81,6 +81,16 @@ assert b[n:] == bytes(len(b) - n) and n < 67108864 * 0.99, 'boot body too large 
 open(sys.argv[2], 'wb').write(b[:n]); print('boot body', n, 'of', len(b), 'bytes')
 PY
 cp "$W/boot-body.img" "$W/add/BOOTABLE_IMAGES/boot.img"; cp "$W/boot-body.img" "$W/add/IMAGES/boot.img"
+#    cache_size (8 Dec 2026): a non-A/B block OTA needs it (non_ab_ota.py: "can't determine the cache partition size",
+#    then an assert in blockimgdiff). The build writes it to misc_info only when it also builds a cache image, which the
+#    GSI product switches off (gsi_release.mk: PRODUCT_BUILD_CACHE_IMAGE := false). So it is added to the copy here, from
+#    the one place the size is recorded: BOARD_CACHEIMAGE_PARTITION_SIZE in rom/release/BoardConfig-release.mk.
+if ! grep -q '^cache_size=' <<< "$misc"; then
+  CS=$(tr -d '\r' < "$(dirname "$0")/../../device/hisense/a6l/rom/release/BoardConfig-release.mk" | sed -n 's/^BOARD_CACHEIMAGE_PARTITION_SIZE := \([0-9][0-9]*\)$/\1/p' | tail -1)
+  [ -n "$CS" ] || fail "no BOARD_CACHEIMAGE_PARTITION_SIZE in rom/release/BoardConfig-release.mk (cache partition size)"
+  mkdir -p "$W/add/META"; { printf '%s\n' "$misc"; echo "cache_size=$CS"; } > "$W/add/META/misc_info.txt"
+  echo "misc_info: cache_size=$CS added to the copy"
+fi
 python3 -I - "$W/tf.zip" "$W/add" <<'PY'
 import os, shutil, sys, zipfile
 src, add = sys.argv[1], sys.argv[2]

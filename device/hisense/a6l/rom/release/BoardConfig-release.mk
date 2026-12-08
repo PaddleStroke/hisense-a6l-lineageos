@@ -34,7 +34,8 @@ BOARD_RECOVERYIMAGE_PARTITION_SIZE := 67108864
 BOARD_DTBOIMG_PARTITION_SIZE := 8388608
 # The real cache partition (256 MiB, firmware/raw-backup-20260914/partition-map.json). The inherited GSI value is 16 MiB and
 # an empty one stops ota_from_target_files ("can't determine the cache partition size", assert in blockimgdiff, 8 Dec 2026).
-# No cache image is built either way (gsi_release.mk: PRODUCT_BUILD_CACHE_IMAGE := false); this only writes cache_size.
+# No cache image is built (gsi_release.mk: PRODUCT_BUILD_CACHE_IMAGE := false), so the build does not write cache_size to
+# misc_info either: tools/release/make-ota-from-signed.sh reads this line and adds it to the copy it packages.
 BOARD_CACHEIMAGE_PARTITION_SIZE := 268435456
 
 # --- recovery: full Lineage recovery in the recovery partition (replaces the V74 diagnostic recovery when installed!)
