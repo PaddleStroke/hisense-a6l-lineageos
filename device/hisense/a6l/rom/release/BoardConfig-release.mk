@@ -14,6 +14,10 @@
 # RECOVERY image uses it. The build-made boot.img (generic ramdisk without sdhci-msm) is never shipped: the OTA and the
 # images carry the A6L boot (tools/Prepare-RomV2Boot.py / boot 903db5a0), injected by tools/release/make-ota-from-signed.sh.
 TARGET_NO_KERNEL := false
+# The GSI product we inherit (lineage_gsi_arm64.mk) sets TARGET_NO_KERNEL_OVERRIDE := true, which switches off
+# vendor/lineage/build/tasks/kernel.mk, the only place with the rule that copies TARGET_PREBUILT_KERNEL to
+# $(PRODUCT_OUT)/kernel. Without it: "kernel, needed by recovery.img, missing and no known rule" (8 Dec 2026).
+TARGET_NO_KERNEL_OVERRIDE := false
 TARGET_PREBUILT_KERNEL := device/hisense/a6l/rom/release/prebuilt/Image.gz-dtb
 TARGET_FORCE_PREBUILT_KERNEL := true
 BOARD_BOOT_HEADER_VERSION := 1
