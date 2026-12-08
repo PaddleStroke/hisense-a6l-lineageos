@@ -1664,6 +1664,18 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
          boot-path pattern of `make-ota-from-signed.sh` (since 20 Nov). Now an exact match of the quoted path.
       A trial on a copy of the signed build then passed every check of the script (package 1,635 MiB:
       system and vendor block data, our boot 903db5a0 body, recovery, `pre-device=a6l`, `post-sdk-level=37`).
+    - **Release `rel1` complete (8 Dec 17:32): prep, build, sign, ota, images all PASS in one run** (12 min:
+      build 3, sign 6, ota 2). Version `24.0-20261208-UNOFFICIAL-gsi_a6l`, user, release-keys,
+      `ro.build.date.utc=1796746907`. In `/home/a6l/release-build/rel1` (7.9 GiB):
+      - `ota/lineage-24.0-20261208-UNOFFICIAL-gsi_a6l-signed.zip` 1,714,800,866 bytes, sha256 `c79252f1…`,
+        with `ota/a6l.json` (feed entry) and `ota/recovery.img`;
+      - `images/`: `boot.img` 903db5a0 (the boot on the spare since 27 Nov), `dtbo.img` 69251122,
+        `recovery.img` 16814dc1, `system.erofs` 2cad8b1b, `vendor.erofs` af1b1cd9.
+      Receipts in `firmware/extracted/release-rel1/`. **Nothing of it has run on a phone**: not the system
+      (patch 0008, adb off by default), not the vendor's 20 Nov fixes, not the recovery, not an update.
+      Disk after the chain: C: 98 GiB free, vhdx 890 GiB (unchanged all day), 289 GiB free inside WSL. Six
+      sleep-wake test kits that v35 superseded were removed from `rom-v2` (test, v3, v9, v15, v34 and its
+      revert; 2.3 GiB); v35 and its revert stay.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
