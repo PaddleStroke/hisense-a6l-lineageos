@@ -32,7 +32,10 @@ BOARD_KERNEL_CMDLINE := console=ttyMSM0,115200n8 earlycon=a6lfb keep_bootcon and
 BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864
 BOARD_RECOVERYIMAGE_PARTITION_SIZE := 67108864
 BOARD_DTBOIMG_PARTITION_SIZE := 8388608
-BOARD_CACHEIMAGE_PARTITION_SIZE :=
+# The real cache partition (256 MiB, firmware/raw-backup-20260914/partition-map.json). The inherited GSI value is 16 MiB and
+# an empty one stops ota_from_target_files ("can't determine the cache partition size", assert in blockimgdiff, 8 Dec 2026).
+# No cache image is built either way (gsi_release.mk: PRODUCT_BUILD_CACHE_IMAGE := false); this only writes cache_size.
+BOARD_CACHEIMAGE_PARTITION_SIZE := 268435456
 
 # --- recovery: full Lineage recovery in the recovery partition (replaces the V74 diagnostic recovery when installed!)
 TARGET_NO_RECOVERY := false
