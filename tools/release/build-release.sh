@@ -10,14 +10,15 @@
 #     check   preconditions only, writes NOTHING: keys present, installed kernel inputs, disk + C:/vhdx headroom, no build
 #     prep    tools/rom-v2-pipeline.sh <tag> prep (sync, stage installed modules, DT, release prebuilts, SELinux prep)
 #     build   tools/rom-v2-pipeline.sh <tag> build (user, OUT_DIR=out-user: m systemimage vendorimage target-files-package
-#             otatools), then checks the unsigned target-files for a non-A/B release                    (~1-7 h, see docs)
+#             otatools), then checks the unsigned target-files for a non-A/B release. Incremental when OUT_DIR already
+#             holds a build (only what changed is rebuilt); about 6 h into an empty OUT_DIR. Stops if C: runs low.
 #     sign    sign_target_files_apks with the release keys (as build-user.sh) + the Lineage extra recovery key mapped to
 #             releasekey; check_target_files_signatures; release-keys/user; otacerts = release certificate only
 #     ota     tools/release/make-ota-from-signed.sh with the boot image 903db5a0 (proven on the spare, 27 Nov - 4 Dec)
 #     images  fastboot-ready boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS
 #     all     = check prep build sign ota images
 #   e.g.  wsl -u a6l -e env A6L_TAG=rel1 bash /mnt/c/Users/Pierre/Desktop/A6L/tools/release/build-release.sh check
-# Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE.
+# Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_C_FLOOR_GIB (default 20), A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE.
 # It never prints, copies or hashes private key material (it only tests that the key files exist).
 set -euo pipefail
 
@@ -49,7 +50,25 @@ log() { echo "[$(date -u +%FT%TZ)] $*"; }
 usage() { sed -n '2,22p' "$0"; exit 2; }
 
 # ---- shared guards (as build-user.sh) -----------------------------------------------------------------------------
-need_gib() { case $1 in build) echo "${A6L_MIN_FREE_GIB:-185}";; sign) echo 40;; ota) echo 15;; images) echo 10;; prep) echo 10;; *) echo 0;; esac; }
+# build: 185 GiB is a build into an EMPTY OUT_DIR (measured 12 Oct). When OUT_DIR already holds a complete build the
+# build is incremental: at most the product folder is re-created (13 GiB on 8 Dec) plus the modules whose sources
+# changed, so 30 GiB. A complete build = a ninja log of that size (a full build is about 225k actions).
+out_is_complete() { [ -f "$O/.ninja_log" ] && [ "$(wc -l < "$O/.ninja_log")" -ge 100000 ] && [ -d "$O/soong/.intermediates" ]; }
+need_gib() { case $1 in build) if [ -n "${A6L_MIN_FREE_GIB:-}" ]; then echo "$A6L_MIN_FREE_GIB"; elif out_is_complete; then echo 30; else echo 185; fi;;
+  sign) echo 40;; ota) echo 15;; images) echo 10;; prep) echo 10;; *) echo 0;; esac; }
+# While a long phase runs: stop it if C: runs low, whatever the estimate above said. The vhdx grows on C:, and a full C:
+# under a running WSL is how its filesystem gets corrupted. The job must be a session leader (setsid): the whole group
+# is stopped. A stopped build loses nothing: the next run resumes where ninja was.
+c_floor_watch() {   # c_floor_watch <pid>
+  local pid=$1 floor=${A6L_C_FLOOR_GIB:-20} cfree
+  [ -d /mnt/c ] || return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    cfree=$(( $(df -B1 --output=avail /mnt/c | tail -1) / GIB ))
+    if [ "$cfree" -lt "$floor" ]; then
+      echo "C: has ${cfree} GiB free, below the ${floor} GiB floor (A6L_C_FLOOR_GIB)" > "$W/c-floor-stop"
+      kill -TERM -- "-$pid" 2>/dev/null; sleep 20; kill -KILL -- "-$pid" 2>/dev/null; return 0; fi
+    sleep 20; done
+}
 check_disk() {
   local need avail cfree vsz head grow
   need=$(need_gib "$1"); avail=$(( $(df -B1 --output=avail "$L" | tail -1) / GIB ))
@@ -143,8 +162,12 @@ phase_build() {
   as_user a6l build; no_build_running; check_disk build; mkdir -p "$W" "$RD"
   local t0; t0=$(date +%s)
   log "build: OUT_DIR=$OUTREL user, pipeline build (log $W/build.log)"
-  ( release_env; bash "$R/tools/rom-v2-pipeline.sh" "$TAG" build ) > "$W/build.log" 2>&1 || {
-    tail -40 "$W/build.log"; cp "$W/build.log" "$RD/build-failed.log"; die "build failed ($W/build.log)"; }
+  rm -f "$W/c-floor-stop"
+  ( release_env; exec setsid bash "$R/tools/rom-v2-pipeline.sh" "$TAG" build ) > "$W/build.log" 2>&1 &
+  local job=$! wd rc=0; c_floor_watch $job & wd=$!
+  wait $job || rc=$?; kill $wd 2>/dev/null || true
+  [ ! -e "$W/c-floor-stop" ] || die "build stopped, nothing lost: $(cat "$W/c-floor-stop")"
+  [ $rc = 0 ] || { tail -40 "$W/build.log"; cp "$W/build.log" "$RD/build-failed.log"; die "build failed ($W/build.log)"; }
   grep -q BUILD_DONE "$W/build.log" || die "pipeline build did not finish"
   local tf; tf=$(ls -t "$P"/obj/PACKAGING/target_files_intermediates/lineage_gsi_a6l-target_files*.zip 2>/dev/null | head -1 || true)
   [ -n "$tf" ] && [ -s "$tf" ] || die "no target-files zip under $P/obj/PACKAGING/target_files_intermediates"
