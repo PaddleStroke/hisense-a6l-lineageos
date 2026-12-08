@@ -1,0 +1,55 @@
+--- a/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt
+@@ -170,6 +170,17 @@
+     private var roundedCorners = 0
+     private var cutout: DisplayCutout? = null
+     private var lastInsets: WindowInsets? = null
++
++    // A6L: the centre-cutout guides are placed from the header's width (updateConstraintsForInsets). The
++    // insets can arrive before the first layout, when the width is still 0, and nothing recomputed the
++    // guides afterwards: the date then got no room (missing from the shade, and a relayout loop on the
++    // lock screen). Recompute whenever the width changes.
++    private val headerWidthListener =
++        View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
++            if (right - left != oldRight - oldLeft) {
++                header.post { lastInsets?.let { updateConstraintsForInsets(header, it) } }
++            }
++        }
+     private var nextAlarmIntent: PendingIntent? = null
+ 
+     private val showBatteryEstimate = MutableStateFlow(false)
+@@ -421,6 +432,7 @@
+         updateCarrierGroupPadding()
+ 
+         header.setOnApplyWindowInsetsListener(insetListener)
++        header.addOnLayoutChangeListener(headerWidthListener)
+ 
+         clock.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+             val newPivot = if (v.isLayoutRtl) v.width.toFloat() else 0f
+@@ -440,6 +452,7 @@
+     }
+ 
+     override fun onViewDetached() {
++        header.removeOnLayoutChangeListener(headerWidthListener)
+         clock.setOnClickListener(null)
+         privacyIconsController.chipVisibilityListener = null
+         dumpManager.unregisterDumpable(this::class.java.simpleName)
+@@ -535,13 +548,16 @@
+ 
+         if (cutout != null) {
+             val topCutout = cutout.boundingRectTop
+-            if (topCutout.isEmpty || hasCornerCutout) {
++            // A6L: negative before the header has a width; a guideline ignores a negative offset.
++            val centerOffset =
++                (view.width - view.paddingLeft - view.paddingRight - topCutout.width()) / 2
++            if (topCutout.isEmpty || hasCornerCutout || centerOffset < 0) {
+                 changes += combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
+             } else {
+                 changes +=
+                     combinedShadeHeadersConstraintManager.centerCutoutConstraints(
+                         view.isLayoutRtl,
+-                        (view.width - view.paddingLeft - view.paddingRight - topCutout.width()) / 2,
++                        centerOffset,
+                     )
+             }
+         } else {

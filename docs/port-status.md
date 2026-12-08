@@ -1553,10 +1553,14 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         change asks for a layout, so the loop feeds itself on the lock screen (shade "expanded") and stops for
         good, stuck on the empty text, once a measure happens with nothing expanded (home screen). Fits what
         was seen; not traced.
-      - Fix to write (frameworks/base, next to patches 0003 / 0006 which already touch this area): recompute
-        the guides when the header's width changes, and do not apply the centre constraints while the width
-        is 0. With the guides right the date has 147-420 to live in, the long date fits, and the flip cannot
-        start in either state.
+      - **Fix written, not compiled, not flashed:**
+        `rom/android/patches/frameworks/base/0008-a6l-shade-header-guides-at-real-width.patch`
+        (`ShadeHeaderController.kt`, 19 lines added, 3 removed; in the Lineage tree too, all eight
+        frameworks/base patches pass the pipeline's applied-check). It recomputes the guides whenever the
+        header's width changes (layout listener, posted), and uses the no-cutout constraints while the offset
+        is negative. With the guides right the date has 145-419 to live in, the long date fits, and the flip
+        cannot start in either state. To check after a flash: before the first unlock, 0 frames on the lock
+        screen and guides at 419 / 661; date visible in the pulled-down shade. It needs a system image.
   - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
     long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
     sessions end.
