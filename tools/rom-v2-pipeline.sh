@@ -41,6 +41,8 @@ case "$A6L_INSTALLED_KERNEL_VARIANT" in ""|mpm) ;; *) fail "A6L_INSTALLED_KERNEL
 android_out=${OUT_DIR:-${OUT_DIR_COMMON_BASE:+$OUT_DIR_COMMON_BASE/${L##*/}}}
 android_out=${android_out:-out}
 [[ "$android_out" = /* ]] || android_out=$L/$android_out
+# The build itself gets OUT_DIR relative to the tree when it is inside it (as every build since September): ninja and soong
+# name outputs by that path, so an absolute one would rebuild everything and soong's test_package rejects it.
 export A6L_PRODUCT_OUT=$android_out/target/product/a6l
 for f in stage-rom-v2-prebuilts.sh build-rom-v2-dt.sh Prepare-RomV2Boot.py Test-RomV2Abl.py Prepare-RomV2Stage.py Test-RomV1Qemu.py Test-RomV1Flash.py; do tr -d '\r' < $R/tools/$f > $W/$f; done
 if [[ $PH == *" prep "* ]]; then
@@ -141,7 +143,7 @@ if [[ $PH == *" build "* ]]; then
   case "$TARGETS" in "systemimage vendorimage"|systemimage|vendorimage) ;; *) fail "A6L_BUILD_TARGETS must be systemimage, vendorimage, or systemimage vendorimage";; esac
   if [ "${A6L_RELEASE:-0}" = 1 ]; then VARIANT=${A6L_VARIANT:-user}; TARGETS="systemimage vendorimage target-files-package otatools"; fi
   echo "lunch variant=$VARIANT targets=$TARGETS A6L_RELEASE=${A6L_RELEASE:-0} A6L_SEPOLICY_ROM=${A6L_SEPOLICY_ROM:-0} A6L_SELINUX_PREP=${A6L_SELINUX_PREP:-0}"
-  ( cd $L && export OUT_DIR="$android_out" A6L_SOONG_GOMEMLIMIT=36GiB NINJA_HIGHMEM_NUM_JOBS=${A6L_HIGHMEM:-2} SOONG_NINJA=${A6L_NINJA:-ninja} && source build/envsetup.sh > /dev/null && source vendor/lineage/vars/aosp_target_release && lunch lineage_gsi_a6l "$aosp_target_release" $VARIANT > /dev/null 2>&1 && m -j${A6L_J:-12} $TARGETS ) > $W/build-$TAG.log 2>&1 || { grep -E "error:|FAILED:|ninja: build stopped|neverallow|ERROR" $W/build-$TAG.log | head -40; fail build; }
+  ( cd $L && export OUT_DIR="${android_out#$L/}" A6L_SOONG_GOMEMLIMIT=36GiB NINJA_HIGHMEM_NUM_JOBS=${A6L_HIGHMEM:-2} SOONG_NINJA=${A6L_NINJA:-ninja} && source build/envsetup.sh > /dev/null && source vendor/lineage/vars/aosp_target_release && lunch lineage_gsi_a6l "$aosp_target_release" $VARIANT > /dev/null 2>&1 && m -j${A6L_J:-12} $TARGETS ) > $W/build-$TAG.log 2>&1 || { grep -E "error:|FAILED:|ninja: build stopped|neverallow|ERROR" $W/build-$TAG.log | head -40; fail build; }
   tail -2 $W/build-$TAG.log; ls -la "$A6L_PRODUCT_OUT"/*.img
   if [[ " $TARGETS " == *" systemimage "* && " $TARGETS " == *" vendorimage "* ]]; then
     ko=$A6L_PRODUCT_OUT/vendor/lib/modules/qcom_smbx.ko
