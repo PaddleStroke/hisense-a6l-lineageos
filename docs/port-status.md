@@ -1541,9 +1541,18 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         the barrier sits at 900, yet the date is not given the 147-900 span the no-cutout path would give.
       - Not explained: why the text flips only before the first unlock (same 0 px afterwards, no flip), and
         why other phones with a centre cutout would not show the same (nothing here says they do not).
-      - A test that would show it without a build: a density change and back (`wm density`), which re-runs
-        the computation with the header laid out; the guides should move to 420 / 660 and the date get its
-        width. Not done: it changes a display setting, to ask first.
+      - **Shown on the phone (8 Dec, with the owner's yes, `t108-density.sh`, `t108-density-2.sh`):** density
+        400 -> 420 for 4 s and back (`wm density`, restored and checked; system UI pid unchanged, no keyguard),
+        which re-runs the computation with the header laid out. The guides moved from -957 to 419 and 661. The
+        date was then placed after the clock (155) but still empty: its controller was stuck on the empty
+        pattern and nothing re-measured it. After one full opening of quick settings (where the controller
+        always re-picks) the date stays 180 px wide next to the clock (145-325) with the shade down, in five
+        dumps of five. So the guide offset computed at width 0 is the cause. This holds until system UI next
+        starts; the build is unchanged.
+      - The flip before the first unlock, read again with this: the date is re-measured only when its own text
+        change asks for a layout, so the loop feeds itself on the lock screen (shade "expanded") and stops for
+        good, stuck on the empty text, once a measure happens with nothing expanded (home screen). Fits what
+        was seen; not traced.
       - Fix to write (frameworks/base, next to patches 0003 / 0006 which already touch this area): recompute
         the guides when the header's width changes, and do not apply the centre constraints while the width
         is 0. With the guides right the date has 147-420 to live in, the long date fits, and the flip cannot
