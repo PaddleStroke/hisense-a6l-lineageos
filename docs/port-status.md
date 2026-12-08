@@ -1487,6 +1487,37 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     - Seen in passing: with the surface gone the service's `VideoFramePoolF` thread retries about 70 times a
       second (upstream retry delay capped at 16 ms) for as long as the gallery holds the decoder: 1.6 s of CPU
       in 7 minutes, small. Battery 84 % at 10:52, 30.3 °C.
+  - **The lock screen redraw before the first unlock: found (t108, 8 Dec 10:56-11:15, spare restarted with the
+    owner's yes, left locked). It is the date of the quick-settings header, which is not even visible there.**
+    - Reproduced at once after the restart: 296 frames in 5 s, user `RUNNING_LOCKED`.
+    - Trace (`atrace gfx view wm input`, 4 s, `t108-trace-1.txt`): 230 frames, all in the `NotificationShade`
+      window; each frame of system UI's main thread is `traversal` = `measure` (11 ms) + `layout` + draw of the
+      full window (damage 0,0-1080,2340), with no `animation` or `input` callback; the next frame is scheduled
+      0.1-5 ms after the previous one ends, outside `doFrame`. So a posted callback asks for a layout after
+      every frame.
+    - Not the notification on the lock screen ("Discover Trust"): snoozed for 45 s (row gone), still 58
+      frames/s. Not the clock nor the "Unlock for all features and data" text: system UI's own log buffers
+      show both handled once a minute.
+    - **The view:** three, then twelve view-hierarchy dumps (`cmd window dump-visible-window-views`, decoded
+      by `t108-views-decode.py`): the only view that changes is `id/date`, a `VariableDateView` in the shade
+      header (`split_shade_status_bar`, INVISIBLE, alpha 0 on the lock screen). Its measured width alternates
+      0 / 180 px and its text layout is thrown away in every second dump, while it is laid out 0 px wide
+      (left = right = 40).
+    - **The mechanism (source read, `VariableDateViewController`):** the date picks a long pattern, a short
+      one or an empty text from the width it is measured with, and posts the text change. Laid out at 0 px it
+      switches to the empty text; with the empty text the next wrap-content measure offers the whole row, and
+      the clause `lastWidth == 0 && shadeInteractor.isAnyExpanded` (true on the lock screen) lets that
+      measure choose the long pattern again; the layout then gives it 0 px again. One text change, so one
+      full layout of the 1,107-object shade window, per frame, for ever.
+    - Why the date gets 0 px before the first unlock only: not established. The header's centre guidelines
+      (`center_left`, `center_right`, meant to sit at the cutout edges 420 and 660: cutout 420-660, header
+      1080 wide with 40 px paddings) are both at x = -957 in that state. To compare after an unlock.
+    - **What it costs in real use: little.** The lock screen switches off after 10 s on its own
+      (`userActivityTimeout=10000`); the night of 7-8 Dec needed stay-awake to hold it on. Without stay-awake
+      the loop only runs while the lock screen is lit between a boot and the first unlock.
+    - A fix is a change in system UI (frameworks/base), so a system image; not written. The shell cannot set
+      `persist.debug.trace_layouts` on this build (SELinux), and system UI is not profileable: the view dumps
+      were the way in. Scripts `t108-*.sh`; nothing left changed on the phone.
   - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
     long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
     sessions end.
