@@ -1561,6 +1561,36 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         is negative. With the guides right the date has 145-419 to live in, the long date fits, and the flip
         cannot start in either state. To check after a flash: before the first unlock, 0 frames on the lock
         screen and guides at 419 / 661; date visible in the pulled-down shade. It needs a system image.
+  - **Before the next system image (wiring check, 8 Dec, read-only: `v36-wiring-check.sh` .. `-3.sh`,
+    `v36-phone-build.sh`).**
+    - The spare's system is the user build of 13 Oct (release-keys, `ro.system.build.date` 13 Oct 12:59); no kit
+      since has touched the system partition. `out/` holds a system image of 8 Oct; the pipeline has no active
+      prep.
+    - Patch 0008 is in the repo and in the Lineage tree, and the pipeline's prep applies every `*.patch` under
+      `rom/android/patches`. All 9 frameworks/base patch files match the tree byte for byte (files rebuilt from
+      the project's HEAD plus the patches).
+    - **But prep, as written, would stop in its patch loop on today's tree, before any build:**
+      - Stacked patches: the loop tests each patch alone (`git apply --reverse --check`, else forward), which
+        fails once a later patch rewrites the same lines. Aperture 0002 and Settings 0001-0003 fail that test
+        although the tree matches the repo exactly. `audio/patches/apply-hal-patches.sh` already solves this
+        for whole series (`--project`, `--patch-dir`); the loop does not use it for these projects.
+      - Wrong path prefix: `external/tinyalsa_new/0001` and `frameworks/av/0001-0003` name their files from the
+        tree root, but the loop applies inside the project. They are in the tree (applied by hand) and can
+        never pass the loop.
+      - Drift: `external/drm_hwcomposer/0003` was revised on 20 Nov; the tree still has the older text
+        (`hwc/HwcDisplay.cpp`, 2 lines). `system/core/0001` (adb off by default on user, 20 Nov) is not in the
+        tree; the loop would apply it.
+      - Tree changes no patch under `rom/android/patches` carries: frameworks/base `HintManagerService.java`
+        (no Power HAL: dummy support info; from 18 Sep, source in `research/framework-hint-v56/`),
+        drm_hwcomposer `hwc3/CommandResultWriter.h` and `hwc3/ComposerClient.cpp`, and host-side fastboot files
+        in system/core. A fresh tree would not have them.
+    - To do before a pipeline build: run every project through the series script, fix the four path prefixes,
+      bring drm_hwcomposer to the repo's 0003, and add patches for the tree-only changes. Not done.
+    - Disk on 8 Dec: 302 GiB free inside WSL, 69 GiB free on C:. The release check wants 185 GiB in WSL and
+      refuses if the growth of the virtual disk could fill C:; to re-run (`build-release.sh check`).
+    - OTA is unchanged since 4 Dec: scripts written, `check` passed, nothing after it run, nothing verified on
+      a phone. An OTA-capable system must be built with `A6L_RELEASE=1` (Updater address, gatekeeper, Lineage
+      recovery, `/cache`); the 13 Oct system can never see a feed.
   - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
     long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
     sessions end.
