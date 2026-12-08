@@ -1584,8 +1584,33 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         (no Power HAL: dummy support info; from 18 Sep, source in `research/framework-hint-v56/`),
         drm_hwcomposer `hwc3/CommandResultWriter.h` and `hwc3/ComposerClient.cpp`, and host-side fastboot files
         in system/core. A fresh tree would not have them.
-    - To do before a pipeline build: run every project through the series script, fix the four path prefixes,
-      bring drm_hwcomposer to the repo's 0003, and add patches for the tree-only changes. Not done.
+    - **Repaired the same day (commit 398c575; `v36-edit-series.py`, `v36-edit-pipeline.py`,
+      `v36-patches-align.sh`, `v36-look-*.sh`, `v36-owner.sh`):**
+      - `audio/patches/apply-hal-patches.sh` takes several `--patch-dir` (one series, in the order given) and
+        patches that create files; the pipeline's prep runs every project under `rom/android/patches` through
+        it (drm_hwcomposer: eink 0001, switcher 0002, then rom/android, as one series). The per-patch loop and
+        the two separate composer steps are gone. `check-android-overlays.sh` follows.
+      - The four tree-root paths are project-relative now.
+      - Tree-only changes exported as patches, tree unchanged: frameworks/base 0009 (hint manager without a
+        Power HAL), drm_hwcomposer 0007 (simpledrm client target format, from 17 Sep), system/core 0000 (host
+        fastboot), and `0001-a6l-tree-carry.patch` for build/make, build/soong, boringssl, google-highway,
+        minigbm and skia. A scan of every project in `.repo/project.list` leaves one backup file
+        (`build/make` `init.vndk-nodef.rc.a6l-orig`) that no patch names.
+      - `hardware/interfaces` 0022 is contained in audio 0005 (its two files are identical with and without
+        it); renamed `.absorbed-by-audio-0005`, no longer applied.
+      - Tree: drm_hwcomposer `hwc/HwcDisplay.cpp` brought to the repo's 0003 (2 lines; old file kept as
+        `v36-HwcDisplay.cpp.before`).
+      - Ownership: about 10,000 files of the tree, of `/home/a6l/rom-v2` and 127 of `out-user` belonged to root
+        (left by steps run as root, the v35 library rebuild among them) and stopped prep; `chown` to a6l.
+    - **Release prep passed (tag `rel1`, 8 Dec 13:31, `build-release.sh prep`):** every project = HEAD + its
+      whole series; prep applied the two pending reviewed patches (audio 0008, system/core 0001 adb off by
+      default on user). The tree is now in release mode (`A6L_RELEASE=1`, SELinux prep applied). The 49
+      workspace/tree differences it lists are the expected ones (diagnostic sources not synced, generated
+      files, the SELinux prep's own rewrites of four rc files).
+    - **The build has not started: `build-release.sh check` refuses on disk.** C: has 66 GiB free and the WSL
+      virtual disk (890 of 1024 GiB) could grow by 134 GiB; the guard wants C: free minus that growth to stay
+      above 8 GiB, so about 76 GiB more free on C:, or the owner's `A6L_ACCEPT_VHDX_RISK=1`. Inside WSL 301
+      GiB are free, of which about 184 GiB are blocks the virtual disk already holds.
     - Disk on 8 Dec: 302 GiB free inside WSL, 69 GiB free on C:. The release check wants 185 GiB in WSL and
       refuses if the growth of the virtual disk could fill C:; to re-run (`build-release.sh check`).
     - OTA is unchanged since 4 Dec: scripts written, `check` passed, nothing after it run, nothing verified on
