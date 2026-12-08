@@ -1613,6 +1613,34 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       GiB are free, of which about 184 GiB are blocks the virtual disk already holds.
     - Disk on 8 Dec: 302 GiB free inside WSL, 69 GiB free on C:. The release check wants 185 GiB in WSL and
       refuses if the growth of the virtual disk could fill C:; to re-run (`build-release.sh check`).
+    - **Guard corrected, build started (8 Dec 15:12).** The owner will not free C: and wants no full rebuild.
+      The 185 GiB and "5-6 h" figures were for a build into an EMPTY output folder (12 Oct). `out-user` has
+      held a complete user build since 13 Oct (350,000 ninja actions; tree not re-synced since 14 Sep), and
+      its product folder is 13 GiB. `build-release.sh` now asks for 30 GiB when `out-user` is complete and
+      stops the build if C: falls below 20 GiB (`A6L_C_FLOOR_GIB`; a stopped build resumes). The check passes
+      with no override (af00821).
+      - C: free space swings by tens of GiB with the Windows page file (17 -> 28 GiB in one minute while the
+        WSL machine took memory; C: read 47 to 97 GiB during the afternoon). The virtual disk stayed at
+        890.32 GiB and is not a sparse file.
+      - WSL disk on 8 Dec: 654 GiB used. `out` (debug build of 8 Oct) 131, `out-user` 127, prebuilts 60,
+        `.repo` 31, `/root` 129 (not this project), `/home/a6l/kernel` 27, `pm-retention-work` 16,
+        `rom-v2` 9. The October cleanup tiers are gone already. The owner keeps `out` (8 Dec) so a debug
+        build stays a short incremental one; about 25 tracked tools still name that folder.
+    - **First runs of the release build found three defects, each before or early in compiling:**
+      1. The pipeline exported `OUT_DIR` as an absolute path (20 Nov change, never run). soong's
+         `test_package` (`continuous_native_tests`) rejects a host jar outside a relative `out*` path, and
+         ninja would have treated all of October's relative-named outputs as foreign. Fixed: relative when
+         inside the tree (79c814b).
+      2. `kernel, needed by recovery.img, missing and no known rule`: `lineage_gsi_arm64.mk` sets
+         `TARGET_NO_KERNEL_OVERRIDE := true`, which switches off Lineage's `kernel.mk`, the only rule that
+         copies `TARGET_PREBUILT_KERNEL`. Fixed in `BoardConfig-release.mk` (edd0301).
+      3. `radio/minradio/sim/RadioSim.cpp`: unnamed `serial` parameter under a log macro that reads it
+         (20 Nov change, never compiled). Fixed (9b9d52b).
+      4. `lineage.updater.uri cannot exceed 91 bytes`: the release address with `{device}.json` is 95 bytes
+         (flagged on 29 Sep in `rom-r6-build-20260929.md`, left open). Now the same file with its name written
+         out, `.../main/updater/a6l.json`, 90 bytes; the two tests that pin it follow.
+      The third run was a real incremental build: about 9,750 actions, 32 min to reach 17 %. The fourth ran
+      with ninja's keep-going (`A6L_JOBS="8 -k"`) and reported defect 4 as its only error.
     - OTA is unchanged since 4 Dec: scripts written, `check` passed, nothing after it run, nothing verified on
       a phone. An OTA-capable system must be built with `A6L_RELEASE=1` (Updater address, gatekeeper, Lineage
       recovery, `/cache`); the 13 Oct system can never see a feed.

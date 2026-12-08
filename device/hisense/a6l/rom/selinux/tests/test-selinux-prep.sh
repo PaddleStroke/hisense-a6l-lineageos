@@ -53,7 +53,7 @@ exp "C2 charger density == ro.sf.lcd_density (duplicate prop must be equal)" "$d
 exp "C3 charger_vendor may open the KMS node (gpu_device)" "$(grep -c '^allow charger_vendor gpu_device:chr_file rw_file_perms;' $DV/rom/selinux/sepolicy/vendor/charger_vendor.te)" 1
 exp "C4 on charger path intact" "$(grep -c -E '^on charger$|^    start vendor.a6l_modules_offcharge$' $DV/rom/init/init.qcom.rc)" 2
 # ---- updater placeholders
-exp "U1 release URI https + {device}" "$(grep -c 'lineage.updater.uri=https://raw.githubusercontent.com/.*/updater/{device}.json' $DV/rom/release/release.mk)" 1
+exp "U1 release URI https + a6l.json" "$(grep -c 'lineage.updater.uri=https://raw.githubusercontent.com/.*/updater/a6l.json' $DV/rom/release/release.mk)" 1
 exp "U2 non-release placeholder URI (unpublished)" "$(grep -c 'lineage.updater.uri=https://.*/updater/unpublished/{device}.json' $DV/rom/android/android.mk)" 1
 exp "U3 feed placeholder is an empty v2 list" "$(python3 -c "import json;print(json.load(open('$DV/rom/release/updater/a6l.json'))==[])")" True
 # ---- avc planner on the fixture

@@ -13,9 +13,10 @@ PRODUCT_PACKAGES += \
 # --- LineageOS Updater: self-hosted JSON (Lineage 24 v2 format, list of builds) on the public repo's raw URL.
 # raw.githubusercontent.com is used because the Updater's JSON fetch does NOT follow redirects (OkHttp followRedirects(false))
 # while github.com/.../releases/latest/download/... is a 302. The OTA zip itself can be a GitHub Release asset (the
-# download client follows redirects). {device} = ro.lineage.device = a6l.
+# download client follows redirects). The file name is written out (a6l.json, not {device}.json): a non-ro property value
+# is limited to 91 bytes and the {device} form is 95 (build error, 8 Dec 2026); this one is 90.
 PRODUCT_SYSTEM_EXT_PROPERTIES += \
-    lineage.updater.uri=https://raw.githubusercontent.com/PaddleStroke/hisense-a6l-lineageos/main/updater/{device}.json
+    lineage.updater.uri=https://raw.githubusercontent.com/PaddleStroke/hisense-a6l-lineageos/main/updater/a6l.json
 
 # --- installable Lineage recovery (non-A/B OTA path: Updater -> RecoverySystem.installPackage -> uncrypt -> BCB -> recovery)
 PRODUCT_COPY_FILES += \
