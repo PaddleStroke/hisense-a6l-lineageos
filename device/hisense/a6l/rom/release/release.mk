@@ -21,3 +21,10 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
 # --- installable Lineage recovery (non-A/B OTA path: Updater -> RecoverySystem.installPackage -> uncrypt -> BCB -> recovery)
 PRODUCT_COPY_FILES += \
     device/hisense/a6l/rom/release/recovery/init.recovery.qcom.rc:$(TARGET_COPY_OUT_RECOVERY)/root/init.recovery.qcom.rc
+
+# --- update packages: no check of the kernel against Android's list of qualified kernel branches. With a kernel in the
+# build (BoardConfig-release.mk, for the recovery image) the build records its version and config in the target-files, and
+# ota_from_target_files then refuses: "No kernel entry found for kernel version 7.2" (8 Dec 2026). The A6L runs a
+# mainline-based kernel, which has no entry in that list by construction, and the update package does not carry a kernel
+# built here anyway (make-ota-from-signed.sh injects the A6L boot image). The HAL part of the VINTF check stays on.
+PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
