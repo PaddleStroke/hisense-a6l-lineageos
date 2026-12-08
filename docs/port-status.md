@@ -1430,6 +1430,46 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     time and the two new log lines.
   - Superseded v33 kits and image removed in WSL and on the laptop (`clean-kits-v33.sh`); kept: v34 and
     v35 kits with their reverts. Revert from v35: `flash-v35-revert.sh` (back to `22990ca3`).
+- **Night on v35, plugged into the laptop port, screen kept on, 7 Dec 21:33 -> 8 Dec 08:58 (t106): 99 % ->
+  72 %, warm, and one restart by itself at 02:15:42.** The owner found the phone warm and at 72 % in the
+  morning (unplugged 08:55:31, unlocked 08:55:50, replugged 08:58:18). Read-only, `t106-*`.
+  - **The drain is the lock screen before the first unlock, not v35.** Stay-awake (set to 15 for adb) kept
+    the screen on, and the phone sat on that lock screen all night, restart included. Since the 02:16 boot
+    (uptime 24,231 s at 08:59:40): `com.android.systemui` 23,342 s of CPU (main thread 12,521 s, RenderThread
+    9,626 s), `surfaceflinger` 7,359 s, `hwc3-service.drm` 2,459 s; system UI drew 1,398,945 frames in
+    24,266 s (58 per second), and 0 in 5 s once unlocked. All cores 24.8 % busy, the fast cluster at
+    2,150,400 kHz 74 % of the time, GPU at 465 MHz 42 % and 588 MHz 52 %. Battery: 1 % every 25-27 minutes
+    all night, about 91 mA out of the battery on top of the port's 470 mA at 4.88 V, so about 2.4 W drawn;
+    battery 37-38 °C in the night (31.5 °C at 08:58), cached sensor values 45-49 °C on the SoC, skin 40.4 °C,
+    no throttling state.
+  - The codec service used 2 s of CPU since boot, has no poller thread and logged none of patch 0012's lines:
+    it never opened a decoder. v35's fix is still untested on the phone.
+  - **Restart at 02:15:42, cause not known.** Laptop: `usb 3-2` gone at 02:15:42.43, back at 02:16:05.78;
+    nothing else in the laptop's journal, no job of ours running but the capture loop. What is established:
+    - Not a reboot Android asked for: boot reason history `reboot` with no sub-reason (the flashes read
+      `recovery`), `sys.boot.reason.last=reboot`, and the file systems were not unmounted (`metadata`:
+      journal `recovery complete` and a full e2fsck pass, `userdata` full pass with an extent tree fixed,
+      `fs_stat` 0xb = unclean shutdown; the 21:32 boot found `metadata` clean).
+    - Not a kernel panic that reached the meter's notifier: PM660 reads PON_REASON1 0x11, POFF_REASON1 0x02
+      (PS_HOLD), OFF_REASON 0x80, the record of an ordinary restart (same as 10 of the 14 earlier dumps
+      kept), where a panic asks for a warm reset and leaves 0x10 / OFF_REASON 0x40 (t32, t65, t70). No new
+      fault bit on either PMIC.
+    - Not heat: 45-49 °C on the SoC, and a critical trip powers off, it does not restart.
+    - Left: a reset the kernel did not announce (firmware watchdog or secure-world reset), or a restart
+      call outside the panic path. `memory kept across the last restart: no (marker 0xffffffff)`, 0 crash
+      records, drop box without a last kernel log, as at every restart on this port. `powerup_reason=HRST`
+      on the command line is passed at every boot and says nothing. The hardware watchdog service is not
+      enabled (`persist.vendor.a6l.watchdog`).
+    - The laptop's capture loop had the kernel log up to about 02:15:40 and lost it: it keeps two snapshots
+      and the first one of the new boot replaced them. Last Android battery-history flush before: 02:02:49.
+    - First restart of this kind since at least 5 Dec 13:03 (the four entries of the history).
+  - **To catch the next one (laptop side, running since 8 Dec 09:08):** `live-kmsg-loop2.sh` puts the last
+    two kernel snapshots and the last 1,500 Android log lines aside under `kept/` when the phone stops
+    answering, notes a restart when the uptime goes backwards (`live2.events`), dates its lines and runs
+    7 days (stop: `touch live2.stop`). It only helps while the phone is on the laptop port.
+  - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
+    long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
+    sessions end.
 - **Audit, 4 Dec: what a full ROM build would contain.** Every source change is committed on `review-20261120`
   (nothing pushed). The kernel modules, the dual-screen daemon and the e-ink clock come from the repository in
   a full build (`rom-v2-pipeline.sh` syncs them, `build-rom-runtime-modules.sh installed` builds the modules).
