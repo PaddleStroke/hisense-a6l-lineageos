@@ -1467,6 +1467,26 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
     two kernel snapshots and the last 1,500 Android log lines aside under `kept/` when the phone stops
     answering, notes a restart when the uptime goes backwards (`live2.events`), dates its lines and runs
     7 days (stop: `touch live2.stop`). It only helps while the phone is on the laptop port.
+  - **Video test on v35 by hand, 8 Dec 10:43-10:50 (t107): no spinning thread, but the fix's own path is not
+    shown to have run.** Sequence from the logs: off the laptop 10:43:53, Quick Charge adapter 10:44:10 (QC3
+    found, 9 V after 2.3 s, 2 A, `no system suspend until the cable is pulled`), video started 10:44:31
+    (`c2.v4l2.avc.decoder`, 1280x720), power button 10:44:36.7 after 5.5 s of playback, screen back on
+    10:49:56 (5 min 19 s off, not ten), adapter out 10:50:05 (`system suspend allowed again`), laptop 10:50:09
+    (SDP, adb back).
+    - 0 suspends during the test (the adapter hold works), the decoder session stayed open across it
+      (`1 session(s) open, staying powered`), no `VIDIOC_QBUF failed`, no `Decoding => Error` after the
+      screen came back (the t104 failure needs a suspend).
+    - `V4L2DeviceThreadPoller`: 0.05 s of CPU for the whole session (1,757 voluntary switches), and 0
+      switches in 10 s afterwards with the gallery in the background still holding the decoder: blocked in
+      poll, not looping. On 7 Dec the same thread used a full fast core from the screen-off on.
+    - Neither of patch 0012's log lines appeared, so the "no buffer on either queue" state did not last one
+      second in this run: the run did not reproduce the 7 Dec condition (that one came after 2 h 35 of looped
+      playback; this one after 5.5 s). The spin has been seen once and the fix has not been seen at work.
+      A closer repeat: let a video play a few minutes (looping if possible) on the adapter before the power
+      button. No way to hold the phone awake with the screen off on the laptop port without root.
+    - Seen in passing: with the surface gone the service's `VideoFramePoolF` thread retries about 70 times a
+      second (upstream retry delay capped at 16 ms) for as long as the gallery holds the decoder: 1.6 s of CPU
+      in 7 minutes, small. Battery 84 % at 10:52, 30.3 °C.
   - Open from this night: the lock screen before the first unlock redraws at 58-60 frames per second for as
     long as it is shown (to find and fix: about 1 W); stay-awake hides nothing here but must go off when the
     sessions end.
