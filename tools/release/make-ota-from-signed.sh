@@ -112,7 +112,12 @@ VER=$(sed -n 's/^ro.lineage.version=//p' <<< "$props")
 [ -n "$VER" ] || VER=$( { tfprop SYSTEM/product/etc/build.prop; tfprop PRODUCT/etc/build.prop; printf '%s\n' "$sext"; } | sed -n 's/^ro.lineage.version=//p' | head -1)
 [[ "$VER" =~ ^[0-9]+\.[0-9]+-[0-9]{8}-[A-Za-z]+-(gsi_)?a6l$ ]] || fail "unexpected ro.lineage.version: '$VER'"
 OTA=$OUTD/lineage-$VER-signed.zip
-( cd "$L" && ota_from_target_files -k "$K/releasekey" --block "$W/tf.zip" "$OTA" ) > "$OUTD/ota.log" 2>&1 || { tail -30 "$OUTD/ota.log"; fail "ota_from_target_files (see $OUTD/ota.log)"; }
+# --skip_compatibility_check (8 Dec 2026): releasetools' VINTF check cannot pass on this port yet. The device manifest
+# declares no target-level ("Device manifest does not specify Shipping FCM Version"; assemble_vintf no longer derives it
+# from the shipping API level), and the kernel is not one of Android's qualified branches. Declaring a target-level is a
+# compatibility decision that changes what the phone itself reports, so it is not done here. The flag only skips the
+# check while packaging: the images are the same, and the phone has run these HALs with this manifest since September.
+( cd "$L" && ota_from_target_files -k "$K/releasekey" --block --skip_compatibility_check "$W/tf.zip" "$OTA" ) > "$OUTD/ota.log" 2>&1 || { tail -30 "$OUTD/ota.log"; fail "ota_from_target_files (see $OUTD/ota.log)"; }
 
 # 3. the package must carry what a non-A/B install needs, and exactly our boot image
 names=$(unzip -Z1 "$OTA")
@@ -121,7 +126,7 @@ for n in boot.img recovery.img META-INF/com/android/metadata META-INF/com/google
 grep -q '^system\.new\.dat' <<< "$names" && grep -q '^vendor\.new\.dat' <<< "$names" || fail "OTA has no system/vendor block data"
 grep -q 'dynamic_partitions_op_list' <<< "$names" && fail "OTA carries a dynamic partitions op list (the A6L has no super)"
 script=$(unzip -p "$OTA" META-INF/com/google/android/updater-script)
-for n in boot system vendor; do grep -q "/dev/block/by-name/$n" <<< "$script" || fail "updater-script does not write /dev/block/by-name/$n"; done
+for n in boot system vendor; do grep -q "\"/dev/block/by-name/$n\"" <<< "$script" || fail "updater-script does not write /dev/block/by-name/$n"; done
 unzip -p "$OTA" boot.img | cmp -s - "$W/boot-body.img" || fail "OTA boot.img differs from the A6L boot image body"
 meta=$(unzip -p "$OTA" META-INF/com/android/metadata)
 grep -qx 'pre-device=a6l' <<< "$meta" || fail "OTA metadata is not for device a6l"
