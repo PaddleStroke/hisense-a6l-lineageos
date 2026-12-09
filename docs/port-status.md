@@ -1676,6 +1676,29 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       Disk after the chain: C: 98 GiB free, vhdx 890 GiB (unchanged all day), 289 GiB free inside WSL. Six
       sleep-wake test kits that v35 superseded were removed from `rom-v2` (test, v3, v9, v15, v34 and its
       revert; 2.3 GiB); v35 and its revert stay.
+    - **`rel1` system + vendor flashed on the spare, 9 Dec 09:16-09:22 (t109, owner's yes: "ok flash it
+      then"). The spare did not come back on USB afterwards; state unknown until the owner looks at it.**
+      - Before: file-by-file comparison of the `rel1` vendor with the v35 one on the spare (927 files): 878
+        identical, 2 new (`bin/install-recovery.sh`, `etc/recovery.img`; no `applypatch` and no
+        `vendor_flash_recovery` rc in the image, so the ROM does not write the recovery by itself), 49
+        changed. The 17 changed kernel modules differ only in their 20-byte build-id (same `srcversion`).
+        Every other change is the newer side (20 Nov fixes, `/cache` in fstab, `stall_test=1` dropped from
+        `misc.txt`, radio on by default in `init.qcom.rc`). System: 360 of 7201 files changed.
+      - Kits `kit-r7c-rel1-20261208` and `kit-r7c-rel1-revert-20261208` (WSL `rom-v2`; laptop
+        `rom-r7c-rel1-20261208`, `-revert-`), staged with the update tools of `main` like v35: keep-data,
+        changed partitions system + vendor, boot and dtbo skipped as unchanged, same platform certificate
+        (4fcf4243), offline dry run passed on the laptop. The revert kit goes back to system 4a2753bb +
+        vendor fa2f5773 and starts from the diagnostic recovery.
+      - Flash: predecessor verified, system and vendor written and read back (`readback_verified`),
+        `invariants_unchanged` (recovery still 8ecb8e9e = the diagnostic one), `worker_exit 0`. The phone
+        left the recovery at 09:22:17 (laptop kernel log) and nothing has enumerated on that port since:
+        no adb, no fastboot, no USB device at all (10 min wait, then more). Before the flash: 100 %, adb on
+        (`adb_enabled=1`), stay-awake 15.
+      - Suspects, none confirmed: the gadget service of 20 Nov (`a6l_gadget_core.cpp`: an unbind that
+        really unbinds, and `bind()` now fails and unbinds when the `soft_connect` write fails, where the
+        13 Oct one only logged it); a boot that does not finish (first boot of two months of framework
+        patches on kept data). The laptop capture loop `live-kmsg-loop2.sh` is running again and takes logs
+        as soon as adb is back.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
