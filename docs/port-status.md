@@ -1751,6 +1751,30 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         (frameworks/base patch), then test what has never run: the service building MTP/adb from nothing,
         the UDC state monitor, the USB preferences screen, tethering. Wi-Fi debugging stays the way in
         until then.
+    - **Release `rel2` = `rel1` + frameworks/base patch 0010, built and flashed on the spare 9 Dec (t109,
+      owner's yes "Yes, flash it"). The phone now enumerates on USB as an MTP device: the framework USB
+      service and the gadget service's from-scratch path work.**
+      - Patch 0010 (`rel2-usbsvc-fix-write.py`, commit 69b0582): `SystemServer` starts `UsbService` and
+        `UsbService` creates `UsbDeviceManager` also when the AIDL gadget HAL is declared; the HAL handler
+        skips the `android_usb` state file when it does not exist.
+      - Build 11:14-11:27 (`A6L_TAG=rel2`, prep, build 4 min, sign, ota, images all PASS):
+        `24.0-20261209-UNOFFICIAL-gsi_a6l`, system 4659a220, vendor 6bf64b70, boot 903db5a0 and dtbo
+        69251122 unchanged, recovery image 8a967d14 (not flashed), update package
+        `lineage-24.0-20261209-UNOFFICIAL-gsi_a6l-signed.zip` in `/home/a6l/release-build/rel2`. Checked
+        before staging: the patch string is in `services.jar` of the image; system differs from `rel1` in
+        76 files (build.prop, `services.jar` and the recompiled service code); vendor in 22 (the embedded
+        recovery copy and its script, `odm/etc/build.prop`, 17 modules that differ only in the build-id,
+        same `srcversion`); still no `applypatch` and no flash-recovery rc.
+      - Kits `kit-r7c-rel2-20261209` / `kit-r7c-rel2-revert-20261209` (revert = back to `rel1`), laptop
+        `rom-r7c-rel2-20261209`, `-revert-`, both verified with an offline dry run. Flash 11:30-11:36: the
+        spare was sent into the diagnostic recovery over Wi-Fi adb (`reboot recovery`), serial checked,
+        predecessor verified, vendor and system written and read back, `invariants_unchanged`,
+        `worker_exit 0`.
+      - After the restart, laptop kernel log 11:37:25: `New USB device found, idVendor=18d1,
+        idProduct=4ee1`, Product A6L, Manufacturer Hisense, one interface (class 6, "MTP"), 500 mA. That
+        is the charging default with USB debugging off. Not yet tested: USB debugging switched on by
+        hand (adb on USB), file transfer with the phone unlocked, USB tethering, the USB preferences
+        screen, unplug and replug, a charger instead of the laptop.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
