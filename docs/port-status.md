@@ -1772,9 +1772,25 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         `worker_exit 0`.
       - After the restart, laptop kernel log 11:37:25: `New USB device found, idVendor=18d1,
         idProduct=4ee1`, Product A6L, Manufacturer Hisense, one interface (class 6, "MTP"), 500 mA. That
-        is the charging default with USB debugging off. Not yet tested: USB debugging switched on by
-        hand (adb on USB), file transfer with the phone unlocked, USB tethering, the USB preferences
-        screen, unplug and replug, a charger instead of the laptop.
+        is the charging default with USB debugging off.
+      - **USB tests on `rel2`, 12:08-12:14 (`rel2-usb-look.sh`, `rel2-usb-functions.sh`, `-2.sh`;
+        `t109-kmsg-rel2-boot.txt`, `t109-logcat-rel2-boot.txt`):**
+        - The owner switched USB debugging on at 12:08:40: MTP gone and `18d1:4ee7` (adb) on the laptop
+          0.6 s later, already authorized; `persist.sys.usb.config=adb` is now saved. `service check usb`:
+          found. State CONNECTED/CONFIGURED comes from the UDC monitor. No USB-related denial.
+        - `svc usb setFunctions` with adb kept: mtp `4ee2`, ptp `4ee6`, rndis `4ee4` (laptop `rndis_host`
+          interface), ncm `4eec` (`cdc_ncm` interface), default `4ee7`; each switch bound in about 0.1 s,
+          every callback status 0.
+        - File transfer, phone unlocked: the laptop's file manager backend mounted the phone (1 storage,
+          14 top-level entries), a test file was copied to `Download`, read back identical, and removed.
+        - The laptop's port reset by its MTP backend (12:10:12) closed adbd's FunctionFS; the gadget
+          service logged "gadget unbound ..., waiting to re-bind" and was bound again 0.5 s later.
+        - Laptop-side trap, not a phone fault: with two adb servers running (5037 and the Wi-Fi one on
+          5038) the second one took the cable after that reset and the first showed no device. The 5038
+          server is stopped now.
+        - Not yet tested: a restart with USB debugging saved (early adb, then the service adopting or
+          rebuilding it), unplug and replug, a charger instead of the laptop (charge guard and Quick
+          Charge with a gadget bound), USB tethering switched on from Settings, the "Use USB for" screen.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
