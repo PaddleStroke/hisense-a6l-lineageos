@@ -1801,8 +1801,28 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
           is left out on purpose), and the Lineage trust handler asked for the `usb` service once before
           it was published (a start-up race inside `UsbDeviceManager`, logged as a stack trace under
           `SystemServiceRegistry`; the trust USB restriction is not set; not seen on the 11:37 boot).
-        - Not yet tested: unplug and replug, a charger instead of the laptop (charge guard and Quick
-          Charge with a gadget bound), USB tethering switched on from Settings, the "Use USB for" screen.
+        - **Unplug and replug on the laptop, 20:53 (`rel2-replug-look.sh`; `t109-kmsg-rel2-replug.txt`,
+          `t109-logcat-rel2-replug.txt`): adb comes back, but the charge guard did nothing at the unplug.**
+          Laptop: disconnect 20:53:27, `18d1:4ee7` again at 20:53:38, authorized. Phone: battery unplugged
+          at 24752.7 s, plugged at 24762.6 s, no suspend in between.
+          - On v35 the guard logged `usb: cable out` about 1.8 s after every unplug and took USB data off
+            (`t107-kmsg.txt`, three unplugs). Here: no guard line and no `soft_connect` write in the 10 s
+            the cable was out. The UDC therefore stayed "configured" while unplugged, Android's USB
+            service saw no disconnect, and at the plug-in the host's reset closed adbd's FunctionFS
+            ("gadget unbound ..., waiting to re-bind", bound again 0.5 s later). The laptop case still
+            ends well; the open risk is a wall charger, where USB data must be off for the detection.
+          - Not explained. The guard runs (`ps`: its 1 s ticks), the script in the image is the repo's
+            (`32dc70b8`), and the only denials are the two for `/dev/kmsg_debug` at its start. What is
+            new on `rel1`/`rel2`: the guard runs in its own domain `a6l_chg_guard` (the release prep
+            drops `seclabel u:r:vendor_modprobe:s0`), and this was its first unplug there. Built policy
+            read (`rel2-guard-look.sh`): parameters, UDC and power-supply rules are present. Not
+            readable from a shell on a user build: `usb_port`, the UDC state, the `vendor.a6l.chg.*`
+            properties. Candidates: `usb_port` not read as `present=0` in this domain, or the pull-up
+            handling switched off (`persist.vendor.a6l.chg.pullup`, never set on purpose).
+          - Next: the charger test (second unplug sample, and whether Quick Charge is still detected);
+            then a start-up line and an "online=0 but port says ..." line in the guard for the next image.
+        - Not yet tested: a charger instead of the laptop (charge guard and Quick Charge with a gadget
+          bound), USB tethering switched on from Settings, the "Use USB for" screen.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
