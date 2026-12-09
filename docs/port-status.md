@@ -1677,7 +1677,8 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       sleep-wake test kits that v35 superseded were removed from `rom-v2` (test, v3, v9, v15, v34 and its
       revert; 2.3 GiB); v35 and its revert stay.
     - **`rel1` system + vendor flashed on the spare, 9 Dec 09:16-09:22 (t109, owner's yes: "ok flash it
-      then"). The spare did not come back on USB afterwards; state unknown until the owner looks at it.**
+      then"). The spare boots `rel1` with its data and unlocks, but has no USB at all: nothing enumerates on
+      the laptop port, with USB debugging off or on, before or after a restart. Cause not yet known.**
       - Before: file-by-file comparison of the `rel1` vendor with the v35 one on the spare (927 files): 878
         identical, 2 new (`bin/install-recovery.sh`, `etc/recovery.img`; no `applypatch` and no
         `vendor_flash_recovery` rc in the image, so the ROM does not write the recovery by itself), 49
@@ -1699,6 +1700,28 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         13 Oct one only logged it); a boot that does not finish (first boot of two months of framework
         patches on kept data). The laptop capture loop `live-kmsg-loop2.sh` is running again and takes logs
         as soon as adb is back.
+      - Owner, 09:40-10:52: the phone is on and unlocked (so the boot finishes); USB debugging was OFF in
+        Settings; switched on by hand, still nothing on the port (two 9 min watches); restarted from the
+        power menu with the cable in the laptop, still nothing (watched to 11:03).
+      - Why USB debugging was off: `system/core` patch 0001 (20 Nov, first shipped in `rel1`) stops init
+        from forcing `persist.sys.usb.config=adb` on a user build. On the 13 Oct system init set it at
+        every boot (`ro.adb.secure=1`), the early-adb rule of `init.a6l.usb.rc` bound adb before the
+        framework, and `AdbService` copied the property into the setting. USB on this phone has therefore
+        only ever come from that early rule plus the gadget service ADOPTING its binding.
+      - Reading of the source, not confirmed by a log: on `rel1` the gadget service has to build the gadget
+        itself in both cases. Debugging off: the framework asks for MTP (the charging default) and nothing
+        was bound. Debugging on: `usbd` asks for adb at `late_start`, a moment after the early rule bound
+        it; the 20 Nov service adopts only a binding whose controller state is already `configured`
+        (the host has not finished enumerating by then), so it unbinds (the unbind is real since 20 Nov)
+        and rebuilds. That from-scratch path (unbind, unlink, apply, bind, `soft_connect`) has never run
+        to the end on this phone: the 13 Oct service returned "apply failed" whenever it did not adopt,
+        because its `none` unbind was always refused. Which step fails now is not known.
+      - The spare keeps no log across a restart on a user build (`a6l_bootlog` is debug-only, pstore does
+        not survive), so the diagnostic recovery cannot show it. Route chosen: Wireless debugging. The
+        laptop's adb (28) cannot pair; adb 33.0.3 from the tree's `prebuilts/runtime` is now on the laptop
+        as `~/A6L-usb-20260915/adb33`, run on its own server port 5038 with the built-in discovery
+        (`ADB_MDNS_OPENSCREEN=1`) so the old server and the capture loop are left alone
+        (`rel1-wifi-look.sh`). Waiting for the owner to switch Wireless debugging on.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
