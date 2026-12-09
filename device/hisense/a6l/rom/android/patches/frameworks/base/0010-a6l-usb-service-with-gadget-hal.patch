@@ -1,0 +1,55 @@
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -2541,9 +2541,13 @@
+             }
+             t.traceEnd();
+ 
++            // A6L: USB service also for a device-only port. The A6L has neither USB host support nor the
++            // accessory (AOA) function, so it declares neither feature; without the service nothing asks
++            // the gadget HAL for MTP or tethering and the USB debugging switch never reaches the gadget.
+             if (mPackageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+                     || mPackageManager.hasSystemFeature(
+                     PackageManager.FEATURE_USB_ACCESSORY)
++                    || ServiceManager.isDeclared("android.hardware.usb.gadget.IUsbGadget/default")
+                     || Build.IS_EMULATOR) {
+                 // Manage USB host and device support
+                 t.traceBegin("StartUsbService");
+--- a/services/usb/java/com/android/server/usb/UsbDeviceManager.java
++++ b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+@@ -2574,8 +2574,12 @@
+                     mCurrentGadgetHalVersion = UsbManager.GADGET_HAL_V1_0;
+                     updateUsbGadgetHalVersion();
+                 }
+-                String state = FileUtils.readTextFile(new File(STATE_PATH), 0, null).trim();
+-                updateState(state);
++                // A6L: USB service on a mainline kernel: no android_usb state file, the UDC state monitor
++                // reports the state.
++                if (new File(STATE_PATH).exists()) {
++                    String state = FileUtils.readTextFile(new File(STATE_PATH), 0, null).trim();
++                    updateState(state);
++                }
+             } catch (NoSuchElementException e) {
+                 Slog.e(TAG, "Usb gadget hal not found", e);
+             } catch (Exception e) {
+--- a/services/usb/java/com/android/server/usb/UsbService.java
++++ b/services/usb/java/com/android/server/usb/UsbService.java
+@@ -66,6 +66,7 @@
+ import android.os.Looper;
+ import android.os.ParcelFileDescriptor;
+ import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+ import android.os.UserManager;
+@@ -238,7 +239,10 @@
+             mAuthManager = new UsbAuthManager(context, mUserManager, mHostManager);
+             mHostManager.setAuthManager(mAuthManager);
+         }
+-        if (new File("/sys/class/android_usb").exists()) {
++        // A6L: USB service on a mainline kernel. /sys/class/android_usb is an Android-kernel class; a declared
++        // gadget HAL is enough for device mode (UsbHandlerHal + the UDC state monitor).
++        if (new File("/sys/class/android_usb").exists()
++                || ServiceManager.isDeclared("android.hardware.usb.gadget.IUsbGadget/default")) {
+             mDeviceManager = new UsbDeviceManager(context, mAlsaManager, mSettingsManager,
+                     mPermissionManager);
+         }

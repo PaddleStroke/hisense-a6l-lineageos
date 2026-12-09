@@ -1678,7 +1678,9 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       revert; 2.3 GiB); v35 and its revert stay.
     - **`rel1` system + vendor flashed on the spare, 9 Dec 09:16-09:22 (t109, owner's yes: "ok flash it
       then"). The spare boots `rel1` with its data and unlocks, but has no USB at all: nothing enumerates on
-      the laptop port, with USB debugging off or on, before or after a restart. Cause not yet known.**
+      the laptop port, with USB debugging off or on, before or after a restart. Cause found 11:10 over
+      Wireless debugging: the framework's USB service has never run on this port (see the last sub-bullet);
+      until `rel1` USB only existed because init forced adb on at every boot.**
       - Before: file-by-file comparison of the `rel1` vendor with the v35 one on the spare (927 files): 878
         identical, 2 new (`bin/install-recovery.sh`, `etc/recovery.img`; no `applypatch` and no
         `vendor_flash_recovery` rc in the image, so the ROM does not write the recovery by itself), 49
@@ -1721,7 +1723,34 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         laptop's adb (28) cannot pair; adb 33.0.3 from the tree's `prebuilts/runtime` is now on the laptop
         as `~/A6L-usb-20260915/adb33`, run on its own server port 5038 with the built-in discovery
         (`ADB_MDNS_OPENSCREEN=1`) so the old server and the capture loop are left alone
-        (`rel1-wifi-look.sh`). Waiting for the owner to switch Wireless debugging on.
+        (`rel1-wifi-look.sh`). Discovery found nothing on this Wi-Fi (no announcements reach the laptop at
+        all), so the owner read the address off the Wireless debugging screen; `adb33 connect` worked at
+        11:07 with no pairing (the laptop's key was already trusted).
+      - **Measured over Wi-Fi, 11:08 (`t109-kmsg-rel1-wifi.txt`, `t109-logcat-rel1-wifi.txt`; uptime 4667 s,
+        so the owner's restart was at 09:50):** `24.0-20261208-UNOFFICIAL-gsi_a6l`, `user release-keys`,
+        Enforcing, `/cache` mounted (ext4, 232M), USB powered 500 mA, 100 %. `persist.sys.usb.config=none`
+        and `sys.usb.config=none` although `adb_enabled=1`. `service check usb`: **not found**; `pm list
+        features` has no USB feature; no `UsbService`/`UsbDeviceManager` line in the logcat since boot, nor
+        in the saved boots of the earlier builds (t84, t101, t102). The gadget service (pid 798) logged
+        nothing: nobody called it. `usbd` ran 0.14 s and exited (it only asks for adb when the persistent
+        property says adb). The kernel log has no bind and no `soft_connect` since boot. adbd, started by
+        the Wireless debugging switch, loops on "timed out while waiting for FUNCTIONFS_BIND".
+      - **Cause (source, this tree):** two gates keep the framework out of USB on this phone.
+        `SystemServer` starts `UsbService` only with `android.hardware.usb.host` or
+        `android.hardware.usb.accessory`, and the product declares neither (`hals/hals.mk`, which copies
+        the accessory file, is not inherited; `usb/usb.mk` leaves it out on purpose: no AOA).
+        `UsbService` then creates `UsbDeviceManager` only if `/sys/class/android_usb` exists, which is an
+        Android-kernel class the mainline kernel does not have. So nothing has ever asked the gadget
+        service for MTP or tethering, the USB debugging switch never reached the gadget (it is
+        `UsbDeviceManager` that writes `persist.sys.usb.config` and asks for adb), and the 29 Sep design
+        (docs/android-usb-20260929.md, "framework: UsbDeviceManager opens ... at boot") was never true on
+        the phone. The 20 Nov init patch only removed the forced adb that hid this. The earlier reading
+        above (gadget service failing from scratch) is withdrawn: that path has simply never been called.
+      - Not fixable from the shell of a user build (no root; `svc usb` needs the missing service). Fix =
+        next build: let `UsbService` and `UsbDeviceManager` start when the gadget service is declared
+        (frameworks/base patch), then test what has never run: the service building MTP/adb from nothing,
+        the UDC state monitor, the USB preferences screen, tethering. Wi-Fi debugging stays the way in
+        until then.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
