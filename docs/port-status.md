@@ -1819,10 +1819,30 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
             readable from a shell on a user build: `usb_port`, the UDC state, the `vendor.a6l.chg.*`
             properties. Candidates: `usb_port` not read as `present=0` in this domain, or the pull-up
             handling switched off (`persist.vendor.a6l.chg.pullup`, never set on purpose).
-          - Next: the charger test (second unplug sample, and whether Quick Charge is still detected);
-            then a start-up line and an "online=0 but port says ..." line in the guard for the next image.
-        - Not yet tested: a charger instead of the laptop (charge guard and Quick Charge with a gadget
-          bound), USB tethering switched on from Settings, the "Use USB for" screen.
+          - Reading after the charger test below: the guard and its new domain are not the cause (two
+            later unplugs were handled in 1.5 s and 2.6 s). At 20:53 the driver's own detection missed
+            the unplug too: no "A6L_HVDCP cable in, polling APSD" at the plug-in, no SDP result logged,
+            charging back after 3 s instead of 1 s. Both read the PMIC's plug-in status bit live, so
+            that bit most probably stayed set for the 10 s while the power path was off (`online=0`).
+            Why is open. What was particular: first unplug after a boot with the cable in, 6.6 h after
+            the end of charge at 100 %. One miss in three unplugs.
+          - Way to find it (guard Q13, for the next image; `sim-power.sh` PASS, 190 checks): when
+            `online=0` and `present=1` hold over two evaluations 2 s apart, with the guard not
+            suspending the input, the guard says so once per episode with the port and the input
+            voltage. Diagnostic only, nothing is written to the pull-up.
+        - **Quick Charge adapter, 21:00:44-21:18:19, then back on the laptop (`rel2-charger-look.sh`;
+          `t109-kmsg-rel2-charger.txt`, `t109-logcat-rel2-charger.txt`): pass.**
+          - Unplug from the laptop: `usb: cable out` after 1.5 s, USB data taken off twice (as on v35).
+          - Plug into the adapter 2 s later: DCP after 1.0 s, detection done with USB data off, QC3
+            authenticated after 3.2 s, 9 V requested and reached (8.93 V) 5.5 s after the plug-in, input
+            limit 2 A, "no system suspend until the cable is pulled". The adapter stayed at 9 V for the
+            17.5 min, no abort, no suspend. Battery at 100 %, so the current says nothing (0.39 A input).
+          - Unplug from the adapter: back to idle, suspend allowed again, `cable out` after 2.6 s. Plug
+            into the laptop 4 s later: SDP, detection done with USB data off, pull-up given back,
+            `18d1:4ee7` and adb at 21:18:28. Android's USB service followed each step (DISCONNECTED at
+            21:00:45, CONFIGURED at 21:18:27). No denial from the guard.
+        - Not yet tested: Quick Charge from a low battery on a release build (current, heat), USB
+          tethering switched on from Settings, the "Use USB for" screen.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.

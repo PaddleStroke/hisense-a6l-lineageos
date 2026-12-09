@@ -102,6 +102,12 @@
 #     the UDC had seen a host before the disconnect, the guard waits REBIND_WAIT (= TICK, 1 s) and writes disconnect a
 #     second time: the new binding has no configuration, so nothing reopens and the pull-up stays off. (A UDC that had
 #     seen no host has no configuration either: one write is enough, and a second would only log a kernel error.)
+#  Q13 (9 Dec 2026, t109, first unplug on release rel2): diagnostic only, nothing is acted on. For the 10 s the cable was
+#     out, the power path was off (online=0) but neither the guard nor the driver's detection saw the cable leave: no
+#     "cable out", no pull-up write, no "cable in, polling APSD" at the plug-in. usb_port must have read present=1
+#     throughout. Two later unplugs the same evening were seen in 1.5 s. When online=0 and present=1 hold over MM_N
+#     evaluations in a row (the guard not suspending the input, no unplug pending), it is said once per episode with
+#     the input voltage (hvdcp_status), and the evaluations come every MM_TICKS ticks until then.
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
 PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
@@ -248,6 +254,17 @@ qc_mon() {          # Q5
     st=$(hv_state); [ "$st" = "$hvlast" ] && return 0
     hvlast=$st; log "qc $(rd $HVP/hvdcp_status)"; setprop vendor.a6l.chg.qc "$st" 2>/dev/null
 }
+MM_N=${MM_N:-2}; MM_TICKS=${MM_TICKS:-2}
+port_mm() {         # Q13
+    pu_managed && [ -e $HVP/usb_port ] || return 0
+    port
+    if [ "$pres" = 1 ] && [ "$(rd $CHG/online)" = 0 ] && [ "${applied:-0}" != 1 ] && [ "${out:-0}" = 0 ]; then
+        [ "${mm:-0}" = 1 ] && return 0
+        mm_n=$((${mm_n:-0} + 1))
+        [ $mm_n -ge $MM_N ] && { mm=1; mm_n=0; log "usb: power path off but the port still reads the cable ($pp | $(rd $HVP/hvdcp_status))"; }
+    else mm=0; mm_n=0; fi
+    return 0
+}
 trap 'gb_prev=${gb:-0}; gadget_bound && gb=1 || gb=0; [ "$pu" = disconnect ] && pu_write connect; exit 0' TERM INT
 # Q10: the cable (usb_port present=) and the gadget binding are part of the key, so both are acted on within a TICK
 src_key() { kp=$(rd $HVP/usb_port); echo "$(rd $CHG/online)|$(rd $CHG/usb_type)|$(hv_state)|${kp%% done=*}|$(gadget_bound && echo bound)"; }
@@ -318,7 +335,7 @@ while :; do
         [ "$tag" != "$lasttag" ] && [ "${state}${want}${applied}${icl}" != "$lastkey" ] && log "$tag"
         lastkey="${state}${want}${applied}${icl}"; lasttag=$tag
     fi
-    pullup; qc_mon
+    pullup; qc_mon; port_mm
     err=""; [ "$applied" != "$want" ] && err=/err
     setprop vendor.a6l.chg.state "$state/$want/${applied:-?}$err" 2>/dev/null
     [ "${ONESHOT:-0}" = 1 ] && exit 0
@@ -327,6 +344,7 @@ while :; do
     while [ $n -lt $TICKS ]; do
         sleep $TICK; n=$((n + 1))
         [ "$(src_key)" != "$seen" ] && break
+        [ "${mm_n:-0}" -gt 0 ] && [ $n -ge $MM_TICKS ] && break        # Q13: look again soon while a mismatch is pending
         if [ -n "$icl" ] && [ $ierr = 0 ]; then
             cur=$(rd $CHG/current_max)
             case "$cur" in ''|*[!0-9]*) ;; *) [ "$cur" -gt "$icl" ] && break;; esac

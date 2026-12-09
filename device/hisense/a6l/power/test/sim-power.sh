@@ -347,7 +347,7 @@ exp "Q10 on a USB host when the guard starts: untouched, nothing logged" "$(sc)/
 i=0; while [ $i -lt 6 ]; do pt "$OUTP"; sleep 0.05; pt "$SDPP"; sleep 0.65; i=$((i + 1)); done
 exp "Q10 present=0 for 50 ms, six times: never disconnected (an unplug counts when read twice)" "$(sc)/$(grep -c 'soft_connect disconnect' $W/q10.log)" connect/0
 echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.2
-exp "Q10 online=0 with the cable in (Q7 glitch, or input suspended): connected, nothing logged" "$(sc)/$(grep -c 'usb:' $W/q10.log)" connect/0
+exp "Q10 online=0 with the cable in (Q7 glitch, or input suspended): connected, nothing done (Q13 says it once)" "$(sc)/$(grep 'usb:' $W/q10.log | grep -v -c 'power path off but the port still reads')/$(grep -c 'power path off but the port still reads' $W/q10.log)" connect/0/1
 echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type
 exp "Q10 cable out -> USB data off" "$(out10)/$(grep -c 'usb: cable out' $W/q10.log)/$(grep -c 'soft_connect disconnect' $W/q10.log)" disconnect/1/1
 sleep 1.2; exp "Q10 still out: disconnect written once (no 'UDC had already stopped' every period)" "$(grep -c 'soft_connect disconnect' $W/q10.log)" 1
@@ -381,6 +381,16 @@ kill $GP 2>/dev/null; wait $GP 2>/dev/null
 : > $H2/guard_log; echo connect > $UF/soft_connect; Q10G > $W/q10l.log 2>&1 & GP=$!; sleep 1.2
 exp "Q10 guard_log present: the guard's lines go to the driver's log channel, not to stdout" "$(grep -c . $W/q10l.log)/$(grep -c '^usb: soft_connect disconnect (online=0 .*present=0 done=0' $H2/guard_log)" 0/1
 kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/guard_log
+# Q13 (9 Dec 2026, t109): the power path is off while the port still reads the cable -> said once per episode, with
+# the port and the input voltage; nothing is written (diagnostic only)
+pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; echo configured > $UF/state; echo connect > $UF/soft_connect
+Q10G > $W/q13.log 2>&1 & GP=$!; sleep 1.2
+exp "Q13 on a host, power path on: nothing said" "$(grep -c 'power path off' $W/q13.log)" 0
+echo 0 > $G/c/online; sleep 1.2
+exp "Q13 power path off, cable still read: said once, no unplug, pull-up untouched" "$(sc)/$(grep -c 'power path off but the port still reads the cable (present=1 done=1 .* | state=idle' $W/q13.log)/$(grep -c 'cable out' $W/q13.log)" connect/1/0
+echo 1 > $G/c/online; sleep 0.8; echo 0 > $G/c/online; sleep 1.2
+exp "Q13 a second episode is said again" "$(grep -c 'power path off but the port still reads' $W/q13.log)/$(grep -c ERROR $W/q13.log)" 2/0
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
 # Q11 (4 Dec 2026, t89): the pull-up write is refused (on the phone: soft_connect system:system 0220, guard root:root
 # without dac_override). A directory in its place refuses the write for every user, root included.
 pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; echo configured > $UF/state
