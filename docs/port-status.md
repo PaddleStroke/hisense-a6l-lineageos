@@ -1788,8 +1788,20 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         - Laptop-side trap, not a phone fault: with two adb servers running (5037 and the Wi-Fi one on
           5038) the second one took the cable after that reset and the first showed no device. The 5038
           server is stopped now.
-        - Not yet tested: a restart with USB debugging saved (early adb, then the service adopting or
-          rebuilding it), unplug and replug, a charger instead of the laptop (charge guard and Quick
+        - **Restart with USB debugging saved, 14:00:49 (`rel2-restart-test.sh`, owner's yes;
+          `t109-kmsg-rel2-boot2.txt`, `t109-logcat-rel2-boot2.txt`): pass.** adb answered 25 s after
+          `adb reboot` (phone uptime 17 s), boot completed after 68 s, and the laptop saw exactly one
+          enumeration (`18d1:4ee7` at 14:01:11) for the whole boot. Order on the phone: init's early-adb
+          rule starts adbd at 13.4 s, `usbd` asks the gadget service for adb at 15.9 s (bound at 16.1 s),
+          and the framework USB service, started at 14:01:36, reads the functions back as "adb, applied"
+          and leaves the gadget alone: no second bind. `persist.sys.usb.config=adb` and the switch survive.
+          No USB-related denial.
+        - Log noise seen at that start, none of it fatal: `UsbPortManager` finds no USB port HAL (none is
+          declared; no Type-C role reporting, as before), `/dev/usb_accessory` is absent (accessory mode
+          is left out on purpose), and the Lineage trust handler asked for the `usb` service once before
+          it was published (a start-up race inside `UsbDeviceManager`, logged as a stack trace under
+          `SystemServiceRegistry`; the trust USB restriction is not set; not seen on the 11:37 boot).
+        - Not yet tested: unplug and replug, a charger instead of the laptop (charge guard and Quick
           Charge with a gadget bound), USB tethering switched on from Settings, the "Use USB for" screen.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
