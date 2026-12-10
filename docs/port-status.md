@@ -1945,7 +1945,29 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         `rel1` and `rel2`).
       - Kits staged and verified in WSL and on the laptop (14:05): `rel3` (system + vendor, keep-data,
         the recovery partition is not part of a kit) and `rel3-revert` (back to `rel2`: system
-        `4659a220`, vendor `6bf64b70`). Not flashed. The `rel1` pair stays until `rel3` has booted.
+        `4659a220`, vendor `6bf64b70`).
+      - **`rel3` flashed on the spare 10 Dec 14:24-14:31 (t110, owner's yes).** Kit tool: predecessor
+        verified, boot and dtbo skipped, vendor and system written with read-back, invariants
+        unchanged. adb on USB 15 s after the restart, boot complete after 67 s, `24.0-20261210`,
+        user/release-keys, Enforcing, data kept. Denials in the boot: the same 50 as the `rel2` boot,
+        plus two from my own `ls`/`grep` as shell on the switch script and the guard. No fatal
+        exception.
+      - **The switch answers on the phone (14:33, `recsw.sh check`, writes nothing):** the service
+        starts in its domain and finishes in 3 s; the partition holds the diagnostic recovery
+        (`8ecb8e9e...b304`); the diagnostic image would give the same hash (manifest ok); the Lineage
+        image would give `4f2bbc72...881a`, the release's record. No denial for its domain.
+      - Bootloader message: the direct read in the diagnostic recovery printed nothing (one toybox
+        start per block device, slow there, hit the script's 20 s limit; corrected in
+        `mk-flash-rel3.sh` for the next visit). Settled by inference instead: the kit tool checks at
+        every flash that the first 4 KiB of misc are empty or `bootonce-bootloader`
+        (`RomUpdateEngineV1.py:83-85`), and it runs after an `adb reboot recovery`, on which init
+        writes `boot-recovery` into an empty command field. The check passed again today, so the
+        command field holds `bootonce-bootloader`, init leaves it alone, and a restart into recovery
+        stays one-shot. misc as a whole (1 MiB hash `ade06376`) is unchanged since 9 Dec.
+      - Kits: the `rel1` pair is kept after all: `rel1-revert` holds the only staged copy of the v35
+        debug images (the last build with root). Kept pairs: `rel1`, `rel2`, `rel3`.
+      - Next, each with the owner's yes: `diag-force`, `lineage`, restart into the Lineage recovery,
+        local update, `diag`.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
