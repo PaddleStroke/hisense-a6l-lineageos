@@ -1990,7 +1990,38 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         `ro.adb.secure=1`, `ro.debuggable=0`, so adb is off until "Advanced > Enable ADB" on the phone
         (`recovery.cpp:651` sets `ro.adb.secure.recovery=0`). `otacerts.zip` holds the release certificate,
         the same one the rel3 package carries. fstab: system/vendor erofs, cache/data/metadata ext4.
-      - Next, each with the owner's yes: restart into the Lineage recovery, local update, `diag`.
+      - **First start of the Lineage recovery, t111, 10 Dec 21:21-21:33** (owner's yes for the restart;
+        `lineage-recovery-start.sh`: slot checked = lineage, Android's log saved, `adb reboot recovery`
+        at 21:21:24). Result, from the owner at the phone:
+          - It starts: the "Lineage Recovery" menu is drawn on the LCD and takes input (so
+            `a6l_simplefb` on the bootloader's framebuffer and the touch/key input work there).
+          - **/cache does not mount**: four lines "Failed to mount /cache: Permission denied" at the
+            bottom of the screen. The recovery ramdisk has **no `/cache` directory**
+            (`lineage-recovery-cache-dir.sh`: missing from the image and from `out-user/recovery/root`;
+            the system root has one). The board config sets `BOARD_CACHEIMAGE_PARTITION_SIZE` but no
+            `BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE`. Most probable cause, not confirmed from the recovery's
+            own log (not readable, below). The partition itself is fine: Android mounts it
+            (`mmcblk1p45 on /cache type ext4 (rw,...)`, 1 % used). **Blocks the update from Settings**
+            (uncrypt's block map and the recovery's command and logs live on /cache).
+          - **No "Enable ADB"** under Advanced (entries: Enter fastboot, Reboot to bootloader, Reboot to
+            recovery, View recovery logs, Power off). By design: `recovery_main.cpp:500` removes it
+            unless the build type is userdebug. My earlier note that it would be there was wrong.
+          - **No USB in "Apply update > Apply from ADB"**: 25 s watched, nothing on the laptop's bus, no
+            line in the laptop's kernel log after the disconnect at 21:21:25. Cause open. Suspects:
+            the ramdisk carries 3 modules (`a6l_simplefb`, `edt-ft5x06`, `sdhci-msm`) against the 135
+            Android loads from vendor, `qcom_smbx` (charger, cable detection) among them; or the
+            `soft_connect` gate in `init.recovery.qcom.rc` (kernel `a6l_manual_usb=1`) not firing or
+            denied. The battery went 100 -> 97 % in the 12 min there on the laptop port (no charging,
+            which fits a missing charger driver).
+          - Exit by "Reboot system now": Android back at 21:33, rel3, Enforcing, boot reason
+            `recovery`, adb fine, 46 denials (as before), no fatal exception. Slot still = lineage.
+      - Consequence: the rel3 Lineage recovery can neither take an update from Settings nor receive one
+        from a laptop. For rel4: a `/cache` mount point in the recovery ramdisk; USB in the recovery
+        (modules and/or gate); and a way to see the recovery's logs from Android afterwards (with
+        /cache mounted the recovery writes `/cache/recovery/last_log` and `last_kmsg`; reading them
+        needs a domain that may, the shell cannot list /cache).
+      - Next, each with the owner's yes: `diag` (put the kit tool's recovery back; needed to flash rel4
+        by kit, and the only working rescue), then rel4.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
