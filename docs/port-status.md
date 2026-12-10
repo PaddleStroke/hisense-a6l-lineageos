@@ -1966,8 +1966,19 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         stays one-shot. misc as a whole (1 MiB hash `ade06376`) is unchanged since 9 Dec.
       - Kits: the `rel1` pair is kept after all: `rel1-revert` holds the only staged copy of the v35
         debug images (the last build with root). Kept pairs: `rel1`, `rel2`, `rel3`.
-      - Next, each with the owner's yes: `diag-force`, `lineage`, restart into the Lineage recovery,
-        local update, `diag`.
+      - First recovery write by the switch, 10 Dec 16:57 (owner's yes for this write): `recsw.sh diag-force`
+        rewrote the diagnostic recovery over itself. `writing diag (5206 blocks, then 11178 of zeroes)
+        over diag`, then `RESULT mode=diag-force ok slot=diag sha256=8ecb8e9e... written and read back
+        (was diag, tries 1)`, 4 s for the write and read-back, service stopped, no denial for
+        `vendor_install_recovery`. A same-content rewrite reads back the same hash whether or not the
+        bytes landed, so the proof is `/proc/diskstats` for the recovery partition (`recsw-diskstats.sh`,
+        read-only): 131072 sectors written since boot = exactly one 64 MiB slot, in 131 writes.
+        `check` afterwards: slot = diag `8ecb8e9e`, Lineage would give `4f2bbc72`. Phone unchanged:
+        Enforcing, 100 %, up 2 h 27, no restart.
+      - Known gap in the switch: it judges a write by the read-back hash only and logs the `dd` exit
+        codes only when the hash is wrong. That is enough for `diag` / `lineage` (the hash must change).
+      - Next, each with the owner's yes: `lineage`, restart into the Lineage recovery, local update,
+        `diag`.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
