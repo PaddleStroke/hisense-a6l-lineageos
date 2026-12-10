@@ -2030,7 +2030,41 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         refuses (it wants empty or `bootonce-bootloader`); misc's 1 MiB hash will also differ from
         `ade06376`. The flash script must read misc first and put the message right from the diagnostic
         recovery's root shell before the tool runs and before the restart.
-      - Next: rel4 with the recovery fixes (cache mount point, USB, logs), flashed by kit with the owner's yes.
+      - **Causes of the two recovery defects, from the recovery's compiled policy** (10 Dec 22:00;
+        `rel4-recovery-policy2.sh` / `-policy3.sh` decompile the ramdisk's `sepolicy` with the tree's
+        `checkpolicy -b -C`). Both are denials; the denial lines themselves were not seen (no log).
+          - /cache: the recovery domain may `mounton` `rootfs`, `tmpfs` and `metadata_file` directories,
+            not `cache_file`. The build leaves `/cache` out of the recovery ramdisk when no cache image
+            type is set (`IGNORE_CACHE_LINK` in `core/Makefile`), so the recovery's `init.rc` creates it
+            (`mkdir /cache`) and init labels it `cache_file` from file_contexts. (My first wording, "no
+            folder to mount onto", was half right: the folder exists at run time, with the wrong label.)
+          - USB: with `a6l_manual_usb=1` the pull-up needs a write to the UDC's `soft_connect`. In
+            Android it is written from `/vendor/etc/init` (domain `vendor_init`, which has
+            `sysfs_udc:file` write); in the recovery `/init.recovery.qcom.rc` runs as `init`, which has
+            only directory rules on `sysfs_udc`. The charger-driver suspicion is dropped: the DTS has
+            `dr_mode = "peripheral"`, dwc3 and the gadget are built in.
+          - Logs: no change needed. With /cache mounted, `copy_logs` writes `/cache/recovery/log`,
+            `last_log` and `last_kmsg` (the recovery has `kernel:system syslog_read`) whenever an install,
+            sideload or wipe was started, and Android's `BootReceiver` puts `log` and `last_kmsg` into
+            dropbox (`SYSTEM_RECOVERY_LOG`, `SYSTEM_RECOVERY_KMSG`), which the shell reads with
+            `dumpsys dropbox --print`. There is no pstore on this kernel (no `SYSTEM_LAST_KMSG`).
+      - **Fix for rel4** (b390410): `rom/release/recovery/sepolicy/vendor/a6l_recovery.te`, two rules
+        inside `recovery_only` (`allow recovery cache_file:dir { getattr mounton };` as the platform does
+        for /metadata, and `allow init sysfs_udc:file w_file_perms;`), dir added in
+        `BoardConfig-release.mk`. Android's own vendor policy does not change. Checked before the build
+        (`rel4-recovery-policy-check.sh`): the last `recovery_sepolicy.conf` of out-user plus the two
+        rules compiles with the platform's 1998 neverallow lines (exit 0), and the same check fails on a
+        forbidden rule (`init cache_file:file execute`, domain.te:2052). `check-a6l-sepolicy.sh` does not
+        cover these rules (it compiles with `target_recovery=false`). 4 new checks in
+        `test-rom-static.sh`, all ok (the file's 14 older failures are unchanged).
+      - **Bootloader message at the rel4 flash** (`mk-flash-rel4.sh <kit date>`, `sim-bcb-fix.sh` 9 checks):
+        in the diagnostic recovery, before the kit tool, the script reads the first 4 KiB of misc; if they
+        are exactly `boot-recovery` + zeroes (`8698abf4`) it writes back `bootonce-bootloader` + zeroes
+        (`8ac9baa0`, the September-to-10-Dec state) and reads it back; any content other than empty,
+        bootonce-bootloader or that block stops the script before the tool. One 4 KiB write to misc outside
+        the kit tool: named in the question to the owner before the flash.
+      - Next: rel4 (rel3 + the two recovery rules) built, signed, staged, flashed by kit with the owner's
+        yes; then `lineage`, restart into the recovery, "Apply from ADB" (USB and saved logs), local update.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
