@@ -2020,8 +2020,17 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         (modules and/or gate); and a way to see the recovery's logs from Android afterwards (with
         /cache mounted the recovery writes `/cache/recovery/last_log` and `last_kmsg`; reading them
         needs a domain that may, the shell cannot list /cache).
-      - Next, each with the owner's yes: `diag` (put the kit tool's recovery back; needed to flash rel4
-        by kit, and the only working rescue), then rel4.
+      - **Diagnostic recovery back in the slot, 10 Dec 21:38** (owner's yes for this write): `recsw.sh diag`:
+        `writing diag ... over lineage`, `RESULT mode=diag ok slot=diag sha256=8ecb8e9e... (was lineage,
+        tries 1)`; `check` = diag; 131072 sectors written since this boot; no denial; phone not restarted.
+        The switch has now done the full round trip diag -> lineage -> diag from Android.
+      - To handle at the next kit flash: the Lineage recovery ran once and left by "Reboot system now",
+        so it has most probably cleared the bootloader message. `adb reboot recovery` will then make init
+        write `boot-recovery`, which the diagnostic recovery does not clear and the kit tool's check
+        refuses (it wants empty or `bootonce-bootloader`); misc's 1 MiB hash will also differ from
+        `ade06376`. The flash script must read misc first and put the message right from the diagnostic
+        recovery's root shell before the tool runs and before the restart.
+      - Next: rel4 with the recovery fixes (cache mount point, USB, logs), flashed by kit with the owner's yes.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
