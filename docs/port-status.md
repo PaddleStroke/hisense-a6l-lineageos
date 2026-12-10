@@ -1928,16 +1928,31 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         unsigned target-files has the switch, partition hash with the diagnostic image `8ecb8e9e...b304`
         (the kit tool's value), with this build's Lineage recovery `1ec8f974...5a00`. **The sign phase
         was refused by the script's own disk check** (10:13): C: had 47.4 GiB free and the check wants
-        48 (8 + the 40 GiB the vhdx might grow while signing). Not overridden: that is the owner's
-        call. Sign, ota and images can be run later from the build output
-        (`A6L_TAG=rel3 build-release.sh sign ota images`).
+        48 (8 + the 40 GiB the vhdx might grow while signing). Not overridden without the owner.
+      - **`rel3` signed and complete (10 Dec 14:02).** With the owner's yes, the sign phase ran with
+        `A6L_ACCEPT_VHDX_RISK=1` for that one run (13:51-13:58); ota and images ran under the normal
+        check. Images: boot `903db5a0` and dtbo `69251122` (unchanged), system `984c910d`, vendor
+        `95305c25`, recovery `38704f49`. Recovery partition hash once written by the switch:
+        diagnostic `8ecb8e9e...b304`, Lineage `4f2bbc72...881a` (the unsigned build's `1ec8f974` no
+        longer applies: signing changes the recovery's keys). Package
+        `lineage-24.0-20261210-UNOFFICIAL-gsi_a6l-signed.zip`, post-timestamp 1796893335.
+      - Independent look at the finished vendor image (`rel3-image-look.sh`): switch script, rc and
+        charge guard equal the repository; the Lineage recovery in vendor equals the release's
+        `recovery.img`; diagnostic image and manifest give `8ecb8e9e`; file label present; no rule on
+        misc; the simulation run on the image's own files passes (26). Against `rel2`: five files
+        added (the switch), one policy line (its label), and 17 modules that differ by their 20-byte
+        build id only (same size, sections, srcversion and vermagic; the same 17 differed between
+        `rel1` and `rel2`).
+      - Kits staged and verified in WSL and on the laptop (14:05): `rel3` (system + vendor, keep-data,
+        the recovery partition is not part of a kit) and `rel3-revert` (back to `rel2`: system
+        `4659a220`, vendor `6bf64b70`). Not flashed. The `rel1` pair stays until `rel3` has booted.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
         this PC also write to C: (their scratch builds, about 1.7 GiB).
       - Laptop: `flash-rel3.sh` / `flash-rel3-revert.sh` written (not run). They send the spare into the
         diagnostic recovery over adb and read the first 4 KiB of misc there, read-only, before the kit
-        tool runs. Kits are not staged yet (they need the signed images).
+        tool runs.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.

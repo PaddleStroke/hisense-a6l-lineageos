@@ -70,6 +70,8 @@ run none;  expect "no mode refused" "RESULT mode=none FAIL unknown mode"
 cp $T/diag.want $T/diag.want.ok; echo 0000000000000000000000000000000000000000000000000000000000000000 > $T/diag.want
 run diag-force; expect "diag refused when the manifest does not match" "FAIL the diagnostic image does not give the hash of its manifest: nothing written"
 cp $T/diag.want.ok $T/diag.want
+# (images copied out of an unpacked vendor image arrive read-only: make the copies writable first)
+chmod u+w $T/lin.img $T/diag.img $T/diag.want 2> /dev/null
 cp $T/lin.img $T/lin.ok; head -c 3145000 $T/lin.ok > $T/lin.img
 run lineage; expect "image that is not whole blocks refused" "FAIL image lineage missing or malformed"
 { printf 'NOTABOOT'; head -c 3145720 /dev/zero; } > $T/lin.img
