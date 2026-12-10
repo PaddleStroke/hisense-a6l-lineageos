@@ -248,6 +248,12 @@ exp "recovery switch: one service, mode from the property with a default" "$(gre
 exp "recovery switch: no seclabel, label by file context" "$(grep -c seclabel.u:r $D/release/recovery-switch/init.a6l-recovery-switch.rc)/$(grep -c 'a6l-recovery-switch\\.sh  *u:object_r:vendor_install_recovery_exec:s0' $D/release/recovery-switch/sepolicy/vendor/file_contexts)" 0/1
 exp "recovery switch: no policy rule of its own (the platform domain as it is)" "$(ls $D/release/recovery-switch/sepolicy/vendor | tr '\n' ' ')" "file_contexts "
 exp "recovery switch: the script uses no ioctl tool and never touches misc" "$(grep -v '^#' $D/release/recovery-switch/a6l-recovery-switch.sh | grep -c 'blockdev\|by-name/misc')" 0
+# recovery policy (rel4, 10 Dec 2026): /cache mount point and USB pull-up, in the recovery's policy only
+RPT=$D/release/recovery/sepolicy/vendor/a6l_recovery.te
+exp "recovery policy: the release board file adds the dir, unconditionally" "$(grep -c '^BOARD_VENDOR_SEPOLICY_DIRS += device/hisense/a6l/rom/release/recovery/sepolicy/vendor$' $D/release/BoardConfig-release.mk)" 1
+exp "recovery policy: two rules, both inside recovery_only" "$(grep -c '^recovery_only(' $RPT)/$(grep -c '^  allow ' $RPT)/$(grep -c '^allow ' $RPT)/$(ls $D/release/recovery/sepolicy/vendor | tr '\n' ' ')" "1/2/0/a6l_recovery.te "
+exp "recovery policy: mount on /cache, write the UDC pull-up" "$(grep -c '^  allow recovery cache_file:dir { getattr mounton };$' $RPT)/$(grep -c '^  allow init sysfs_udc:file w_file_perms;$' $RPT)" 1/1
+exp "recovery policy: the recovery rc still releases the pull-up after a bind" "$(grep -c 'write /sys/class/udc/a800000.usb/soft_connect connect' $D/release/recovery/init.recovery.qcom.rc)" 2
 exp "sleep: one Image hash in the boot tool, the recovery prebuilts and the release build" "$(cat $D/../../../../tools/Prepare-RomV2Boot.py $D/../../../../tools/release/stage-release-prebuilts.sh $D/../../../../tools/release/build-release.sh | grep -c 662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba)" 3
 exp "sleep: the release ships boot 903db5a0 and its kernel blob" "$(grep -c -E 'BOOT_INST_SHA=903db5a00a005d851f303c569efea168494ebf17c35995d0a1cc6839d6f44983|sha_is \$RP/Image.gz-dtb 7dbeed3ad012f5e7014a0a507504080666c91afb3619a013d0f1869411daf4cb' $D/../../../../tools/release/build-release.sh)" 2
 exp "sleep: the release build asks for the sleep variant" "$(grep -c 'export A6L_INSTALLED_KERNEL_VARIANT=mpm A6L_MPM_KERNEL_IMAGE=' $D/../../../../tools/release/build-release.sh)" 1

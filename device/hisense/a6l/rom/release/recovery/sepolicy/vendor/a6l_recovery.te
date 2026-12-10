@@ -1,0 +1,18 @@
+# A6L Lineage recovery (rel4, 10 Dec 2026). Found at the first start of the rel3 recovery on the spare (t111): the menu
+# works, but /cache does not mount and there is no USB in "Apply from ADB". Both are denials in the RECOVERY's policy.
+# Everything here is inside recovery_only: the vendor policy Android itself runs with does not change.
+recovery_only(`
+  # /cache. The release builds no cache image (no BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE), so the build leaves /cache out of
+  # the recovery ramdisk (IGNORE_CACHE_LINK) and the recovery's init creates it at run time (mkdir /cache), labelled
+  # cache_file from file_contexts (rootfs keeps in-core labels). The platform lets the recovery mount on rootfs, tmpfs
+  # and metadata_file directories only: mount(/cache) = "Permission denied", four times on the screen. Without /cache
+  # the recovery cannot read the Updater's block map and command, nor save its logs. Same form as the platform's own
+  # rule for /metadata (system/sepolicy/private/recovery.te: allow recovery metadata_file:dir { getattr mounton }).
+  allow recovery cache_file:dir { getattr mounton };
+
+  # USB. The kernel runs with a6l_manual_usb=1: the D+ pull-up is released only by writing "connect" to the UDC's
+  # soft_connect after every bind. In Android that write comes from /vendor/etc/init (vendor_init, which may write
+  # sysfs_udc); in the recovery it comes from /init.recovery.qcom.rc, which runs as init, and init has no file rule on
+  # sysfs_udc: the write is denied, the pull-up stays off and the host sees nothing at all.
+  allow init sysfs_udc:file w_file_perms;
+')

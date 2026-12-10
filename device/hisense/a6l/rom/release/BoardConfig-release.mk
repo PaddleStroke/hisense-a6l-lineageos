@@ -54,6 +54,8 @@ TARGET_USERIMAGES_USE_EXT4 := true
 # persist.vendor.recovery_update=true (Updater preference "Update recovery", off by default). First install: fastboot.
 BOARD_RECOVERY_KERNEL_MODULES := $(wildcard device/hisense/a6l/rom/release/prebuilt/recovery-modules/*.ko)
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := $(BOARD_RECOVERY_KERNEL_MODULES)
+# Rules for the recovery's own policy only (recovery_only): mount /cache, release the USB pull-up (rel4, 10 Dec 2026).
+BOARD_VENDOR_SEPOLICY_DIRS += device/hisense/a6l/rom/release/recovery/sepolicy/vendor
 
 # --- recovery switch (10 Dec 2026, rom/release/release.mk): file label of /vendor/bin/a6l-recovery-switch.sh, which runs
 # in the platform domain vendor_install_recovery. No rule is added to that domain.
