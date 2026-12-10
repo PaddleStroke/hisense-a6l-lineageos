@@ -1,0 +1,33 @@
+# A6L recovery switch (10 Dec 2026): /vendor/bin/a6l-recovery-switch.sh writes the Lineage recovery or the diagnostic
+# recovery into the recovery partition from the running Android and reads it back. Release builds made with
+# A6L_RECOVERY_SWITCH=1 only (rom/release/release.mk).
+#
+# From the computer:  adb shell setprop debug.a6l.recovery check        (or diag, lineage, diag-force, lineage-force)
+#                     adb logcat -d -s a6l_recsw
+# To run the same mode twice, set the property to idle in between: a trigger fires when the value changes.
+# debug.* can be set by the adb shell (and by system apps), not by ordinary apps.
+#
+# One service, so that two writes can never overlap: init does not start a oneshot service that is still running. The
+# mode reaches the script as an argument that init expands when it starts the service; the script reads no property.
+# No seclabel: the script is labelled vendor_install_recovery_exec (recovery-switch/sepolicy/vendor/file_contexts) and
+# runs in the platform domain vendor_install_recovery, which may write the recovery partition and nothing else.
+service a6l_recovery_switch /vendor/bin/a6l-recovery-switch.sh ${debug.a6l.recovery:-none}
+    user root
+    group root
+    disabled
+    oneshot
+
+on property:debug.a6l.recovery=check
+    start a6l_recovery_switch
+
+on property:debug.a6l.recovery=diag
+    start a6l_recovery_switch
+
+on property:debug.a6l.recovery=lineage
+    start a6l_recovery_switch
+
+on property:debug.a6l.recovery=diag-force
+    start a6l_recovery_switch
+
+on property:debug.a6l.recovery=lineage-force
+    start a6l_recovery_switch

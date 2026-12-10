@@ -1858,6 +1858,86 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         - Not yet tested: traffic through the tether (needs a recorder running on the laptop, since the
           laptop drops off the PC), Quick Charge from a low battery on a release build (current, heat),
           the "Use USB for" screen by hand.
+    - **Update from Settings: route, and the recovery switch (10 Dec).** The owner dropped the tethering
+      repeat (not a feature they use) and asked to move on to updates from Settings, the gate for the main
+      phone.
+      - What an update needs here (non-A/B): the Updater hands the package to the **recovery**, which
+        writes system, vendor and boot and restarts. The Updater of this tree has "Install local update"
+        (`UpdateImporter`), so a first test needs nothing published. It refuses a package only if its
+        timestamp is **older** than the running build's (`InstallUtils.getBlockedReason`, strict `<`).
+        `origin/main` has no `updater/a6l.json`, so "check for updates" on the spare shows an error until
+        the feed is published (publishing needs the owner's yes).
+      - The obstacle: the spare's recovery partition holds the diagnostic recovery V75-usb (`8ecb8e9e`,
+        written 27 Sep through EDL entered from **stock** Android). It is the flashing tool's transport and
+        the only proven rescue, and it cannot install an update. The Lineage recovery (`recovery.img` of
+        the release, also `/vendor/etc/recovery.img`, byte-identical) has never run on the phone. Fastboot
+        is unreliable on this ABL and has no RAM boot; EDL entry from our kernel is unproven. Writing the
+        Lineage recovery over the diagnostic one would therefore have no proven way back.
+      - **Recovery switch** (owner's yes, 10 Dec): `rom/release/recovery-switch/`. From the running
+        Android, `adb shell setprop debug.a6l.recovery check|diag|lineage|diag-force|lineage-force` starts
+        one init service that writes the chosen image plus zeroes up to 64 MiB into the recovery partition,
+        drops the page cache, reads the partition back and compares its sha256 (three tries, then a loud
+        failure); result in `logcat -s a6l_recsw`. `check` writes nothing. The partition hash with the diagnostic image is exactly the one the flashing
+        tools pin (`8ecb8e9e…b304`): the image is shipped without its zero tail (21,323,776 bytes) and
+        refused unless image + zeroes gives the hash of its manifest.
+        - Policy: the script is labelled `vendor_install_recovery_exec` and runs in the platform's own
+          domain for this job (`system/sepolicy/vendor/vendor_install_recovery.te`: recovery partition rw,
+          drop_caches, vendor shell and toolbox). No rule is added. Images under `/vendor/etc`,
+          `/dev/zero`, the by-name links, logd and reading `debug.*` are open to every domain; the shell
+          may set `debug.*`. No ioctl is used (the partition size is probed by reading its last block and
+          one past it).
+        - A first version also let `check` read the bootloader message (one read-only rule on
+          `misc_block_device`). The release build stopped on it at the policy link (09:58): the platform
+          forbids misc to every domain but a named few (`neverallow`, `private/domain.te`). Rule and read
+          removed. `check-a6l-sepolicy.sh user` had passed that rule: it linked against the userdebug plat
+          of `out/`, where secilc fails at the known mediacodec mismatch and reports nothing after its
+          first failure. The check now uses the user build's own intermediates (`out-user`) when they
+          exist, and warns when it cannot. Proved at 10:14 (`sepcheck-negative.sh`): the tree passes
+          with `intermediates=out-user`, and the same tree plus that rule fails on
+          `misc_block_device` (`domain.te:1721`).
+        - Opt-in at build time: `A6L_RECOVERY_SWITCH=1`, which `build-release.sh` sets unless told 0 (also
+          recorded in the pipeline's prep record). **Open decision before the main phone**: with the
+          switch, whoever may use adb on the phone (and any system-uid app) can install the diagnostic
+          recovery, which gives a root shell.
+        - Checked off the phone: `tests/sim-recovery-switch.sh` (toybox, dash) 26 checks with stand-in
+          images and with the real two; `a6l_selinux_prep.py services --prep` (the service gets its
+          domain); 8 checks in `rom/tests/test-rom-static.sh` (that test's 15 other failures, all in the
+          debug boot-log simulation, are the same on the last commit).
+      - **The bootloader message matters for the first start of the Lineage recovery.** In this tree
+        `reboot recovery` makes init write `boot-recovery` into misc when the command field is empty
+        (`init/reboot.cpp`), and only a recovery that runs the `recovery` program clears it. Every kit
+        flash so far passed the tool's check "message empty or `bootonce-bootloader`" after
+        `adb reboot recovery`, and misc is not all zeroes (1 MiB hash `ade06376`), so the spare most
+        probably still carries `bootonce-bootloader` from an old `reboot bootloader`: init then leaves the
+        message alone and the restart into recovery is one-shot (PMIC reboot reason). The first 4 KiB
+        cannot be told from the records (the tool keeps only the 1 MiB hash, and misc has other content
+        further in), and Android may not read misc outside a few platform domains. To be confirmed from
+        the diagnostic recovery's root shell at the `rel3` kit flash, before the first restart into the
+        Lineage recovery: with that command present, a Lineage
+        recovery that fails to start costs one forced power cycle and Android is back. Once the Lineage
+        recovery has run, it clears the message; from then on `adb reboot recovery` writes
+        `boot-recovery`, which the diagnostic recovery does not clear (its root shell can).
+      - Order of the test, each step with the owner's yes: flash `rel3` by kit (and read the first
+        4 KiB of misc there); `check`; `diag-force`
+        (rewrites the same image: proves the write path at no risk); `lineage`; restart into the Lineage
+        recovery (screen, keys, adb, exit to Android); "Install local update" with a release package;
+        `/cache/recovery/last_log`; `diag` to put the flashing transport back.
+      - Builds of `rel3` on 10 Dec. 09:25-09:44 without the switch: all phases pass (never staged,
+        replaced). 09:45-09:58 with the switch and the misc rule: stopped at the policy link (above).
+        10:00-10:13 with the switch and no rule: check, prep and build pass (build 11 min); the
+        unsigned target-files has the switch, partition hash with the diagnostic image `8ecb8e9e...b304`
+        (the kit tool's value), with this build's Lineage recovery `1ec8f974...5a00`. **The sign phase
+        was refused by the script's own disk check** (10:13): C: had 47.4 GiB free and the check wants
+        48 (8 + the 40 GiB the vhdx might grow while signing). Not overridden: that is the owner's
+        call. Sign, ota and images can be run later from the build output
+        (`A6L_TAG=rel3 build-release.sh sign ota images`).
+      - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
+        (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
+        `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
+        this PC also write to C: (their scratch builds, about 1.7 GiB).
+      - Laptop: `flash-rel3.sh` / `flash-rel3-revert.sh` written (not run). They send the spare into the
+        diagnostic recovery over adb and read the first 4 KiB of misc there, read-only, before the kit
+        tool runs. Kits are not staged yet (they need the signed images).
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
@@ -2185,7 +2265,9 @@ Release path (same branch):
 Release build status: `build-release.sh check` passes in WSL except the disk-image guard (C: 111 GiB free, ext4.vhdx
 890/1024 GiB: a build could grow it by 134 GiB). Compact the vhdx or free C: first, or accept the risk explicitly.
 
-**Attended tests still owed** (spare phone first; none done):
+**Attended tests still owed** (spare phone first; none done). 10 Dec: items 2, 4 and 6 no longer go through
+fastboot; the recovery is written from Android by the recovery switch of `rel3` (see "Update from Settings: route,
+and the recovery switch" above), and the first update is installed from a local file.
 1. First release build: `build-release.sh all`, then the offline OTA checks it runs.
 2. Back up the `recovery` partition from the diagnostic recovery, then fastboot-flash the Lineage recovery and boot
    it from the bootloader menu: screen, volume/power keys, touch, adb. This test leaves Android untouched.

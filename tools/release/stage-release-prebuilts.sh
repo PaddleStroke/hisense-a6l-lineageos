@@ -74,4 +74,29 @@ python3 $R/tools/check-module-abi.py --vermagic "$VERMAGIC" ${SYMVERS:+--symvers
   { echo "recovery modules do not match kernel ${A6L_KERNEL:-v67} ($IMG_SHA): refused"; rm -rf $P; exit 1; }
 echo "recovery kernel ${A6L_KERNEL:-v67}${A6L_INSTALLED_KERNEL_VARIANT:+ ($A6L_INSTALLED_KERNEL_VARIANT)} Image ${IMG_SHA:0:16} DTB $(sha256sum < $DT/rom-v2.dtb | cut -c1-16)"
 ( cd $P && sha256sum Image.gz-dtb dtbo.img recovery-modules/*.ko ) | sed 's/^/keep /'
+# recovery switch (10 Dec 2026, rom/release/release.mk, A6L_RECOVERY_SWITCH=1): the diagnostic recovery V75-usb, the image
+# in the spare's recovery partition since 27 Sep (8ecb8e9e, docs/usbrec-20260926.md). The file is the whole 64 MiB
+# partition; only its content goes into vendor (a whole number of 4 KiB blocks), the switch writes the zeroes itself and
+# checks the result against diag.slot.sha256 = the hash of the whole partition.
+if [ "${A6L_RECOVERY_SWITCH:-0}" = 1 ]; then
+  mkdir -p $P/recovery-switch
+  python3 - $X/recovery-v75usb-candidate-20260925/recovery-diagnostic-unsigned.img $P/recovery-switch <<'PY'
+import hashlib, sys
+WANT = '8ecb8e9e4c5289cfe63c23eb32b749178935a6588673cea3a1b1ebee3c94b304'; SIZE = 67108864; BS = 4096
+b = open(sys.argv[1], 'rb').read()
+if len(b) != SIZE or hashlib.sha256(b).hexdigest() != WANT:
+    sys.exit('diagnostic recovery image is not V75-usb 8ecb8e9e (%s)' % sys.argv[1])
+if b[:8] != b'ANDROID!':
+    sys.exit('diagnostic recovery image has no boot header')
+n = -(-len(b.rstrip(b'\0')) // BS) * BS
+if any(b[n:]) or hashlib.sha256(b[:n] + bytes(SIZE - n)).hexdigest() != WANT:
+    sys.exit('diagnostic recovery image: content + zeroes does not give the partition hash')
+open(sys.argv[2] + '/diag.img', 'wb').write(b[:n])
+open(sys.argv[2] + '/diag.slot.sha256', 'w', newline='\n').write(WANT + '\n')
+print('recovery switch: diagnostic recovery V75-usb staged, %d bytes of content, partition hash %s' % (n, WANT[:16]))
+PY
+  ( cd $P && sha256sum recovery-switch/diag.img recovery-switch/diag.slot.sha256 ) | sed 's/^/keep /'
+else
+  echo "recovery switch: not staged (A6L_RECOVERY_SWITCH is not 1)"
+fi
 echo STAGE_RELEASE_PASS

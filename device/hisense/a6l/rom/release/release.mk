@@ -28,3 +28,18 @@ PRODUCT_COPY_FILES += \
 # mainline-based kernel, which has no entry in that list by construction, and the update package does not carry a kernel
 # built here anyway (make-ota-from-signed.sh injects the A6L boot image). The HAL part of the VINTF check stays on.
 PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
+
+# --- recovery switch (10 Dec 2026; rom/release/recovery-switch/): the running Android can write the Lineage recovery
+# or the diagnostic recovery V75-usb into the recovery partition and read it back (adb shell setprop
+# debug.a6l.recovery check|diag|lineage). Needed to try the Lineage recovery at all: fastboot is unreliable on this
+# bootloader and the emergency download mode is proven from the original system only, so without the switch there is no
+# proven way back to the diagnostic recovery. Opt-in, A6L_RECOVERY_SWITCH=1 (tools/release/build-release.sh sets it
+# unless told 0): with it, whoever may use adb on the phone can install the diagnostic recovery, which gives a root
+# shell. The diagnostic image (21 MB of content) is staged by tools/release/stage-release-prebuilts.sh.
+ifeq ($(A6L_RECOVERY_SWITCH),1)
+PRODUCT_COPY_FILES += \
+    device/hisense/a6l/rom/release/recovery-switch/a6l-recovery-switch.sh:$(TARGET_COPY_OUT_VENDOR)/bin/a6l-recovery-switch.sh \
+    device/hisense/a6l/rom/release/recovery-switch/init.a6l-recovery-switch.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.a6l-recovery-switch.rc \
+    device/hisense/a6l/rom/release/prebuilt/recovery-switch/diag.img:$(TARGET_COPY_OUT_VENDOR)/etc/a6l-recovery/diag.img \
+    device/hisense/a6l/rom/release/prebuilt/recovery-switch/diag.slot.sha256:$(TARGET_COPY_OUT_VENDOR)/etc/a6l-recovery/diag.slot.sha256
+endif

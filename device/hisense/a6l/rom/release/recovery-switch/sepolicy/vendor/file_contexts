@@ -1,0 +1,5 @@
+# A6L recovery switch (10 Dec 2026): the script runs in the platform's own domain for writing the recovery partition
+# (system/sepolicy/vendor/vendor_install_recovery.te), like the /vendor/bin/install-recovery.sh the release tools make.
+# No rule of its own: that domain already may write the recovery partition, drop the page cache and run the vendor shell
+# and toolbox; the images under /vendor/etc, /dev/zero, the by-name links and logd are open to every domain.
+/vendor/bin/a6l-recovery-switch\.sh         u:object_r:vendor_install_recovery_exec:s0

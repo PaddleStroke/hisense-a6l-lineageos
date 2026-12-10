@@ -55,6 +55,12 @@ TARGET_USERIMAGES_USE_EXT4 := true
 BOARD_RECOVERY_KERNEL_MODULES := $(wildcard device/hisense/a6l/rom/release/prebuilt/recovery-modules/*.ko)
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := $(BOARD_RECOVERY_KERNEL_MODULES)
 
+# --- recovery switch (10 Dec 2026, rom/release/release.mk): file label of /vendor/bin/a6l-recovery-switch.sh, which runs
+# in the platform domain vendor_install_recovery. No rule is added to that domain.
+ifeq ($(A6L_RECOVERY_SWITCH),1)
+BOARD_VENDOR_SEPOLICY_DIRS += device/hisense/a6l/rom/release/recovery-switch/sepolicy/vendor
+endif
+
 # --- OTA: non-A/B full block OTA, installed by the recovery above
 AB_OTA_UPDATER := false
 TARGET_OTA_ASSERT_DEVICE := a6l

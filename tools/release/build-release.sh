@@ -18,7 +18,7 @@
 #     images  fastboot-ready boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS
 #     all     = check prep build sign ota images
 #   e.g.  wsl -u a6l -e env A6L_TAG=rel1 bash /mnt/c/Users/Pierre/Desktop/A6L/tools/release/build-release.sh check
-# Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_C_FLOOR_GIB (default 20), A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE.
+# Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_C_FLOOR_GIB (default 20), A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE, A6L_RECOVERY_SWITCH=0 (same for every phase).
 # It never prints, copies or hashes private key material (it only tests that the key files exist).
 set -euo pipefail
 
@@ -28,6 +28,8 @@ OUTREL=${A6L_OUT_DIR:-out-user}                  # relative to $L; NEVER "out" (
 O=$L/$OUTREL; P=$O/target/product/a6l; HOSTOUT=$O/host/linux-x86
 K=${A6L_KEYDIR:-/home/a6l/.android-certs}
 TAG=${A6L_TAG:-}
+SWITCH=${A6L_RECOVERY_SWITCH:-1}                 # recovery switch in the image (rom/release/release.mk); 0 leaves it out
+case $SWITCH in 0|1) ;; *) echo "A6L_RECOVERY_SWITCH must be 0 or 1" >&2; exit 2;; esac
 W=${A6L_WORK:-/home/a6l/release-build}/$TAG     # big artifacts (WSL side)
 RD=$R/firmware/extracted/release-$TAG            # small receipts/logs (repo side, gitignored)
 VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
@@ -99,6 +101,9 @@ release_env() {
   export A6L_INSTALLED_KERNEL_VARIANT=mpm A6L_MPM_KERNEL_IMAGE=$MPM_IMAGE
   export A6L_MESA_PAYLOAD=$MESA A6L_SOONG_GOMEMLIMIT=36GiB A6L_HIGHMEM=2 A6L_NINJA=ninja A6L_J=${A6L_JOBS:-8}
   export OUT_DIR=$OUTREL BUILD_USERNAME=a6l BUILD_HOSTNAME=a6l A6L_VARIANT=user
+  # recovery switch (10 Dec 2026, rom/release/release.mk): in the image unless A6L_RECOVERY_SWITCH=0. Needed on the spare
+  # as long as the Lineage recovery is unproven; whether the main phone gets it is the owner's decision.
+  export A6L_RECOVERY_SWITCH=$SWITCH
   unset A6L_DEBUG_ADBKEY A6L_FSTAB A6L_KERNEL_IMAGE A6L_MSM_PAYLOAD A6L_MSM_SHA256 A6L_AUDIO_SET A6L_BUILD_TARGETS
 }
 
@@ -124,6 +129,15 @@ phase_check() {
   [ -f "$R/device/hisense/a6l/rom/release/recovery/recovery.fstab" ] && grep -q '^/dev/block/by-name/cache ' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom" ||
     die "recovery.fstab or the ROM /cache mount missing"
   [ -s "$R/updater/a6l.json" ] || die "updater/a6l.json missing"
+  if [ $SWITCH = 1 ]; then
+    sha_is "$R/firmware/extracted/recovery-v75usb-candidate-20260925/recovery-diagnostic-unsigned.img" $DIAG_SLOT_SHA ||
+      die "recovery switch: the diagnostic recovery V75-usb 8ecb8e9e is missing (or A6L_RECOVERY_SWITCH=0)"
+    local s=$R/device/hisense/a6l/rom/release/recovery-switch
+    [ -f $s/a6l-recovery-switch.sh ] && [ -f $s/init.a6l-recovery-switch.rc ] && [ -f $s/sepolicy/vendor/file_contexts ] ||
+      die "recovery switch: files missing in $s"
+    ! grep -q $'\r' $s/a6l-recovery-switch.sh $s/init.a6l-recovery-switch.rc || die "recovery switch: CR line endings in the script or rc"
+  fi
+  log "recovery switch: $([ $SWITCH = 1 ] && echo "in the image" || echo "left out (A6L_RECOVERY_SWITCH=0)")"
   local t; for t in python3 unzip fdtget cpp flock; do command -v $t > /dev/null || die "missing host tool $t"; done
   [ -e /home/a6l/venv-abl/bin/python ] || log "note: /home/a6l/venv-abl missing (only the pipeline boot phase uses it)"
   [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || die "A6L_TAG must be set (letters, digits, . _ -), the same for every phase"
@@ -191,6 +205,46 @@ check_release_tf() {   # check_release_tf <target-files> <label>: what a non-A/B
   [ "$(unzip -p "$tf" RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko | sha256sum | cut -c1-64)" = $SDHCI_SHA ] || die "$2 recovery sdhci-msm.ko is not the installed-kernel build"
   grep -qx 'VENDOR/etc/recovery.img' <<< "$names" || die "$2 target-files has no VENDOR/etc/recovery.img (full recovery for install-recovery.sh)"
   log "$2 target-files: user, non-A/B, no dynamic partitions, full recovery image, recovery eMMC module present"
+  if [ $SWITCH = 1 ]; then check_recovery_switch_tf "$tf" "$2"; else
+    ! grep -q 'recovery-switch\|a6l-recovery/' <<< "$names" || die "$2 target-files carries the recovery switch although A6L_RECOVERY_SWITCH=0"
+    log "$2 target-files: no recovery switch (A6L_RECOVERY_SWITCH=0)"; fi
+}
+
+# recovery switch (10 Dec 2026): everything the switch needs is in the target-files, the diagnostic image gives exactly the
+# partition hash the flashing tools know, and the Lineage recovery it would write is the release's recovery.img. Logs the
+# two partition hashes the switch can produce (image + zeroes up to 64 MiB).
+DIAG_SLOT_SHA=8ecb8e9e4c5289cfe63c23eb32b749178935a6588673cea3a1b1ebee3c94b304
+check_recovery_switch_tf() {   # check_recovery_switch_tf <target-files> <label>
+  local msg
+  msg=$(python3 -I - "$1" $DIAG_SLOT_SHA <<'PY'
+import hashlib, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1]); SIZE = 67108864; names = set(z.namelist())
+need = ['VENDOR/bin/a6l-recovery-switch.sh', 'VENDOR/etc/init/init.a6l-recovery-switch.rc', 'VENDOR/etc/a6l-recovery/diag.img',
+        'VENDOR/etc/a6l-recovery/diag.slot.sha256', 'VENDOR/etc/recovery.img', 'IMAGES/recovery.img',
+        'VENDOR/etc/selinux/vendor_file_contexts']
+miss = [n for n in need if n not in names]
+if miss:
+    sys.exit('missing ' + ' '.join(miss))
+slot = lambda b: hashlib.sha256(b + bytes(SIZE - len(b))).hexdigest()
+d = z.read('VENDOR/etc/a6l-recovery/diag.img'); want = z.read('VENDOR/etc/a6l-recovery/diag.slot.sha256').decode().strip()
+if want != sys.argv[2] or slot(d) != want:
+    sys.exit('the diagnostic image does not give the partition hash ' + sys.argv[2][:16])
+r = z.read('VENDOR/etc/recovery.img')
+if r != z.read('IMAGES/recovery.img'):
+    sys.exit('VENDOR/etc/recovery.img is not IMAGES/recovery.img')
+for n, b in (('diag.img', d), ('recovery.img', r)):
+    if len(b) % 4096 or len(b) > SIZE or b[:8] != b'ANDROID!':
+        sys.exit(n + ' is not a boot image of whole 4 KiB blocks that fits the partition')
+fc = z.read('VENDOR/etc/selinux/vendor_file_contexts').decode().splitlines()
+if not any(l.split()[:1] == ['/vendor/bin/a6l-recovery-switch\\.sh'] and 'u:object_r:vendor_install_recovery_exec:s0' in l for l in fc):
+    sys.exit('vendor_file_contexts does not label the switch vendor_install_recovery_exec')
+for n in need[:2]:
+    if b'\r' in z.read(n):
+        sys.exit('CR line endings in ' + n)
+print('recovery switch present; partition hash with diag %s, with lineage %s' % (want, slot(r)))
+PY
+  ) || die "$2 target-files: recovery switch: ${msg:-check failed}"
+  log "$2 target-files: $msg"
 }
 
 # ---- phase: sign (= build-user.sh sign + Lineage extra recovery key -> releasekey + otacerts check) ---------------------
@@ -304,6 +358,12 @@ PY
   sha_is "$I/dtbo.img" $DTBO_INST_SHA || die "dtbo.img (padded) is not the installed dtbo 69251122"
   ( cd "$I" && sha256sum boot.img dtbo.img recovery.img system.erofs vendor.erofs > SHA256SUMS )
   cp "$I/SHA256SUMS" "$RD/images-SHA256SUMS"
+  # what the whole 64 MiB recovery partition hashes to with each recovery in it (image + zeroes): the recovery switch
+  # reports these, and the flashing tools know the partition by this hash
+  { echo "$DIAG_SLOT_SHA  diag"
+    echo "$( { cat "$I/recovery.img"; head -c $((67108864 - $(stat -c %s "$I/recovery.img"))) /dev/zero; } | sha256sum | cut -c1-64)  lineage"
+  } > "$I/RECOVERY-PARTITION-SHA256"
+  cp "$I/RECOVERY-PARTITION-SHA256" "$RD/recovery-partition-SHA256"
   log "A6L_RELEASE_BUILD IMAGES PASS $I"; cat "$I/SHA256SUMS"
 }
 

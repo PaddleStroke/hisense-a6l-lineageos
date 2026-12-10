@@ -10,7 +10,13 @@
 set -uo pipefail
 VAR=${1:-userdebug}; shift || true; EXTRA=("$@")
 R=${A6L_REPO:-/mnt/c/Users/Pierre/Desktop/A6L}; L=${A6L_TREE:-/home/a6l/android/a6l-lineage24}
-S=$L/out/soong/.intermediates/system/sepolicy; H=$L/out/host/linux-x86/bin
+# 10 Dec 2026: with `user`, take the user build's own intermediates (out-user) when they exist. Against the userdebug
+# plat of out/ the link fails at the known mediacodec mismatch, and secilc reports ONE neverallow failure and stops, so a
+# second one stayed hidden: a read rule on misc passed here and then stopped the release build at its policy link.
+OD=${A6L_SEPCHECK_OUT:-}
+if [ -z "$OD" ]; then OD=out
+  [ "$VAR" = user ] && [ -e $L/out-user/soong/.intermediates/system/sepolicy/vendor_sepolicy.conf/android_common/a6l/vendor_sepolicy.conf ] && OD=out-user; fi
+S=$L/$OD/soong/.intermediates/system/sepolicy; H=$L/$OD/host/linux-x86/bin
 W=${A6L_SEPCHECK_DIR:-/tmp/a6l-sepcheck-$VAR}; rm -rf $W; mkdir -p $W
 CONF=$S/vendor_sepolicy.conf/android_common/a6l/vendor_sepolicy.conf
 for f in $CONF $H/checkpolicy $H/secilc $H/version_policy $H/build_sepolicy $H/sefcontext_compile; do [ -e $f ] || { echo "missing $f"; echo "A6L_SEPOLICY_CHECK FAIL (tools)"; exit 1; }; done
@@ -61,7 +67,7 @@ cd $L
 # m4 defines = system/sepolicy/build/soong/policy.go (+ board api level from SepolicyM4Defs)
 DEFS="-D mls_num_sens=1 -D mls_num_cats=1024 -D target_arch=arm64 -D target_with_asan=false -D target_with_dexpreopt=true -D target_with_native_coverage=false -D target_build_variant=$VAR -D target_full_treble=true -D target_compatible_property=true -D target_treble_sysprop_neverallow=true -D target_enforce_sysprop_owner=true -D target_exclude_build_test=false -D target_requires_insecure_execmem_for_swiftshader=false -D target_enforce_debugfs_restriction=true -D target_recovery=false -D target_restricts_ashmem_usage=${A6L_M4_ASHMEM:-false} -D target_board_api_level=202604"
 M4=$L/prebuilts/build-tools/linux-x86/bin/m4
-VARS=$L/out/soong/soong.lineage_gsi_a6l.variables
+VARS=$L/$OD/soong/soong.lineage_gsi_a6l.variables
 FLAGDEFS=$(python3 -c "
 import json,re; v=json.load(open('$VARS')); bf=v.get('BuildFlags',{})
 names=sorted(set(re.findall(r'\"(RELEASE_[A-Z0-9_]+)\"',open('$L/system/sepolicy/flagging/Android.bp').read())))
@@ -88,8 +94,9 @@ $H/secilc -m -M true -G -c 30 $P $S/plat_mapping_file/android_common/202604.cil 
   # With VAR=user the vendor half is user-flavoured but the plat half is the r3 (userdebug) plat_sepolicy.cil: the stock tree
   # itself then fails ONE neverallow (mediacodec tcp_socket, userdebug-only plat grant). Anything else is a real failure.
   real=$(grep -A1 "neverallow check failed" $W/secilc.log | grep "(neverallow" | grep -v "(neverallow mediacodec domain (tcp_socket" | wc -l)
-  if [ "$VAR" = user ] && [ "$real" = 0 ] && grep -q "(neverallow mediacodec domain (tcp_socket" $W/secilc.log; then
+  if [ "$VAR" = user ] && [ "$OD" = out ] && [ "$real" = 0 ] && grep -q "(neverallow mediacodec domain (tcp_socket" $W/secilc.log; then
     echo "note: only the known user-vendor/userdebug-plat mismatch (mediacodec tcp_socket) failed; linking with -N for the policy file"
+    echo "WARNING: secilc stops at its first neverallow failure, so NO OTHER neverallow was checked in this run (no out-user intermediates)"
     cp $W/policy.nocheck $W/policy
   else grep -E "neverallow|Error|error" $W/secilc.log | head -40; echo "A6L_SEPOLICY_CHECK FAIL (neverallow)"; exit 1; fi; }
 # vendor file_contexts of every dir in the list, validated against the linked policy
@@ -103,4 +110,4 @@ bad=0; for t in $(grep -v '^#' $W/vendor_property_contexts | awk 'NF>=2{split($2
   grep -q "(type $t)" $W/vendor_sepolicy.cil $P $S/system_ext_sepolicy.cil/android_common/a6l/system_ext_sepolicy.cil 2>/dev/null || grep -q "(typeattribute ${t}_202604)\|(type ${t})" $S/plat_pub_versioned.cil/android_common/a6l/plat_pub_versioned.cil || { echo "property type not in policy: $t"; bad=1; }; done
 [ $bad = 0 ] || { echo "A6L_SEPOLICY_CHECK FAIL (property_contexts)"; exit 1; }
 echo "vendor types/rules: $(grep -c '^(type ' $W/vendor_sepolicy.cil) types, $(grep -c '^(allow ' $W/vendor_sepolicy.cil) allow; permissive: $(grep -c typepermissive $W/vendor_sepolicy.cil)"
-echo "A6L_SEPOLICY_CHECK PASS variant=$VAR extra=${EXTRA[*]:-none} out=$W"
+echo "A6L_SEPOLICY_CHECK PASS variant=$VAR intermediates=$OD extra=${EXTRA[*]:-none} out=$W"

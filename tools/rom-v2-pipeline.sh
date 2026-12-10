@@ -19,9 +19,13 @@ KERNEL_STAMP=$W/kernel-$TAG
 BUILD_STAMP=$W/artifacts-$TAG
 KIT_STAMP=$W/kit-$TAG.SHA256SUMS
 ACTIVE_PREP=$W/active-prep
-prep_settings=(A6L_KERNEL A6L_FSTAB A6L_AUDIO_SET A6L_SELINUX_PREP A6L_SEPOLICY_ROM A6L_RELEASE A6L_DEBUG_ADBKEY A6L_INSTALLED_KERNEL_VARIANT)
+# 10 Dec 2026: A6L_RECOVERY_SWITCH (release: recovery switch in vendor, rom/release/release.mk) is part of the record, last,
+# so that prep (which stages the diagnostic image) and build agree. A record written before that date has one line fewer
+# and stands for "no switch".
+prep_settings=(A6L_KERNEL A6L_FSTAB A6L_AUDIO_SET A6L_SELINUX_PREP A6L_SEPOLICY_ROM A6L_RELEASE A6L_DEBUG_ADBKEY A6L_INSTALLED_KERNEL_VARIANT A6L_RECOVERY_SWITCH)
 if [[ $PH != *" prep "* ]] && [ -f "$KERNEL_STAMP" ]; then
   mapfile -t staged < "$KERNEL_STAMP" || fail "read prep record"
+  [ "${#staged[@]}" = $((${#prep_settings[@]} - 1)) ] && staged+=("")
   [ "${#staged[@]}" = "${#prep_settings[@]}" ] || fail "invalid prep record"
   for i in "${!prep_settings[@]}"; do
     key=${prep_settings[$i]}

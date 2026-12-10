@@ -41,6 +41,10 @@ DEFAULT_POLICY = ['radio/sepolicy', 'audio/sepolicy', 'kvoice/q6voiced/sepolicy'
                   'eink/sepolicy/vendor', 'eink/switcher/sepolicy/vendor', 'usb/sepolicy/vendor', 'rom/r6/sepolicy/vendor',
                   'camera/sepolicy/vendor']
 PREP_POLICY = ['rom/sepolicy/vendor', 'rom/selinux/sepolicy/vendor']
+# recovery switch (10 Dec 2026): installed by rom/release/release.mk with A6L_RECOVERY_SWITCH=1; its script runs in the
+# platform domain vendor_install_recovery through the file label in its own policy dir. Checked with --prep.
+RELEASE_RC = ['rom/release/recovery-switch/init.a6l-recovery-switch.rc']
+RELEASE_POLICY = ['rom/release/recovery-switch/sepolicy/vendor']
 MODPROBE = re.compile(r'^\s*seclabel\s+u:r:vendor_modprobe:s0\s*$')
 DRI_OLD = re.compile(r'^/dev/dri/\*\s+0666\s+system\s+graphics\s*$')
 DRI_NEW = ['# selinux-release (A6L_SELINUX_PREP): KMS nodes only for uid system / group graphics (composer, epdd lease, e-ink mirror,',
@@ -223,14 +227,14 @@ def services(dev, rels, over=None):
 
 
 def cmd_services(dev, aosp, prep, extra):
-    pol = [os.path.join(dev, d) for d in DEFAULT_POLICY + (PREP_POLICY if prep else [])]
+    pol = [os.path.join(dev, d) for d in DEFAULT_POLICY + (PREP_POLICY + RELEASE_POLICY if prep else [])]
     fcs = [os.path.join(aosp, 'private/file_contexts'), os.path.join(aosp, 'vendor/file_contexts')]
     fcs += [os.path.join(d, 'file_contexts') for d in extra + pol]
     ents = fc_entries(fcs)
     te = te_text([os.path.join(aosp, 'public'), os.path.join(aosp, 'private'), os.path.join(aosp, 'vendor')] + extra + pol)
     tr = transitions(te)
     types = set(re.findall(r'^\s*type\s+(\w+)\s*[,;]', te, re.M))
-    rels = INSTALLED_RC + DEBUG_RC + (PREP_ONLY_RC if prep else [])
+    rels = INSTALLED_RC + DEBUG_RC + (PREP_ONLY_RC + RELEASE_RC if prep else [])
     fails = warns = 0
     over = transform(dev) if prep else None   # --prep checks the rc files AS apply would leave them
     for rel, name, exe, sl in services(dev, rels, over):
