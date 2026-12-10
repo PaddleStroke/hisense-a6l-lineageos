@@ -1977,8 +1977,20 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         Enforcing, 100 %, up 2 h 27, no restart.
       - Known gap in the switch: it judges a write by the read-back hash only and logs the `dd` exit
         codes only when the hash is wrong. That is enough for `diag` / `lineage` (the hash must change).
-      - Next, each with the owner's yes: `lineage`, restart into the Lineage recovery, local update,
-        `diag`.
+      - **Lineage recovery written, 10 Dec 16:59** (owner's yes for this write): `recsw.sh lineage`:
+        `writing lineage (6800 blocks, then 9584 of zeroes) over diag`, `RESULT mode=lineage ok slot=lineage
+        sha256=4f2bbc72... written and read back (was diag, tries 1)`, 3.5 s, no denial. `check` afterwards:
+        `partition holds lineage`. Disk counters: 262144 sectors written since boot (two full slots).
+        Phone not restarted (Enforcing, 100 %). **From here the kit tool's transport is not in the slot**;
+        `recsw.sh diag` puts it back while Android runs.
+      - The Lineage recovery image, looked at off the phone (`lineage-recovery-look*.sh`): same kernel as
+        `boot.img` (`7dbeed3a`), same command line; ramdisk loads `a6l_simplefb`, `edt-ft5x06` (touch) and
+        `sdhci-msm` (the same file as in the boot ramdisk); USB and keys are built in. No panel/DRM driver:
+        the screen depends on the bootloader's framebuffer (unproven until the first start). User build:
+        `ro.adb.secure=1`, `ro.debuggable=0`, so adb is off until "Advanced > Enable ADB" on the phone
+        (`recovery.cpp:651` sets `ro.adb.secure.recovery=0`). `otacerts.zip` holds the release certificate,
+        the same one the rel3 package carries. fstab: system/vendor erofs, cache/data/metadata ext4.
+      - Next, each with the owner's yes: restart into the Lineage recovery, local update, `diag`.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
