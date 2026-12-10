@@ -252,6 +252,7 @@ exp "recovery switch: the script uses no ioctl tool and never touches misc" "$(g
 RPT=$D/release/recovery/sepolicy/vendor/a6l_recovery.te
 exp "recovery policy: the release board file adds the dir, unconditionally" "$(grep -c '^BOARD_VENDOR_SEPOLICY_DIRS += device/hisense/a6l/rom/release/recovery/sepolicy/vendor$' $D/release/BoardConfig-release.mk)" 1
 exp "recovery policy: two rules, both inside recovery_only" "$(grep -c '^recovery_only(' $RPT)/$(grep -c '^  allow ' $RPT)/$(grep -c '^allow ' $RPT)/$(ls $D/release/recovery/sepolicy/vendor | tr '\n' ' ')" "1/2/0/a6l_recovery.te "
+exp "recovery policy: nothing but the two rules inside the m4 block (an apostrophe in a comment there drops the rules)" "$(sed -n '/^recovery_only(/,$p' $RPT | grep -c .)/$(tr -cd "'" < $RPT | wc -c)/$(tr -cd '`' < $RPT | wc -c)" 4/1/1
 exp "recovery policy: mount on /cache, write the UDC pull-up" "$(grep -c '^  allow recovery cache_file:dir { getattr mounton };$' $RPT)/$(grep -c '^  allow init sysfs_udc:file w_file_perms;$' $RPT)" 1/1
 exp "recovery policy: the recovery rc still releases the pull-up after a bind" "$(grep -c 'write /sys/class/udc/a800000.usb/soft_connect connect' $D/release/recovery/init.recovery.qcom.rc)" 2
 exp "sleep: one Image hash in the boot tool, the recovery prebuilts and the release build" "$(cat $D/../../../../tools/Prepare-RomV2Boot.py $D/../../../../tools/release/stage-release-prebuilts.sh $D/../../../../tools/release/build-release.sh | grep -c 662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba)" 3
