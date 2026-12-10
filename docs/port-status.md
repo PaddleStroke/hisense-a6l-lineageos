@@ -1841,8 +1841,23 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
             into the laptop 4 s later: SDP, detection done with USB data off, pull-up given back,
             `18d1:4ee7` and adb at 21:18:28. Android's USB service followed each step (DISCONNECTED at
             21:00:45, CONFIGURED at 21:18:27). No denial from the guard.
-        - Not yet tested: Quick Charge from a low battery on a release build (current, heat), USB
-          tethering switched on from Settings, the "Use USB for" screen.
+        - **USB tethering from Settings, 10 Dec 09:10:58-09:12:51 (`rel2-tether-after.sh`,
+          `rel2-tether-laptop-net.sh`; `t109-logcat-rel2-tether.txt`, `t109-kmsg-rel2-tether.txt`): comes
+          up and stops cleanly; traffic through the phone not measured.**
+          - Phone: Settings asked for USB tethering, the USB service asked the gadget service for
+            rndis + adb (bound in 0.1 s), `usb0` got its address server, upstream = `wlan0`. No tethering
+            offload HAL (software path, as expected). At the stop: back to adb only. No error line, no
+            denial in the window.
+          - Laptop: `18d1:4ee4`, `rndis_host` interface, address from the phone 2.6 s after the link came
+            up, and its network manager made the phone its default route and DNS 6 s later.
+          - Not measured: a ping or a download through the phone. The laptop could not be reached from
+            the PC from the moment tethering started until the owner restarted the laptop's Wi-Fi
+            (09:16:21), 3.5 min after tethering had stopped. The laptop's logs show its Wi-Fi associated
+            and nominally default again from 09:12:51, with no disconnect; the tether network did not
+            overlap the home network. Cause not found, and nothing shows it on the phone's side.
+        - Not yet tested: traffic through the tether (needs a recorder running on the laptop, since the
+          laptop drops off the PC), Quick Charge from a low battery on a release build (current, heat),
+          the "Use USB for" screen by hand.
     - `test-selinux-prep.sh` on 8 Dec: U1/U2 pass; T6 (two checks: `rc-enforcing.patch` is the 8 Oct
       reference, the rc files changed on 4-5 Dec) and W4 (looks for a pipeline line that no longer exists)
       fail, and failed before today's edits. Not fixed. `check-android-overlays.sh`: 47 pass, 0 fail.
