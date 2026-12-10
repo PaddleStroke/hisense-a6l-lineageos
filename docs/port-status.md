@@ -2063,8 +2063,25 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         (`8ac9baa0`, the September-to-10-Dec state) and reads it back; any content other than empty,
         bootonce-bootloader or that block stops the script before the tool. One 4 KiB write to misc outside
         the kit tool: named in the question to the owner before the flash.
-      - Next: rel4 (rel3 + the two recovery rules) built, signed, staged, flashed by kit with the owner's
-        yes; then `lineage`, restart into the recovery, "Apply from ADB" (USB and saved logs), local update.
+      - **rel4 builds, 10 Dec.** First build 21:50-21:59 (check, prep, build PASS; log
+        `run-rel4-build-rules-dropped.out`): the built recovery policy had **neither rule**
+        (`rel4-built-policy-look.sh` decompiles `out-user/.../recovery/root/sepolicy`). Cause: the rule
+        block is one m4 quoted string and my comments inside it had apostrophes, which end the string;
+        m4 dropped the rules, no error from m4 or the build (`recovery_sepolicy.conf` carried the file's
+        marker and no rule). My pre-build check had taken the rules by grep, so it passed. Corrected
+        (8b5947d): comments moved above the block, a static check (one apostrophe and one backtick in the
+        file, four lines from `recovery_only(` on), and `rel4-recovery-policy-check.sh` now expands the
+        file with the tree's m4: two rules with `target_recovery=true`, none with `false`, compile with the
+        neverallows exit 0, both rules found in the compiled result; the first version of the file fails
+        it. Second build 22:01-22:07 PASS: the built recovery policy has
+        `(allow init sysfs_udc (file (write lock append map open)))` and `mounton` in
+        `(allow recovery cache_file (dir ...))`. `vendor_sepolicy.cil` is `0c4297a5` in both builds, with
+        and without the rules: Android's own vendor policy is not affected.
+      - Not signed yet: C: has 45.0 GiB free and the sign phase's disk check wants 48 (vhdx still 890.3 GiB,
+        unchanged through every release build). Overriding is the owner's call for each run.
+      - Next: sign, ota, images; independent look at the signed image; kits `rel4` + `rel4-revert`; flash by
+        kit with the owner's yes; then `lineage`, restart into the recovery, "Apply from ADB" (USB and saved
+        logs), local update.
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
