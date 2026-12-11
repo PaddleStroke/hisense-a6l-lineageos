@@ -1,0 +1,50 @@
+--- a/drivers/gpu/drm/msm/adreno/a5xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a5xx_gpu.c
+@@ -702,12 +702,47 @@
+ 	  A5XX_RBBM_INT_0_MASK_UCHE_OOB_ACCESS | \
+ 	  A5XX_RBBM_INT_0_MASK_GPMU_VOLTAGE_DROOP)
+ 
++/*
++ * A6L: on this A512 the CP can keep its pre-suspend ring pointers and run
++ * state across suspend (GX is not always collapsed). hw_init assumes the
++ * power-on values: programming RB_CNTL clears RPTR but not WPTR, so clearing
++ * ME_HALT makes the CP replay stale ring words before CP_ME_INIT is written
++ * (observed rptr/wptr 60/9, CP opcode error). Return the GPU to its reset
++ * state first, with the same sequence as a5xx_recover, then redo the clock
++ * setup from a5xx_pm_resume that the reset discards.
++ */
++static void a6l_a5xx_reset_stale_cp(struct msm_gpu *gpu)
++{
++	u32 rptr = gpu_read(gpu, REG_A5XX_CP_RB_RPTR);
++	u32 wptr = gpu_read(gpu, REG_A5XX_CP_RB_WPTR);
++
++	if (!rptr && !wptr)
++		return;
++
++	gpu_write(gpu, REG_A5XX_RBBM_SW_RESET_CMD, 1);
++	gpu_read(gpu, REG_A5XX_RBBM_SW_RESET_CMD);
++	gpu_write(gpu, REG_A5XX_RBBM_SW_RESET_CMD, 0);
++
++	gpu_write(gpu, REG_A5XX_RBBM_CLOCK_CNTL, 0x00000055);
++	a5xx_set_hwcg(gpu, true);
++	gpu_rmw(gpu, REG_A5XX_RBBM_CLOCK_CNTL, 0xff, 0);
++
++	dev_info(&gpu->pdev->dev,
++		 "A6L stale CP rptr/wptr %x/%x before hw_init, soft reset -> %x/%x me %08x\n",
++		 rptr, wptr, gpu_read(gpu, REG_A5XX_CP_RB_RPTR),
++		 gpu_read(gpu, REG_A5XX_CP_RB_WPTR),
++		 gpu_read(gpu, REG_A5XX_CP_PFP_ME_CNTL));
++}
++
+ static int a5xx_hw_init(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+ 	struct a5xx_gpu *a5xx_gpu = to_a5xx_gpu(adreno_gpu);
+ 	u32 hbb;
+ 	int ret;
++
++	if (adreno_is_a512(adreno_gpu))
++		a6l_a5xx_reset_stale_cp(gpu);
+ 
+ 	gpu_write(gpu, REG_A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x00000003);
+ 

@@ -1,0 +1,23 @@
+wifi-20261008: sepolicy (enforcing prep): read persist files under their stock label mnt_vendor_file
+
+diff -ruN a/device/hisense/a6l/rom/sepolicy/vendor/a6l_radio.te b/device/hisense/a6l/rom/sepolicy/vendor/a6l_radio.te
+--- a/device/hisense/a6l/rom/sepolicy/vendor/a6l_radio.te
++++ b/device/hisense/a6l/rom/sepolicy/vendor/a6l_radio.te
+@@ -20,6 +20,9 @@
+ # wlan0 MAC from /persist/wlan_mac.bin. NOTE: `ip link set` is /system/bin/ip = a system executable that a vendor domain
+ # may not run (Treble neverallow): in enforcing the MAC step must move to a6l_macs (see release-prep doc 3.4).
+ r_dir_file(a6l_radio_ctl, a6l_persist_file)
++# wifi-20261008: fstab.qcom mounts persist WITHOUT context=, so its files keep their stock xattr label (seen live:
++# mnt_vendor_file on wlan_mac.bin, permissive avc from a6l_macs). Read it under either label.
++r_dir_file(a6l_radio_ctl, mnt_vendor_file)
+ get_prop(a6l_radio_ctl, vendor_a6l_prop)
+ set_prop(a6l_radio_ctl, ctl_start_prop)
+ set_prop(a6l_radio_ctl, ctl_stop_prop)
+@@ -63,6 +66,7 @@
+ init_daemon_domain(a6l_macs)
+ allow a6l_macs a6l_modem_block_device:blk_file r_file_perms;
+ r_dir_file(a6l_macs, a6l_persist_file)
++r_dir_file(a6l_macs, mnt_vendor_file)    # wifi-20261008: see a6l_radio_ctl above
+ allow a6l_macs self:udp_socket create_socket_perms;
+ allowxperm a6l_macs self:udp_socket ioctl { SIOCGIFHWADDR SIOCSIFHWADDR SIOCGIFFLAGS SIOCSIFFLAGS };
+ allow a6l_macs self:bluetooth_socket create_socket_perms_no_ioctl;

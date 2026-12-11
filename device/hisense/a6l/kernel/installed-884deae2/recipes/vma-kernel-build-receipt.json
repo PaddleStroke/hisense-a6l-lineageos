@@ -1,0 +1,30 @@
+{
+  "passed": true,
+  "phone_operations": false,
+  "started_utc": "2026-10-14T09:08:22Z",
+  "source": "/home/a6l/pm-retention-work/pm-debug-kernel-20261004/source",
+  "output": "/home/a6l/idn-vma-20261014/out",
+  "baseline_image": "1bb823c8c05bb715f4c86ccc7f35809622f295ff531a3ccf93995106fdcb21b9",
+  "source_overlay": {
+    "drivers/base/power/main.c": "f8a268c5eb3ddd1015d9014f85e881a0eb33ffbe2447e2ce548a2b7695ab9d41",
+    "kernel/power/suspend.c": "44f3a304a36be77fd30487df5f679fd99d31dde3de8668fdc2cb9c553f6a3aa7",
+    "include/linux/a6l_pm_prefix.h": "21dc54d393f2f3f23389a965a747dc699b482c0bee1c60b4337c68c58330ee3a",
+    "drivers/usb/dwc3/gadget.c": "7dd70871404bea6aee0f17e30e99e45d00afa8b200ea142e536729d13b54b7db",
+    "drivers/usb/dwc3/dwc3-qcom-legacy.c": "5c8d91d814d5f9d615dd66785a4ed7a9c83a518d7eb241e0bbbd73b90ace76b7"
+  },
+  "config_added": [
+    "CONFIG_ANON_VMA_NAME=y"
+  ],
+  "config_removed": [
+    "# CONFIG_ANON_VMA_NAME is not set"
+  ],
+  "phase": "built_abi_audit_pending",
+  "image_sha256": "884deae2bf834296c994ab8f7c65f0be7b1d1e371fd3e2a117cffd4fe09c06fc",
+  "config_sha256": "3ea199c133ff34f2f143646ff3003bd6af7388ad798396d5239f1e07673f92a2",
+  "export_crc_changes": 8326,
+  "vmlinux_symvers_sha256": "a7029848d9b08082cc4f2f59546c1b30c4ef8cedec0fe15d1ab800f23002dba3",
+  "signing_certificate_unchanged": true,
+  "source_restored": true,
+  "baseline_unchanged": true,
+  "finished_utc": "2026-10-14T09:11:36Z"
+}

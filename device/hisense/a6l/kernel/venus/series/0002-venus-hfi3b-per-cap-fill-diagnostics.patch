@@ -1,0 +1,169 @@
+diff -ru a/hfi_parser.c b/hfi_parser.c
+--- a/hfi_parser.c	2026-10-07 08:23:47.310982390 +0200
++++ b/hfi_parser.c	2026-10-07 08:23:47.343161274 +0200
+@@ -295,6 +295,112 @@
+ 	return 0;
+ }
+ 
++
++/* A6L hfi3b: SDM660 VIDEO.VE.4.4 (HFI 3xx) leaves FRAME_WIDTH/HEIGHT at 0 -> every format clamps to 0x0. */
++static void hfi3_dump_caps(struct venus_core *core, const char *when)
++{
++	unsigned int i, k;
++
++	dev_info(core->dev, "A6L hfi3b %s: hfi_version=%d enc_codecs=%#lx dec_codecs=%#lx codecs_count=%u max_sessions=%u\n",
++		 when, core->res->hfi_version, core->enc_codecs, core->dec_codecs, core->codecs_count,
++		 core->max_sessions_supported);
++	for (i = 0; i < core->codecs_count && i < MAX_CODEC_NUM; i++) {
++		const struct hfi_plat_caps *c = &core->caps[i];
++
++		dev_info(core->dev, "A6L hfi3b %s: [%u] codec %#x %s num_caps %u num_pl %u num_fmts %u dyn %d\n",
++			 when, i, c->codec, c->domain == VIDC_SESSION_TYPE_ENC ? "enc" : "dec",
++			 c->num_caps, c->num_pl, c->num_fmts, c->cap_bufs_mode_dynamic);
++		for (k = 0; k < c->num_caps && k < MAX_CAP_ENTRIES; k++)
++			dev_info(core->dev, "A6L hfi3b %s:     cap type %#x min %u max %u step %u\n", when,
++				 c->caps[k].capability_type, c->caps[k].min, c->caps[k].max, c->caps[k].step_size);
++		for (k = 0; k < c->num_fmts && k < MAX_FMT_ENTRIES; k++)
++			dev_info(core->dev, "A6L hfi3b %s:     fmt buf %#x fmt %#x\n", when,
++				 c->fmts[k].buftype, c->fmts[k].fmt);
++	}
++}
++
++static void hfi3_fill_missing_caps(struct venus_core *core)
++{
++	const struct hfi_plat_caps *def;
++	unsigned int n = 0, i, j, k, m;
++
++	if (!hfi_plat_v4.capabilities)
++		return;
++	def = hfi_plat_v4.capabilities(core, &n);
++	if (!def || !n)
++		return;
++
++	if (!core->codecs_count) {
++		if (n > MAX_CODEC_NUM)
++			n = MAX_CODEC_NUM;
++		memcpy(core->caps, def, sizeof(*def) * n);
++		core->enc_codecs = 0;
++		core->dec_codecs = 0;
++		for (i = 0; i < n; i++) {
++			if (def[i].domain == VIDC_SESSION_TYPE_ENC)
++				core->enc_codecs |= def[i].codec;
++			else
++				core->dec_codecs |= def[i].codec;
++		}
++		core->codecs_count = n;
++		dev_warn(core->dev, "A6L hfi3b: no codecs reported, using %u default entries\n", n);
++	}
++
++	for (i = 0; i < core->codecs_count && i < MAX_CODEC_NUM; i++) {
++		struct hfi_plat_caps *cap = &core->caps[i];
++		const struct hfi_plat_caps *dc = NULL;
++		unsigned int added = 0, fixed = 0;
++
++		for (j = 0; j < n; j++)
++			if (def[j].codec == cap->codec && def[j].domain == cap->domain) {
++				dc = &def[j];
++				break;
++			}
++		if (!dc) {
++			/* codec unknown to the v4 table (e.g. MPEG4/H263 enc): borrow H.264 of the same domain */
++			for (j = 0; j < n; j++)
++				if (def[j].codec == HFI_VIDEO_CODEC_H264 && def[j].domain == cap->domain) {
++					dc = &def[j];
++					break;
++				}
++		}
++		if (!dc)
++			continue;
++
++		for (k = 0; k < dc->num_caps; k++) {
++			struct hfi_capability v = dc->caps[k];
++
++			if (v.capability_type == HFI_CAPABILITY_MBS_PER_SECOND && core->res->max_load &&
++			    v.max > core->res->max_load)
++				v.max = core->res->max_load;
++			for (m = 0; m < cap->num_caps; m++)
++				if (cap->caps[m].capability_type == v.capability_type)
++					break;
++			if (m < cap->num_caps) {
++				if (!cap->caps[m].max) {
++					cap->caps[m] = v;
++					fixed++;
++				}
++			} else if (cap->num_caps < MAX_CAP_ENTRIES) {
++				cap->caps[cap->num_caps++] = v;
++				added++;
++			}
++		}
++		if (!cap->num_pl) {
++			memcpy(cap->pl, dc->pl, sizeof(cap->pl));
++			cap->num_pl = dc->num_pl;
++		}
++		if (!cap->num_fmts) {
++			memcpy(cap->fmts, dc->fmts, sizeof(cap->fmts));
++			cap->num_fmts = dc->num_fmts;
++		}
++		if (!cap->cap_bufs_mode_dynamic && dc->cap_bufs_mode_dynamic)
++			cap->cap_bufs_mode_dynamic = true;
++		dev_info(core->dev, "A6L hfi3b: codec %#x %s: %u caps added, %u fixed (defaults of codec %#x)\n",
++			 cap->codec, cap->domain == VIDC_SESSION_TYPE_ENC ? "enc" : "dec", added, fixed, dc->codec);
++	}
++}
++
+ u32 hfi_parser(struct venus_core *core, struct venus_inst *inst, void *buf,
+ 	       u32 size)
+ {
+@@ -303,6 +409,12 @@
+ 	u32 rem_bytes = size;
+ 	int ret;
+ 
++	dev_info(core->dev, "A6L hfi3b: hfi_parser inst=%p hfi_version=%d size=%u\n", inst,
++		 core->res->hfi_version, size);
++	if (!inst)
++		print_hex_dump(KERN_INFO, "A6L hfi3b sysinit: ", DUMP_PREFIX_OFFSET, 16, 4, buf,
++			       min_t(u32, size, 1024), false);
++
+ 	ret = hfi_platform_parser(core, inst);
+ 	if (!ret)
+ 		return HFI_ERR_NONE;
+@@ -372,8 +484,10 @@
+ 			break;
+ 		}
+ 
+-		if (ret < 0)
++		if (ret < 0) {
++			dev_err(core->dev, "A6L hfi3b: property %#x parse error %d\n", *words, ret);
+ 			return HFI_ERR_SYS_INSUFFICIENT_RESOURCES;
++		}
+ 
+ 		words += ret / sizeof(u32);
+ 		rem_bytes -= ret;
+@@ -384,5 +498,11 @@
+ 
+ 	parser_fini(inst, codecs, domain);
+ 
++	if (!inst && core->res->hfi_version == HFI_VERSION_3XX) {
++		hfi3_dump_caps(core, "before");
++		hfi3_fill_missing_caps(core);
++		hfi3_dump_caps(core, "after");
++	}
++
+ 	return HFI_ERR_NONE;
+ }
+diff -ru a/venc.c b/venc.c
+--- a/venc.c	2026-10-07 08:23:47.311619914 +0200
++++ b/venc.c	2026-10-07 08:23:47.343788543 +0200
+@@ -195,6 +195,12 @@
+ 			return NULL;
+ 	}
+ 
++	dev_info_ratelimited(inst->core->dev,
++		"A6L hfi3b venc try_fmt type %u fmt %.4s req %ux%u caps %s codec %#x: w %u..%u h %u..%u\n",
++		f->type, (char *)&pixmp->pixelformat, pixmp->width, pixmp->height,
++		venus_caps_by_codec(inst->core, inst->hfi_codec, inst->session_type) ? "found" : "MISSING",
++		inst->hfi_codec, frame_width_min(inst), frame_width_max(inst),
++		frame_height_min(inst), frame_height_max(inst));
+ 	pixmp->width = clamp(pixmp->width, frame_width_min(inst),
+ 			     frame_width_max(inst));
+ 	pixmp->height = clamp(pixmp->height, frame_height_min(inst),

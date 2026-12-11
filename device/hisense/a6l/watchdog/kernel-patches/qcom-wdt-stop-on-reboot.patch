@@ -1,0 +1,20 @@
+--- a/drivers/watchdog/qcom-wdt.c	2026-10-06 19:51:55.869591481 +0200
++++ b/drivers/watchdog/qcom-wdt.c	2026-10-06 19:52:14.036775149 +0200
+@@ -333,6 +333,17 @@
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+ 
++	/*
++	 * A6L (reboot-hang analysis, 6 Oct 2026): AOSP init starts watchdogd on every
++	 * shutdown/reboot, which arms this watchdog (30 s) right before reboot(2).
++	 * Nothing stopped it before the reset, so an armed APSS watchdog crossed
++	 * kernel_restart() into the bootloader. Stop it from the reboot notifier
++	 * (SYS_DOWN/SYS_HALT/SYS_POWER_OFF), like most upstream watchdog drivers.
++	 * Same effect without a module rebuild: watchdog.stop_on_reboot=1 on the
++	 * kernel command line.
++	 */
++	watchdog_stop_on_reboot(&wdt->wdd);
++
+ 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
+ 	if (ret)
+ 		return ret;

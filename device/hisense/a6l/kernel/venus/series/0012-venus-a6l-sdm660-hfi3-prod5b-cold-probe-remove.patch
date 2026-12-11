@@ -1,0 +1,1594 @@
+diff -ru a/core.c b/core.c
+--- a/core.c	2026-10-08 10:21:31.081603765 +0200
++++ b/core.c	2026-10-08 10:21:31.408334901 +0200
+@@ -20,12 +20,63 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/videodev2.h>
+ #include <media/videobuf2-v4l2.h>
++#include <linux/moduleparam.h>
++
++int venus_a6l_marks;
++EXPORT_SYMBOL_GPL(venus_a6l_marks);
++module_param_named(a6l_marks, venus_a6l_marks, int, 0644);
++MODULE_PARM_DESC(a6l_marks, "A6L: remaining step-marker budget");
++
++static bool a6l_keep_on;
++static bool a6l_cold_pc = true;
++static bool a6l_cold_tz_resume = true;
++module_param(a6l_cold_tz_resume, bool, 0644);
++MODULE_PARM_DESC(a6l_cold_tz_resume, "A6L: cold resume calls TZ set_remote_state(RESUME) like probe (0 = skip)");
++module_param(a6l_cold_pc, bool, 0644);
++MODULE_PARM_DESC(a6l_cold_pc, "A6L: HFI 3xx runtime/system suspend = firmware shutdown, resume = full reboot");
++static struct device *a6l_core_dev;	/* set at probe; the PM reference below belongs to it */
++static bool a6l_keep_ref;		/* true while the keep_on PM reference is held */
++static DEFINE_MUTEX(a6l_keep_lock);
++/* A6L prod5b: runtime resume inside probe/remove = power only (no warm HFI resume, no firmware boot) */
++static bool a6l_power_only;
++
++static int a6l_keep_on_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (ret)
++		return ret;
++	mutex_lock(&a6l_keep_lock);
++	a6l_keep_on = on;
++	if (a6l_core_dev && on && !a6l_keep_ref) {
++		ret = pm_runtime_resume_and_get(a6l_core_dev);
++		dev_info(a6l_core_dev, "A6L venus keep_on=1: pm_runtime_resume_and_get %d\n", ret);
++		if (!ret)
++			a6l_keep_ref = true;
++	} else if (a6l_core_dev && !on && a6l_keep_ref) {
++		ret = pm_runtime_put_sync(a6l_core_dev);
++		dev_info(a6l_core_dev, "A6L venus keep_on=0: pm_runtime_put_sync %d (core may now power-collapse when idle)\n", ret);
++		a6l_keep_ref = false;
++		ret = 0;
++	}
++	mutex_unlock(&a6l_keep_lock);
++	return ret < 0 ? ret : 0;
++}
++
++static const struct kernel_param_ops a6l_keep_on_ops = {
++	.set = a6l_keep_on_set,
++	.get = param_get_bool,
++};
++module_param_cb(a6l_keep_on, &a6l_keep_on_ops, &a6l_keep_on, 0644);
++MODULE_PARM_DESC(a6l_keep_on, "A6L: never runtime-suspend (power-collapse) the core after probe");
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/v4l2-ioctl.h>
+ 
+ #include "core.h"
+ #include "firmware.h"
++#include "hfi_venus.h"
+ #include "pm_helpers.h"
+ #include "hfi_venus_io.h"
+ 
+@@ -452,7 +503,9 @@
+ 
+ 	pm_runtime_enable(dev);
+ 
++	a6l_power_only = IS_V3(core);
+ 	ret = pm_runtime_get_sync(dev);
++	a6l_power_only = false;
+ 	if (ret < 0)
+ 		goto err_runtime_disable;
+ 
+@@ -460,6 +513,10 @@
+ 	if (ret)
+ 		goto err_runtime_disable;
+ 
++	/* A6L prod5b: a previous instance (rmmod) or a cold suspend may have left ARG0/CTRL_INIT behind */
++	if (IS_V3(core))
++		venus_a6l_clear_boot_status(core, "probe (pre-boot)");
++
+ 	ret = venus_boot(core);
+ 	if (ret)
+ 		goto err_firmware_deinit;
+@@ -498,10 +555,17 @@
+ 	if (ret)
+ 		goto err_of_depopulate;
+ 
+-	ret = pm_runtime_put_sync(dev);
+-	if (ret) {
+-		pm_runtime_get_noresume(dev);
+-		goto err_of_depopulate;
++	a6l_core_dev = dev;
++	if (a6l_keep_on) {
++		a6l_keep_ref = true;
++		dev_info(dev, "A6L venus: a6l_keep_on: core stays powered (no runtime power collapse)\n");
++	} else {
++		ret = pm_runtime_put_sync(dev);
++		dev_info(dev, "A6L hfi3c: probe pm_runtime_put_sync %d\n", ret);
++		if (ret) {
++			pm_runtime_get_noresume(dev);
++			goto err_of_depopulate;
++		}
+ 	}
+ 
+ 	venus_dbgfs_init(core);
+@@ -536,16 +600,46 @@
+ 	struct venus_core *core = platform_get_drvdata(pdev);
+ 	const struct venus_pm_ops *pm_ops = core->pm_ops;
+ 	struct device *dev = core->dev;
++
++	mutex_lock(&a6l_keep_lock);
++	a6l_core_dev = NULL;
++	if (a6l_keep_ref) {
++		/* A6L prod5b: drop keep_on's PM reference; remove's own get/put below keeps the core up meanwhile */
++		pm_runtime_put_noidle(dev);
++		a6l_keep_ref = false;
++	}
++	mutex_unlock(&a6l_keep_lock);
+ 	int ret;
+ 
+ 	cancel_delayed_work_sync(&core->work);
+-	ret = pm_runtime_get_sync(dev);
+-	WARN_ON(ret < 0);
++	if (IS_V3(core)) {
++		/* A6L prod5b: same cold shutdown as cold suspend, never a firmware boot */
++		a6l_power_only = true;
++		ret = pm_runtime_get_sync(dev);
++		a6l_power_only = false;
++		if (ret < 0)
++			dev_warn(dev, "A6L venus remove: power on %d\n", ret);
++		if (core->a6l_cold) {
++			venus_a6l_clear_boot_status(core, "remove (firmware already off)");
++		} else {
++			disable_irq(core->irq);
++			ret = hfi_core_deinit(core, true);
++			if (ret)
++				dev_warn(dev, "A6L venus remove: hfi_core_deinit %d\n", ret);
++			ret = venus_shutdown(core);
++			venus_a6l_clear_boot_status(core, "remove (after shutdown)");
++			core->a6l_cold = true;
++			dev_info(dev, "A6L venus remove: firmware shut down (pas_shutdown %d)\n", ret);
++		}
++	} else {
++		ret = pm_runtime_get_sync(dev);
++		WARN_ON(ret < 0);
+ 
+-	ret = hfi_core_deinit(core, true);
+-	WARN_ON(ret);
++		ret = hfi_core_deinit(core, true);
++		WARN_ON(ret);
+ 
+-	venus_shutdown(core);
++		venus_shutdown(core);
++	}
+ 	of_platform_depopulate(dev);
+ 
+ 	venus_firmware_deinit(core);
+@@ -583,9 +677,34 @@
+ 	const struct venus_pm_ops *pm_ops = core->pm_ops;
+ 	int ret;
+ 
+-	ret = hfi_core_suspend(core);
+-	if (ret)
+-		return ret;
++	if (IS_V3(core) && core->a6l_cold && core->state == CORE_UNINIT) {
++		/* A6L prod5b: firmware already off (remove, or probe failure) -> power off only */
++		ret = 0;
++	} else if (IS_V3(core) && a6l_cold_pc && core->state != CORE_UNINIT) {
++		if (atomic_read(&core->insts_count)) {
++			dev_info_ratelimited(dev, "A6L venus: %d session(s) open, staying powered\n",
++					     atomic_read(&core->insts_count));
++			return -EBUSY;
++		}
++		disable_irq(core->irq);
++		ret = hfi_core_deinit(core, false);
++		if (ret) {
++			enable_irq(core->irq);
++			dev_info(dev, "A6L venus cold suspend: hfi_core_deinit %d, staying powered\n", ret);
++			return ret;
++		}
++		ret = venus_shutdown(core);
++		venus_a6l_clear_boot_status(core, "cold suspend");
++		hfi_reinit(core);
++		core->a6l_cold = true;
++		dev_info(dev, "A6L venus cold suspend: firmware shut down (pas_shutdown %d)\n", ret);
++		ret = 0;
++	} else {
++		ret = hfi_core_suspend(core);
++		dev_info(dev, "A6L hfi3c runtime_suspend: hfi_core_suspend %d\n", ret);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (pm_ops->core_power) {
+ 		ret = pm_ops->core_power(core, POWER_OFF);
+@@ -652,7 +771,49 @@
+ 			return ret;
+ 	}
+ 
+-	return hfi_core_resume(core, false);
++	if (a6l_power_only) {
++		dev_info(dev, "A6L venus runtime_resume: power only (probe/remove; firmware %s)\n",
++			 core->a6l_cold ? "off" : core->state == CORE_UNINIT ? "not booted" : "running");
++		return 0;
++	}
++
++	if (core->a6l_cold) {
++		ktime_t t0 = ktime_get();
++		int r1, r2, r3, attempt;
++
++		for (attempt = 1; attempt <= 2; attempt++) {
++			r2 = r3 = -EINVAL;
++			core->a6l_cold = false;
++			venus_a6l_clear_boot_status(core, "cold resume (pre-boot)");
++			r1 = venus_boot(core);
++			if (!r1)
++				r2 = a6l_cold_tz_resume ? hfi_core_resume(core, true) : venus_a6l_power_on_fresh(core);
++			venus_a6l_report(core, "cold resume (booted)");
++			enable_irq(core->irq);
++			if (!r1 && !r2)
++				r3 = hfi_core_init(core);
++			ret = r1 ? r1 : r2 ? r2 : r3;
++			dev_info(dev, "A6L venus cold resume #%d: boot %d resume %d init %d in %lld ms (tz_resume %d)\n",
++				 attempt, r1, r2, r3, ktime_ms_delta(ktime_get(), t0), a6l_cold_tz_resume);
++			if (!ret)
++				return 0;
++			venus_a6l_report(core, "cold resume FAILED");
++			/* back to a clean cold state; second attempt = full shutdown + boot again */
++			disable_irq(core->irq);
++			core->ops->core_deinit(core);	/* hdev: suspended, power off, DEINIT */
++			core->state = CORE_UNINIT;
++			if (!r1)
++				venus_shutdown(core);
++			venus_a6l_clear_boot_status(core, "cold resume (retry)");
++			hfi_reinit(core);
++			core->a6l_cold = true;
++		}
++		return ret;
++	}
++
++	ret = hfi_core_resume(core, false);
++	dev_info(dev, "A6L hfi3c runtime_resume: hfi_core_resume %d\n", ret);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops venus_pm_ops = {
+diff -ru a/core.h b/core.h
+--- a/core.h	2026-10-08 10:21:31.081652116 +0200
++++ b/core.h	2026-10-08 10:21:31.408382290 +0200
+@@ -227,6 +227,7 @@
+ 	struct mutex lock;
+ 	struct list_head instances;
+ 	atomic_t insts_count;
++	bool a6l_cold;	/* A6L prod2: firmware shut down at runtime suspend */
+ 	unsigned int state;
+ 	struct completion done;
+ 	unsigned int error;
+@@ -489,6 +490,10 @@
+ 	u8 xfer_func;
+ 	enum venus_dec_state codec_state;
+ 	enum venus_enc_state enc_state;
++	/* A6L hfi3f: real buffer for the HFI 3xx encoder EOS ETB */
++	void *a6l_eos_va;
++	dma_addr_t a6l_eos_da;
++	size_t a6l_eos_size;
+ 	wait_queue_head_t reconf_wait;
+ 	unsigned int subscriptions;
+ 	int buf_count;
+@@ -599,4 +604,15 @@
+ }
+ 
+ void venus_close_common(struct venus_inst *inst, struct file *filp);
++
++/* A6L hfi3e: synchronous step markers (budget: venus_core.a6l_marks) */
++extern int venus_a6l_marks;
++static inline int a6l_mark(const char *f, int l)
++{
++	if (READ_ONCE(venus_a6l_marks) > 0) {
++		WRITE_ONCE(venus_a6l_marks, venus_a6l_marks - 1);
++		pr_warn("A6L hfi3e > %s:%d\n", f, l);
++	}
++	return 0;
++}
+ #endif
+diff -ru a/helpers.c b/helpers.c
+--- a/helpers.c	2026-10-08 10:21:31.081836502 +0200
++++ b/helpers.c	2026-10-08 10:21:31.408647667 +0200
+@@ -232,6 +232,7 @@
+ 
+ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	struct device *dev = core->dev;
+ 	struct hfi_buffer_requirements bufreq;
+@@ -291,6 +292,7 @@
+ 
+ static int intbufs_unset_buffers(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct hfi_buffer_desc bd = {0};
+ 	struct intbuf *buf, *n;
+ 	int ret = 0;
+@@ -339,6 +341,7 @@
+ 
+ int venus_helper_intbufs_alloc(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const unsigned int *intbuf;
+ 	size_t arr_sz, i;
+ 	int ret;
+@@ -370,6 +373,7 @@
+ 
+ int venus_helper_intbufs_free(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	return intbufs_unset_buffers(inst);
+ }
+ EXPORT_SYMBOL_GPL(venus_helper_intbufs_free);
+@@ -556,6 +560,7 @@
+ 
+ int venus_helper_unregister_bufs(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_buffer *buf, *n;
+ 	struct hfi_buffer_desc bd;
+ 	int ret = 0;
+@@ -575,6 +580,7 @@
+ 
+ static int session_register_bufs(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	struct device *dev = core->dev;
+ 	struct hfi_buffer_desc bd;
+@@ -667,6 +673,7 @@
+ int venus_helper_get_bufreq(struct venus_inst *inst, u32 type,
+ 			    struct hfi_buffer_requirements *req)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	u32 ptype = HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS;
+ 	enum hfi_version ver = inst->core->res->hfi_version;
+ 	union hfi_get_property hprop;
+@@ -686,8 +693,10 @@
+ 	}
+ 
+ 	ret = hfi_session_get_property(inst, ptype, &hprop);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: get_bufreq type %u: get_property %d\n", type, ret);
+ 		return ret;
++	}
+ 
+ 	ret = -EINVAL;
+ 
+@@ -1218,6 +1227,7 @@
+ 			      unsigned int output_bufs,
+ 			      unsigned int output2_bufs)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	u32 ptype = HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL;
+ 	struct hfi_buffer_count_actual buf_count;
+ 	int ret;
+@@ -1250,6 +1260,7 @@
+ int venus_helper_set_raw_format(struct venus_inst *inst, u32 hfi_format,
+ 				u32 buftype)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT;
+ 	struct hfi_uncompressed_format_select fmt;
+ 
+@@ -1262,6 +1273,7 @@
+ 
+ int venus_helper_set_color_format(struct venus_inst *inst, u32 pixfmt)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	u32 hfi_format, buftype;
+ 
+ 	if (inst->session_type == VIDC_SESSION_TYPE_DEC)
+@@ -1324,6 +1336,7 @@
+ 
+ int venus_helper_set_bufsize(struct venus_inst *inst, u32 bufsize, u32 buftype)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const u32 ptype = HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL;
+ 	struct hfi_buffer_size_actual bufsz;
+ 
+@@ -1443,6 +1456,7 @@
+ 
+ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 	struct venus_buffer *buf = to_venus_buffer(vbuf);
+@@ -1459,6 +1473,7 @@
+ 
+ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 	unsigned int out_buf_size = venus_helper_get_opb_size(inst);
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+@@ -1495,6 +1510,7 @@
+ 
+ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+@@ -1529,6 +1545,7 @@
+ void venus_helper_buffers_done(struct venus_inst *inst, unsigned int type,
+ 			       enum vb2_buffer_state state)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct vb2_v4l2_buffer *buf;
+ 
+ 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+@@ -1543,6 +1560,7 @@
+ 
+ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+ 	struct venus_core *core = inst->core;
+ 	int ret;
+@@ -1600,6 +1618,7 @@
+ 
+ int venus_helper_process_initial_cap_bufs(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct v4l2_m2m_buffer *buf, *n;
+ 	int ret;
+@@ -1618,6 +1637,7 @@
+ 
+ int venus_helper_process_initial_out_bufs(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct v4l2_m2m_buffer *buf, *n;
+ 	int ret;
+@@ -1636,6 +1656,7 @@
+ 
+ int venus_helper_vb2_start_streaming(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	int ret;
+ 
+ 	ret = venus_helper_intbufs_alloc(inst);
+@@ -1670,6 +1691,7 @@
+ 
+ void venus_helper_m2m_device_run(void *priv)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = priv;
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct v4l2_m2m_buffer *buf, *n;
+@@ -1703,6 +1725,7 @@
+ 
+ int venus_helper_session_init(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	enum hfi_version version = inst->core->res->hfi_version;
+ 	u32 session_type = inst->session_type;
+ 	u32 codec;
+diff -ru a/hfi.c b/hfi.c
+--- a/hfi.c	2026-10-08 10:21:31.081955745 +0200
++++ b/hfi.c	2026-10-08 10:21:31.408731384 +0200
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2017 Linaro Ltd.
+  */
+ #include <linux/slab.h>
++#include <linux/pm_runtime.h>
+ #include <linux/mutex.h>
+ #include <linux/list.h>
+ #include <linux/completion.h>
+@@ -143,11 +144,16 @@
+ 	int ret;
+ 
+ 	ret = wait_for_completion_timeout(&inst->done, TIMEOUT);
+-	if (!ret)
++	if (!ret) {
++		dev_err(inst->core->dev, "A6L hfi3c: session wait TIMEOUT (inst state %d) %pS\n", inst->state,
++			__builtin_return_address(0));
+ 		return -ETIMEDOUT;
++	}
+ 
+-	if (inst->error != HFI_ERR_NONE)
++	if (inst->error != HFI_ERR_NONE) {
++		dev_err(inst->core->dev, "A6L hfi3c: session error %#x (inst state %d)\n", inst->error, inst->state);
+ 		return -EIO;
++	}
+ 
+ 	return 0;
+ }
+@@ -190,6 +196,7 @@
+ 
+ int hfi_session_init(struct venus_inst *inst, u32 pixfmt)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	const struct hfi_ops *ops = core->ops;
+ 	int ret;
+@@ -232,14 +239,18 @@
+ 
+ 	mutex_lock(&core->lock);
+ 	list_del_init(&inst->list);
+-	if (atomic_dec_and_test(&core->insts_count))
++	if (atomic_dec_and_test(&core->insts_count)) {
+ 		wake_up_var(&core->insts_count);
++		/* A6L prod2: last session gone -> let runtime PM power the core off (cold) */
++		pm_request_idle(core->dev);
++	}
+ 	mutex_unlock(&core->lock);
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_destroy);
+ 
+ int hfi_session_deinit(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -271,6 +282,7 @@
+ 
+ int hfi_session_start(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -298,6 +310,7 @@
+ 
+ int hfi_session_stop(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -325,6 +338,7 @@
+ 
+ int hfi_session_continue(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 
+ 	if (test_bit(0, &inst->core->sys_error))
+@@ -339,6 +353,7 @@
+ 
+ int hfi_session_abort(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -361,6 +376,7 @@
+ 
+ int hfi_session_load_res(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -387,6 +403,7 @@
+ 
+ int hfi_session_unload_res(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -414,6 +431,7 @@
+ 
+ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -438,6 +456,7 @@
+ 
+ int hfi_session_set_buffers(struct venus_inst *inst, struct hfi_buffer_desc *bd)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+ 	if (test_bit(0, &inst->core->sys_error))
+@@ -449,6 +468,7 @@
+ int hfi_session_unset_buffers(struct venus_inst *inst,
+ 			      struct hfi_buffer_desc *bd)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -474,6 +494,7 @@
+ int hfi_session_get_property(struct venus_inst *inst, u32 ptype,
+ 			     union hfi_get_property *hprop)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 	int ret;
+ 
+@@ -486,8 +507,10 @@
+ 	reinit_completion(&inst->done);
+ 
+ 	ret = ops->session_get_property(inst, ptype);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: get_property %#x pack/send %d\n", ptype, ret);
+ 		return ret;
++	}
+ 
+ 	ret = wait_session_msg(inst);
+ 	if (ret)
+@@ -509,12 +532,19 @@
+ 	if (inst->state < INST_INIT || inst->state >= INST_STOP)
+ 		return -EINVAL;
+ 
+-	return ops->session_set_property(inst, ptype, pdata);
++	{
++		int ret = ops->session_set_property(inst, ptype, pdata);
++
++		if (ret)
++			dev_err(inst->core->dev, "A6L hfi3d: set_property %#x failed %d\n", ptype, ret);
++		return ret;
++	}
+ }
+ EXPORT_SYMBOL_GPL(hfi_session_set_property);
+ 
+ int hfi_session_process_buf(struct venus_inst *inst, struct hfi_frame_data *fd)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct hfi_ops *ops = inst->core->ops;
+ 
+ 	if (test_bit(0, &inst->core->sys_error))
+diff -ru a/hfi_cmds.c b/hfi_cmds.c
+--- a/hfi_cmds.c	2026-10-08 10:21:31.082034763 +0200
++++ b/hfi_cmds.c	2026-10-08 10:21:31.408810863 +0200
+@@ -1177,6 +1177,15 @@
+ 	case HFI_PROPERTY_PARAM_VDEC_CONTINUE_DATA_TRANSFER:
+ 		/* for 3xx fw version session_continue is used */
+ 		break;
++	case HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8: {
++		/* A6L: downstream 3xx packs it as struct hfi_enable */
++		struct hfi_h264_8x8_transform *in = pdata;
++		u32 *en = prop_data;
++
++		*en = in->enable_type ? 1 : 0;
++		pkt->shdr.hdr.size += sizeof(u32) + sizeof(u32);
++		break;
++	}
+ 	default:
+ 		ret = pkt_session_set_property_1x(pkt, cookie, ptype, pdata);
+ 		break;
+diff -ru a/hfi_parser.c b/hfi_parser.c
+--- a/hfi_parser.c	2026-10-08 10:21:31.082242974 +0200
++++ b/hfi_parser.c	2026-10-08 10:21:31.409074618 +0200
+@@ -295,6 +295,116 @@
+ 	return 0;
+ }
+ 
++
++#include <linux/moduleparam.h>
++static bool a6l_caps_dump;
++module_param(a6l_caps_dump, bool, 0644);
++MODULE_PARM_DESC(a6l_caps_dump, "A6L: dump the firmware SYS_INIT reply and the capability table");
++
++/* A6L hfi3b: SDM660 VIDEO.VE.4.4 (HFI 3xx) leaves FRAME_WIDTH/HEIGHT at 0 -> every format clamps to 0x0. */
++static void hfi3_dump_caps(struct venus_core *core, const char *when)
++{
++	unsigned int i, k;
++
++	dev_info(core->dev, "A6L hfi3b %s: hfi_version=%d enc_codecs=%#lx dec_codecs=%#lx codecs_count=%u max_sessions=%u\n",
++		 when, core->res->hfi_version, core->enc_codecs, core->dec_codecs, core->codecs_count,
++		 core->max_sessions_supported);
++	for (i = 0; i < core->codecs_count && i < MAX_CODEC_NUM; i++) {
++		const struct hfi_plat_caps *c = &core->caps[i];
++
++		dev_info(core->dev, "A6L hfi3b %s: [%u] codec %#x %s num_caps %u num_pl %u num_fmts %u dyn %d\n",
++			 when, i, c->codec, c->domain == VIDC_SESSION_TYPE_ENC ? "enc" : "dec",
++			 c->num_caps, c->num_pl, c->num_fmts, c->cap_bufs_mode_dynamic);
++		for (k = 0; k < c->num_caps && k < MAX_CAP_ENTRIES; k++)
++			dev_info(core->dev, "A6L hfi3b %s:     cap type %#x min %u max %u step %u\n", when,
++				 c->caps[k].capability_type, c->caps[k].min, c->caps[k].max, c->caps[k].step_size);
++		for (k = 0; k < c->num_fmts && k < MAX_FMT_ENTRIES; k++)
++			dev_info(core->dev, "A6L hfi3b %s:     fmt buf %#x fmt %#x\n", when,
++				 c->fmts[k].buftype, c->fmts[k].fmt);
++	}
++}
++
++static void hfi3_fill_missing_caps(struct venus_core *core)
++{
++	const struct hfi_plat_caps *def;
++	unsigned int n = 0, i, j, k, m;
++
++	if (!hfi_plat_v4.capabilities)
++		return;
++	def = hfi_plat_v4.capabilities(core, &n);
++	if (!def || !n)
++		return;
++
++	if (!core->codecs_count) {
++		if (n > MAX_CODEC_NUM)
++			n = MAX_CODEC_NUM;
++		memcpy(core->caps, def, sizeof(*def) * n);
++		core->enc_codecs = 0;
++		core->dec_codecs = 0;
++		for (i = 0; i < n; i++) {
++			if (def[i].domain == VIDC_SESSION_TYPE_ENC)
++				core->enc_codecs |= def[i].codec;
++			else
++				core->dec_codecs |= def[i].codec;
++		}
++		core->codecs_count = n;
++		dev_warn(core->dev, "A6L hfi3b: no codecs reported, using %u default entries\n", n);
++	}
++
++	for (i = 0; i < core->codecs_count && i < MAX_CODEC_NUM; i++) {
++		struct hfi_plat_caps *cap = &core->caps[i];
++		const struct hfi_plat_caps *dc = NULL;
++		unsigned int added = 0, fixed = 0;
++
++		for (j = 0; j < n; j++)
++			if (def[j].codec == cap->codec && def[j].domain == cap->domain) {
++				dc = &def[j];
++				break;
++			}
++		if (!dc) {
++			/* codec unknown to the v4 table (e.g. MPEG4/H263 enc): borrow H.264 of the same domain */
++			for (j = 0; j < n; j++)
++				if (def[j].codec == HFI_VIDEO_CODEC_H264 && def[j].domain == cap->domain) {
++					dc = &def[j];
++					break;
++				}
++		}
++		if (!dc)
++			continue;
++
++		for (k = 0; k < dc->num_caps; k++) {
++			struct hfi_capability v = dc->caps[k];
++
++			if (v.capability_type == HFI_CAPABILITY_MBS_PER_SECOND && core->res->max_load &&
++			    v.max > core->res->max_load)
++				v.max = core->res->max_load;
++			for (m = 0; m < cap->num_caps; m++)
++				if (cap->caps[m].capability_type == v.capability_type)
++					break;
++			if (m < cap->num_caps) {
++				if (!cap->caps[m].max) {
++					cap->caps[m] = v;
++					fixed++;
++				}
++			} else if (cap->num_caps < MAX_CAP_ENTRIES) {
++				cap->caps[cap->num_caps++] = v;
++				added++;
++			}
++		}
++		if (!cap->num_pl) {
++			memcpy(cap->pl, dc->pl, sizeof(cap->pl));
++			cap->num_pl = dc->num_pl;
++		}
++		if (!cap->num_fmts) {
++			memcpy(cap->fmts, dc->fmts, sizeof(cap->fmts));
++			cap->num_fmts = dc->num_fmts;
++		}
++		/* A6L hfi3d: keep the firmware buffer mode (encoders report static mode) */
++		dev_dbg(core->dev, "A6L hfi3b: codec %#x %s: %u caps added, %u fixed (defaults of codec %#x)\n",
++			 cap->codec, cap->domain == VIDC_SESSION_TYPE_ENC ? "enc" : "dec", added, fixed, dc->codec);
++	}
++}
++
+ u32 hfi_parser(struct venus_core *core, struct venus_inst *inst, void *buf,
+ 	       u32 size)
+ {
+@@ -303,6 +413,13 @@
+ 	u32 rem_bytes = size;
+ 	int ret;
+ 
++	if (a6l_caps_dump)
++		dev_info(core->dev, "A6L hfi3b: hfi_parser inst=%p hfi_version=%d size=%u\n", inst,
++			 core->res->hfi_version, size);
++	if (!inst && a6l_caps_dump)
++		print_hex_dump(KERN_INFO, "A6L hfi3b sysinit: ", DUMP_PREFIX_OFFSET, 16, 4, buf,
++			       min_t(u32, size, 1024), false);
++
+ 	ret = hfi_platform_parser(core, inst);
+ 	if (!ret)
+ 		return HFI_ERR_NONE;
+@@ -372,8 +489,10 @@
+ 			break;
+ 		}
+ 
+-		if (ret < 0)
++		if (ret < 0) {
++			dev_err(core->dev, "A6L hfi3b: property %#x parse error %d\n", *words, ret);
+ 			return HFI_ERR_SYS_INSUFFICIENT_RESOURCES;
++		}
+ 
+ 		words += ret / sizeof(u32);
+ 		rem_bytes -= ret;
+@@ -384,5 +503,15 @@
+ 
+ 	parser_fini(inst, codecs, domain);
+ 
++	if (!inst && core->res->hfi_version == HFI_VERSION_3XX) {
++		if (a6l_caps_dump)
++			hfi3_dump_caps(core, "before");
++		hfi3_fill_missing_caps(core);
++		if (a6l_caps_dump)
++			hfi3_dump_caps(core, "after");
++		dev_info(core->dev, "A6L venus HFI3: %u codecs (enc %#lx dec %#lx), missing capabilities filled\n",
++			 core->codecs_count, core->enc_codecs, core->dec_codecs);
++	}
++
+ 	return HFI_ERR_NONE;
+ }
+diff -ru a/hfi_venus.c b/hfi_venus.c
+--- a/hfi_venus.c	2026-10-08 10:21:31.082609921 +0200
++++ b/hfi_venus.c	2026-10-08 10:21:31.409390981 +0200
+@@ -19,6 +19,11 @@
+ #include "hfi_venus_io.h"
+ #include "firmware.h"
+ 
++#include <linux/moduleparam.h>
++static int a6l_hfi_trace;
++module_param(a6l_hfi_trace, int, 0644);
++MODULE_PARM_DESC(a6l_hfi_trace, "A6L: log this many HFI packets (TX+RX), then stop");
++
+ #define HFI_MASK_QHDR_TX_TYPE		0xff000000
+ #define HFI_MASK_QHDR_RX_TYPE		0x00ff0000
+ #define HFI_MASK_QHDR_PRI_TYPE		0x0000ff00
+@@ -402,6 +407,14 @@
+ 
+ 	cmd_packet = (struct hfi_pkt_hdr *)pkt;
+ 	hdev->last_packet_type = cmd_packet->pkt_type;
++	if (a6l_hfi_trace > 0) {
++		const u32 *w = pkt;
++
++		a6l_hfi_trace--;
++		dev_info(dev, "A6L hfi3c TX %#x size %u sync %d w2 %#x w3 %#x w4 %#x\n", cmd_packet->pkt_type,
++			 cmd_packet->size, sync, cmd_packet->size >= 12 ? w[2] : 0,
++			 cmd_packet->size >= 16 ? w[3] : 0, cmd_packet->size >= 20 ? w[4] : 0);
++	}
+ 
+ 	queue = &hdev->queues[IFACEQ_CMD_IDX];
+ 
+@@ -486,7 +499,7 @@
+ 		writel(1, cpu_cs_base + CPU_CS_SCIACMDARG3);
+ 
+ 	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
+-	while (!ctrl_status && count < max_tries) {
++	while (count < max_tries) {
+ 		ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
+ 		if ((ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK) == 4) {
+ 			dev_err(dev, "invalid setting for UC_REGION\n");
+@@ -494,6 +507,11 @@
+ 			break;
+ 		}
+ 
++		/* A6L prod3: on HFI 3xx non-zero is only "ready" with INIT_STATUS set and no error bits */
++		if (ctrl_status && (!IS_V3(hdev->core) ||
++		    ((ctrl_status & CPU_CS_SCIACMDARG0_INIT_STATUS_MASK) &&
++		     !(ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK))))
++			break;
+ 		usleep_range(500, 1000);
+ 		count++;
+ 	}
+@@ -651,10 +669,12 @@
+ 		return 0;
+ 
+ 	ret = venus_set_hw_state_suspend(hdev->core);
++	dev_info(hdev->core->dev, "A6L hfi3c power_off: set_hw_state_suspend ret %d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = venus_halt_axi(hdev);
++	dev_info(hdev->core->dev, "A6L hfi3c power_off: halt_axi ret %d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -671,10 +691,12 @@
+ 		return 0;
+ 
+ 	ret = venus_set_hw_state_resume(hdev->core);
++	dev_info(hdev->core->dev, "A6L hfi3c power_on: set_hw_state_resume ret %d\n", ret);
+ 	if (ret)
+ 		goto err;
+ 
+ 	ret = venus_run(hdev);
++	dev_info(hdev->core->dev, "A6L hfi3c power_on: venus_run ret %d\n", ret);
+ 	if (ret)
+ 		goto err_suspend;
+ 
+@@ -1102,6 +1124,13 @@
+ 
+ 
+ 	while (!venus_iface_msgq_read(hdev, pkt)) {
++		if (a6l_hfi_trace > 0) {
++			const u32 *w = pkt;
++
++			a6l_hfi_trace--;
++			dev_info(core->dev, "A6L hfi3c RX %#x size %u w2 %#x w3 %#x w4 %#x\n", w[1], w[0],
++				 w[0] >= 12 ? w[2] : 0, w[0] >= 16 ? w[3] : 0, w[0] >= 20 ? w[4] : 0);
++		}
+ 		msg_ret = hfi_process_msg_packet(core, pkt);
+ 		switch (msg_ret) {
+ 		case HFI_MSG_EVENT_NOTIFY:
+@@ -1143,6 +1172,12 @@
+ 	wrapper_base = hdev->core->wrapper_base;
+ 
+ 	status = readl(wrapper_base + WRAPPER_INTR_STATUS);
++	{
++		static unsigned int a6l_irqs;
++
++		if (++a6l_irqs % 20000 == 0)
++			pr_warn("A6L hfi3e venus_isr: %u interrupts, status %#x\n", a6l_irqs, status);
++	}
+ 
+ 	if (IS_AR50_LITE(core)) {
+ 		if (status & WRAPPER_INTR_STATUS_A2H_MASK ||
+@@ -1467,6 +1502,8 @@
+ 
+ 	mutex_lock(&hdev->lock);
+ 
++	dev_info(core->dev, "A6L hfi3c venus_resume: suspended %d power_enabled %d\n", hdev->suspended,
++		 hdev->power_enabled);
+ 	if (!hdev->suspended)
+ 		goto unlock;
+ 
+@@ -1601,6 +1638,7 @@
+ 	}
+ 
+ 	ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
++	dev_info(dev, "A6L hfi3c suspend_3xx: ctrl_status %#x\n", ctrl_status);
+ 	if (ctrl_status & CPU_CS_SCIACMDARG0_PC_READY)
+ 		goto power_off;
+ 
+@@ -1627,8 +1665,10 @@
+ 
+ 	ret = readx_poll_timeout(venus_cpu_idle_and_pc_ready, hdev, val, val,
+ 				 1500, 100 * 1500);
+-	if (ret)
++	if (ret) {
++		dev_err(dev, "A6L hfi3c suspend_3xx: idle+PC_READY poll %d\n", ret);
+ 		return ret;
++	}
+ 
+ power_off:
+ 	mutex_lock(&hdev->lock);
+@@ -1776,3 +1816,40 @@
+ 
+ 	mutex_unlock(&hdev->lock);
+ }
++
++/* A6L prod3: cold-cycle helpers (HFI 3xx) */
++void venus_a6l_clear_boot_status(struct venus_core *core, const char *when)
++{
++	u32 arg0 = readl(core->cpu_cs_base + CPU_CS_SCIACMDARG0);
++	u32 intr = readl(core->wrapper_base + WRAPPER_INTR_STATUS);
++
++	dev_info(core->dev, "A6L venus %s: ARG0 %#x INTR_STATUS %#x -> clearing ARG0/CTRL_INIT\n", when, arg0, intr);
++	writel(0, core->cpu_cs_base + CPU_CS_SCIACMDARG0);
++	writel(0, core->cpu_cs_base + VIDC_CTRL_INIT);
++	wmb();
++}
++EXPORT_SYMBOL_GPL(venus_a6l_clear_boot_status);
++
++void venus_a6l_report(struct venus_core *core, const char *when)
++{
++	dev_info(core->dev, "A6L venus %s: ARG0 %#x INTR_STATUS %#x\n", when,
++		 readl(core->cpu_cs_base + CPU_CS_SCIACMDARG0), readl(core->wrapper_base + WRAPPER_INTR_STATUS));
++}
++EXPORT_SYMBOL_GPL(venus_a6l_report);
++
++/* power-on after a fresh PAS boot without TZ set_remote_state(RESUME) (a6l_cold_tz_resume=0) */
++int venus_a6l_power_on_fresh(struct venus_core *core)
++{
++	struct venus_hfi_device *hdev = to_hfi_priv(core);
++	int ret;
++
++	mutex_lock(&hdev->lock);
++	ret = venus_run(hdev);
++	if (!ret) {
++		hdev->power_enabled = true;
++		hdev->suspended = false;
++	}
++	mutex_unlock(&hdev->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(venus_a6l_power_on_fresh);
+diff -ru a/hfi_venus.h b/hfi_venus.h
+--- a/hfi_venus.h	2026-10-08 10:21:31.082655567 +0200
++++ b/hfi_venus.h	2026-10-08 10:21:31.409436967 +0200
+@@ -11,5 +11,8 @@
+ void venus_hfi_destroy(struct venus_core *core);
+ int venus_hfi_create(struct venus_core *core);
+ void venus_hfi_queues_reinit(struct venus_core *core);
++void venus_a6l_clear_boot_status(struct venus_core *core, const char *when);
++void venus_a6l_report(struct venus_core *core, const char *when);
++int venus_a6l_power_on_fresh(struct venus_core *core);
+ 
+ #endif
+diff -ru a/pm_helpers.c b/pm_helpers.c
+--- a/pm_helpers.c	2026-10-08 10:21:31.082729816 +0200
++++ b/pm_helpers.c	2026-10-08 10:21:31.409510284 +0200
+@@ -38,8 +38,28 @@
+ 	return 0;
+ }
+ 
++#include <linux/moduleparam.h>
++static bool a6l_clk_init = true;
++static bool a6l_skip_scale;
++module_param(a6l_skip_scale, bool, 0644);
++static unsigned long a6l_fixed_freq;
++module_param(a6l_fixed_freq, ulong, 0644);
++static bool a6l_skip_bw;
++module_param(a6l_skip_bw, bool, 0644);
++module_param(a6l_clk_init, bool, 0644);
++/* A6L prod5 */
++static bool a6l_pm_trace;
++module_param(a6l_pm_trace, bool, 0644);
++MODULE_PARM_DESC(a6l_pm_trace, "A6L: trace every clock/bandwidth vote (per queued buffer)");
++static unsigned long a6l_max_freq = 404000000;
++module_param(a6l_max_freq, ulong, 0644);
++MODULE_PARM_DESC(a6l_max_freq, "A6L: highest core clock (Hz) load scaling may pick; 404 MHz = CX NOM vote");
++static unsigned long a6l_last_freq;
++MODULE_PARM_DESC(a6l_clk_init, "A6L: HFI 3xx: set the core clock to the lowest table rate when enabling it");
++
+ static int core_clks_enable(struct venus_core *core)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct freq_tbl *freq_tbl = core->res->freq_tbl;
+ 	unsigned int freq_tbl_size = core->res->freq_tbl_size;
+ 	const struct venus_resources *res = core->res;
+@@ -59,8 +79,12 @@
+ 	}
+ 
+ 	for (i = 0; i < res->clks_num; i++) {
+-		if (IS_V6(core) || (IS_V4(core) && is_lite(core))) {
++		if (IS_V6(core) || (IS_V4(core) && is_lite(core)) ||
++		    (a6l_clk_init && IS_V3(core) && i == 0)) {
+ 			ret = clk_set_rate(core->clks[i], freq);
++			if (IS_V3(core))
++				dev_info(dev, "A6L hfi3c: core clk set %lu ret %d now %lu\n", freq, ret,
++					 clk_get_rate(core->clks[i]));
+ 			if (ret)
+ 				goto err;
+ 		}
+@@ -80,6 +104,7 @@
+ 
+ static void core_clks_disable(struct venus_core *core)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct venus_resources *res = core->res;
+ 	unsigned int i = res->clks_num;
+ 
+@@ -89,10 +114,15 @@
+ 
+ static int core_clks_set_rate(struct venus_core *core, unsigned long freq)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct venus_resources *res = core->res;
+ 	int ret, i;
+ 
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e core_clks_set_rate %lu: core (opp) ...\n", freq);
+ 	ret = dev_pm_opp_set_rate(core->dev, freq);
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e core_clks_set_rate: core ret %d now %lu\n", ret, clk_get_rate(core->clks[0]));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -106,11 +136,18 @@
+ 	}
+ 
+ set_rates:
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e core_clks_set_rate: vcodec0 ...\n");
+ 	ret = clk_set_rate(core->vcodec0_clks[0], freq);
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e core_clks_set_rate: vcodec0 ret %d now %lu\n", ret, clk_get_rate(core->vcodec0_clks[0]));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = clk_set_rate(core->vcodec1_clks[0], freq);
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e core_clks_set_rate: vcodec1 (encoder subcore) ret %d now %lu (vcodec0 = decoder slot, NULL without venus-dec)\n",
++		ret, clk_get_rate(core->vcodec1_clks[0]));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -136,6 +173,7 @@
+ 
+ static int vcodec_clks_enable(struct venus_core *core, struct clk **clks)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct venus_resources *res = core->res;
+ 	unsigned int i;
+ 	int ret;
+@@ -156,6 +194,7 @@
+ 
+ static void vcodec_clks_disable(struct venus_core *core, struct clk **clks)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	const struct venus_resources *res = core->res;
+ 	unsigned int i = res->vcodec_clks_num;
+ 
+@@ -231,6 +270,7 @@
+ 
+ static int load_scale_bw(struct venus_core *core)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = NULL;
+ 	u32 mbs_per_sec, avg, peak, total_avg = 0, total_peak = 0;
+ 
+@@ -254,11 +294,25 @@
+ 	dev_dbg(core->dev, VDBGL "total: avg_bw: %u, peak_bw: %u\n",
+ 		total_avg, total_peak);
+ 
+-	return icc_set_bw(core->video_path, total_avg, total_peak);
++	if (a6l_skip_bw) {
++		if (a6l_pm_trace)
++			pr_info("A6L hfi3e load_scale_bw: SKIPPED (a6l_skip_bw) avg %u peak %u\n", total_avg, total_peak);
++		return 0;
++	}
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e load_scale_bw: icc video-mem avg %u peak %u ...\n", total_avg, total_peak);
++	{
++		int r = icc_set_bw(core->video_path, total_avg, total_peak);
++
++		if (a6l_pm_trace)
++			pr_info("A6L hfi3e load_scale_bw: ret %d\n", r);
++		return r;
++	}
+ }
+ 
+ static int load_scale_v1(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	const struct freq_tbl *table = core->res->freq_tbl;
+ 	unsigned int num_rows = core->res->freq_tbl_size;
+@@ -289,7 +343,29 @@
+ 
+ set_freq:
+ 
+-	ret = core_clks_set_rate(core, freq);
++	/* A6L prod5: the DT votes CX NOM for Venus; rows above a6l_max_freq would need TURBO */
++	if (a6l_max_freq && freq > a6l_max_freq) {
++		for (i = 0; i < num_rows; i++) {
++			if (table[i].freq <= a6l_max_freq) {
++				freq = table[i].freq;
++				break;
++			}
++		}
++	}
++	if (freq != a6l_last_freq) {
++		dev_info(dev, "A6L venus: core clock %lu Hz (load %u MB/s)\n", freq, mbs_per_sec);
++		a6l_last_freq = freq;
++	}
++
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e load_scale_v1: mbs/s %u -> freq %lu (skip_scale %d fixed %lu)\n", mbs_per_sec, freq,
++		a6l_skip_scale, a6l_fixed_freq);
++	if (a6l_fixed_freq)
++		freq = a6l_fixed_freq;
++	if (a6l_skip_scale)
++		ret = 0;
++	else
++		ret = core_clks_set_rate(core, freq);
+ 	if (ret) {
+ 		dev_err(dev, "failed to set clock rate %lu (%d)\n",
+ 			freq, ret);
+@@ -422,6 +498,7 @@
+ 
+ static int core_power_v1(struct venus_core *core, int on)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	int ret = 0;
+ 
+ 	if (on == POWER_ON) {
+@@ -481,10 +558,15 @@
+ 	else
+ 		ctrl = core->wrapper_base + WRAPPER_VENC_VCODEC_POWER_CONTROL;
+ 
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e vcodec_control_v3: %s ctrl +%#lx <- %d ...\n", session_type == VIDC_SESSION_TYPE_DEC ? "dec" : "enc",
++		(unsigned long)(ctrl - core->wrapper_base), enable ? 0 : 1);
+ 	if (enable)
+ 		writel(0, ctrl);
+ 	else
+ 		writel(1, ctrl);
++	if (a6l_pm_trace)
++		pr_info("A6L hfi3e vcodec_control_v3: written\n");
+ }
+ 
+ static int vdec_get_v3(struct device *dev)
+@@ -514,6 +596,7 @@
+ 
+ static int venc_get_v3(struct device *dev)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = dev_get_drvdata(dev);
+ 
+ 	return vcodec_clks_get(core, dev, core->vcodec1_clks,
+@@ -522,6 +605,7 @@
+ 
+ static int venc_power_v3(struct device *dev, int on)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = dev_get_drvdata(dev);
+ 	int ret = 0;
+ 
+diff -ru a/vdec.c b/vdec.c
+--- a/vdec.c	2026-10-08 10:21:31.082811650 +0200
++++ b/vdec.c	2026-10-08 10:21:31.409590274 +0200
+@@ -19,6 +19,12 @@
+ #include "core.h"
+ #include "helpers.h"
+ #include "vdec.h"
++
++#include <linux/dma-mapping.h>
++#include <linux/moduleparam.h>
++static bool a6l_eos_real = true;
++module_param(a6l_eos_real, bool, 0644);
++MODULE_PARM_DESC(a6l_eos_real, "A6L: HFI 3xx: decoder EOS ETB with a real mapped buffer instead of 0xdeadb000");
+ #include "pm_helpers.h"
+ 
+ /*
+@@ -579,6 +585,26 @@
+ 		else
+ 			fdata.device_addr = 0xdeadb000;
+ 
++		/* A6L prod4: the HFI 3xx firmware rejects the fake address (session error 0x1001) */
++		if (IS_V3(inst->core) && a6l_eos_real) {
++			if (!inst->a6l_eos_va) {
++				inst->a6l_eos_size = PAGE_ALIGN(max_t(u32, inst->input_buf_size, SZ_4K));
++				inst->a6l_eos_va = dma_alloc_attrs(inst->core->dev, inst->a6l_eos_size,
++								   &inst->a6l_eos_da, GFP_KERNEL,
++								   DMA_ATTR_WRITE_COMBINE);
++				if (inst->a6l_eos_va)
++					memset(inst->a6l_eos_va, 0, inst->a6l_eos_size);
++			}
++			if (inst->a6l_eos_va) {
++				fdata.device_addr = inst->a6l_eos_da;
++				fdata.alloc_len = inst->a6l_eos_size;
++				fdata.filled_len = 0;
++				fdata.offset = 0;
++			} else {
++				dev_err(inst->core->dev, "A6L prod4: decoder EOS buffer alloc failed\n");
++			}
++		}
++
+ 		ret = hfi_session_process_buf(inst, &fdata);
+ 
+ 		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
+@@ -1313,8 +1339,7 @@
+ {
+ 	struct venus_core *core = inst->core;
+ 	int ret, abort = 0;
+-
+-	vdec_pm_get(inst);
++	bool a6l_pm = !vdec_pm_get(inst);
+ 
+ 	mutex_lock(&inst->lock);
+ 	inst->codec_state = VENUS_DEC_STATE_DEINIT;
+@@ -1339,10 +1364,16 @@
+ 	venus_helper_free_dpb_bufs(inst);
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
++	if (inst->a6l_eos_va) {
++		dma_free_attrs(inst->core->dev, inst->a6l_eos_size, inst->a6l_eos_va, inst->a6l_eos_da,
++			       DMA_ATTR_WRITE_COMBINE);
++		inst->a6l_eos_va = NULL;
++	}
+ 	mutex_unlock(&inst->lock);
+ 
+ 	venus_pm_release_core(inst);
+-	vdec_pm_put(inst, false);
++	if (a6l_pm)
++		vdec_pm_put(inst, false);
+ }
+ 
+ static int vdec_buf_init(struct vb2_buffer *vb)
+@@ -1759,11 +1790,13 @@
+ {
+ 	struct venus_inst *inst = to_inst(file);
+ 
+-	vdec_pm_get(inst);
++	bool a6l_pm = !vdec_pm_get(inst);
++
+ 	cancel_work_sync(&inst->delayed_process_work);
+ 	venus_close_common(inst, file);
+ 	ida_destroy(&inst->dpb_ids);
+-	vdec_pm_put(inst, false);
++	if (a6l_pm)
++		vdec_pm_put(inst, false);
+ 
+ 	kfree(inst);
+ 	return 0;
+diff -ru a/venc.c b/venc.c
+--- a/venc.c	2026-10-08 10:21:31.082932676 +0200
++++ b/venc.c	2026-10-08 10:21:31.409713325 +0200
+@@ -10,6 +10,14 @@
+ #include <linux/slab.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-dma-contig.h>
++#include <linux/moduleparam.h>
++
++static bool a6l_t8x8;
++static bool a6l_eos_real = true;
++module_param(a6l_eos_real, bool, 0644);
++MODULE_PARM_DESC(a6l_eos_real, "A6L: HFI 3xx: EOS ETB with a real mapped buffer instead of 0xdeadb000");
++module_param(a6l_t8x8, bool, 0644);
++MODULE_PARM_DESC(a6l_t8x8, "A6L: HFI 3xx: also send H264_TRANSFORM_8X8 (packed as u32 enable)");
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ctrls.h>
+@@ -195,6 +203,12 @@
+ 			return NULL;
+ 	}
+ 
++	dev_dbg(inst->core->dev,
++		"A6L hfi3b venc try_fmt type %u fmt %.4s req %ux%u caps %s codec %#x: w %u..%u h %u..%u\n",
++		f->type, (char *)&pixmp->pixelformat, pixmp->width, pixmp->height,
++		venus_caps_by_codec(inst->core, inst->hfi_codec, inst->session_type) ? "found" : "MISSING",
++		inst->hfi_codec, frame_width_min(inst), frame_width_max(inst),
++		frame_height_min(inst), frame_height_max(inst));
+ 	pixmp->width = clamp(pixmp->width, frame_width_min(inst),
+ 			     frame_width_max(inst));
+ 	pixmp->height = clamp(pixmp->height, frame_height_min(inst),
+@@ -527,6 +541,7 @@
+ static int
+ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = to_inst(file);
+ 	struct hfi_frame_data fdata = {0};
+ 	int ret = 0;
+@@ -549,6 +564,25 @@
+ 		fdata.buffer_type = HFI_BUFFER_INPUT;
+ 		fdata.flags |= HFI_BUFFERFLAG_EOS;
+ 		fdata.device_addr = 0xdeadb000;
++		if (IS_V3(inst->core) && a6l_eos_real) {
++			if (!inst->a6l_eos_va) {
++				inst->a6l_eos_size = PAGE_ALIGN(max_t(u32, inst->input_buf_size, SZ_4K));
++				inst->a6l_eos_va = dma_alloc_attrs(inst->core->dev, inst->a6l_eos_size,
++							    &inst->a6l_eos_da, GFP_KERNEL,
++							    DMA_ATTR_WRITE_COMBINE);
++				if (inst->a6l_eos_va)
++					memset(inst->a6l_eos_va, 0, inst->a6l_eos_size);
++			}
++			if (inst->a6l_eos_va) {
++				fdata.device_addr = inst->a6l_eos_da;
++				fdata.alloc_len = inst->a6l_eos_size;
++				fdata.filled_len = 0;
++				fdata.offset = 0;
++			} else {
++				dev_err(inst->core->dev, "A6L hfi3f: EOS buffer alloc failed, using 0xdeadb000\n");
++			}
++			pr_warn("A6L hfi3f EOS ETB: addr %#x alloc_len %u\n", fdata.device_addr, fdata.alloc_len);
++		}
+ 
+ 		ret = hfi_session_process_buf(inst, &fdata);
+ 
+@@ -602,6 +636,7 @@
+ 
+ static int venc_pm_get(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	struct device *dev = core->dev_enc;
+ 	int ret;
+@@ -615,6 +650,7 @@
+ 
+ static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = inst->core;
+ 	struct device *dev = core->dev_enc;
+ 	int ret;
+@@ -660,6 +696,7 @@
+ 
+ static int venc_set_properties(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venc_controls *ctr = &inst->controls.enc;
+ 	struct hfi_intra_period intra_period;
+ 	struct hfi_framerate frate;
+@@ -729,9 +766,13 @@
+ 		    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
+ 			h264_transform.enable_type = ctr->h264_8x8_transform;
+ 
+-		ret = hfi_session_set_property(inst, ptype, &h264_transform);
+-		if (ret)
+-			return ret;
++		if (!IS_V3(inst->core) || a6l_t8x8) {
++			ret = hfi_session_set_property(inst, ptype, &h264_transform);
++			if (ret)
++				return ret;
++		} else {
++			dev_info_once(inst->core->dev, "A6L hfi3d: HFI3 skips H264_TRANSFORM_8X8\n");
++		}
+ 
+ 		if (ctr->layer_bitrate) {
+ 			unsigned int i;
+@@ -1026,6 +1067,7 @@
+ 
+ static int venc_init_session(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	int ret;
+ 
+ 	ret = venus_helper_session_init(inst);
+@@ -1036,27 +1078,37 @@
+ 
+ 	ret = venus_helper_set_stride(inst, inst->out_width,
+ 				      inst->out_height);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: venc_init_session: venus_helper_set_stride %d\n", ret);
+ 		goto deinit;
++	}
+ 
+ 	ret = venus_helper_set_input_resolution(inst, inst->width,
+ 						inst->height);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: venc_init_session: venus_helper_set_input_resolution %d\n", ret);
+ 		goto deinit;
++	}
+ 
+ 	ret = venus_helper_set_output_resolution(inst, inst->width,
+ 						 inst->height,
+ 						 HFI_BUFFER_OUTPUT);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: venc_init_session: venus_helper_set_output_resolution %d\n", ret);
+ 		goto deinit;
++	}
+ 
+ 	ret = venus_helper_set_color_format(inst, inst->fmt_out->pixfmt);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: venc_init_session: venus_helper_set_color_format %d\n", ret);
+ 		goto deinit;
++	}
+ 
+ 	ret = venc_set_properties(inst);
+-	if (ret)
++	if (ret) {
++		dev_err(inst->core->dev, "A6L hfi3d: venc_init_session: venc_set_properties %d\n", ret);
+ 		goto deinit;
++	}
+ 
+ 	return 0;
+ deinit:
+@@ -1082,6 +1134,7 @@
+ 			    unsigned int *num_buffers, unsigned int *num_planes,
+ 			    unsigned int sizes[], struct device *alloc_devs[])
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+ 	struct venus_core *core = inst->core;
+ 	unsigned int num, min = 4;
+@@ -1172,6 +1225,7 @@
+ 
+ static int venc_buf_init(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 
+ 	inst->buf_count++;
+@@ -1181,9 +1235,9 @@
+ 
+ static void venc_release_session(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	int ret;
+-
+-	venc_pm_get(inst);
++	bool a6l_pm = !venc_pm_get(inst);
+ 
+ 	mutex_lock(&inst->lock);
+ 
+@@ -1191,17 +1245,25 @@
+ 	if (ret || inst->session_error)
+ 		hfi_session_abort(inst);
+ 
++	if (inst->a6l_eos_va) {
++		dma_free_attrs(inst->core->dev, inst->a6l_eos_size, inst->a6l_eos_va, inst->a6l_eos_da,
++			       DMA_ATTR_WRITE_COMBINE);
++		inst->a6l_eos_va = NULL;
++	}
++
+ 	mutex_unlock(&inst->lock);
+ 
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	venus_pm_release_core(inst);
+ 
+-	venc_pm_put(inst, false);
++	if (a6l_pm)
++		venc_pm_put(inst, false);
+ }
+ 
+ static void venc_buf_cleanup(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 	struct venus_buffer *buf = to_venus_buffer(vbuf);
+@@ -1219,6 +1281,7 @@
+ 
+ static int venc_verify_conf(struct venus_inst *inst)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	enum hfi_version ver = inst->core->res->hfi_version;
+ 	struct hfi_buffer_requirements bufreq;
+ 	int ret;
+@@ -1247,6 +1310,7 @@
+ 
+ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(q);
+ 	int ret;
+ 
+@@ -1316,6 +1380,7 @@
+ 
+ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 
+@@ -1350,6 +1415,7 @@
+ 			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
+ 			  u32 hfi_flags, u64 timestamp_us)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct vb2_v4l2_buffer *vbuf;
+ 	struct vb2_buffer *vb;
+ 	unsigned int type;
+@@ -1387,6 +1453,7 @@
+ static void venc_event_notify(struct venus_inst *inst, u32 event,
+ 			      struct hfi_event_data *data)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct device *dev = inst->core->dev_enc;
+ 
+ 	venc_pm_touch(inst);
+@@ -1534,12 +1601,15 @@
+ 
+ static int venc_close(struct file *file)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_inst *inst = to_inst(file);
+ 
+-	venc_pm_get(inst);
++	bool a6l_pm = !venc_pm_get(inst);
++
+ 	venus_close_common(inst, file);
+ 	inst->enc_state = VENUS_ENC_STATE_DEINIT;
+-	venc_pm_put(inst, false);
++	if (a6l_pm)
++		venc_pm_put(inst, false);
+ 
+ 	kfree(inst);
+ 	return 0;
+@@ -1617,6 +1687,7 @@
+ 
+ static __maybe_unused int venc_runtime_suspend(struct device *dev)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = dev_get_drvdata(dev);
+ 	const struct venus_pm_ops *pm_ops = core->pm_ops;
+ 	int ret = 0;
+@@ -1629,6 +1700,7 @@
+ 
+ static __maybe_unused int venc_runtime_resume(struct device *dev)
+ {
++	int a6l_m_ __maybe_unused = a6l_mark(__func__, __LINE__);
+ 	struct venus_core *core = dev_get_drvdata(dev);
+ 	const struct venus_pm_ops *pm_ops = core->pm_ops;
+ 	int ret = 0;

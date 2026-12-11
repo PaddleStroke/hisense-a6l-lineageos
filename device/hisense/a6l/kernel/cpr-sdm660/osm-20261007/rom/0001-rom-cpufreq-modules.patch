@@ -1,0 +1,56 @@
+diff --git a/device/hisense/a6l/rom/bin/a6l-modules.sh b/device/hisense/a6l/rom/bin/a6l-modules.sh
+index 235fab4..fbe1306 100644
+--- a/device/hisense/a6l/rom/bin/a6l-modules.sh
++++ b/device/hisense/a6l/rom/bin/a6l-modules.sh
+@@ -177,6 +177,14 @@ adsp)
+ misc)
+     # rom-v2: fuel gauge, vibrator, flash LED, e-ink frontlight, cameras (probe only); charger only when enabled
+     load_list misc
++    # cpufreq-20261007: CPU DVFS (CPRh + OSM). Default ON; persist.vendor.a6l.cpufreq=0 keeps the boot-chain clocks
++    # (adb is up long before this group, so a bad build can be switched off from a running system before it loads).
++    if [ "$(getprop persist.vendor.a6l.cpufreq)" != 0 ]; then
++        load_list cpufreq
++        for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$p" ] && log "misc: cpufreq ${p##*/} $(cat $p/scaling_driver 2>/dev/null) $(cat $p/scaling_governor 2>/dev/null) [$(cat $p/cpuinfo_min_freq 2>/dev/null)-$(cat $p/cpuinfo_max_freq 2>/dev/null)] cur $(cat $p/scaling_cur_freq 2>/dev/null)"; done
++    else
++        log "misc: cpufreq NOT loaded (persist.vendor.a6l.cpufreq=0; boot-chain CPU clocks)"
++    fi
+     if [ "$(getprop persist.vendor.a6l.charger)" = 1 ]; then load_list charger; else log "misc: charger driver NOT loaded (persist.vendor.a6l.charger != 1; PMIC defaults)"; fi
+     # merge2 (25 Sep): camera3 stack is EXPERIMENTAL (probe PASS; IMX576 streams but VFE0 status1 bit29 fires every frame;
+     # no camera HAL): loaded only with persist.vendor.a6l.camera=1. Nothing may dump camss/VFE registers of a
+diff --git a/device/hisense/a6l/rom/modules/cpufreq.txt b/device/hisense/a6l/rom/modules/cpufreq.txt
+new file mode 100644
+index 0000000..976f44a
+--- /dev/null
++++ b/device/hisense/a6l/rom/modules/cpufreq.txt
+@@ -0,0 +1,9 @@
++# cpufreq-20261007 (docs: firmware/extracted/cpufreq-20261007): SDM660 CPU DVFS = CPRh voltage controller + OSM cpufreq,
++# out-of-tree modules built against the r5 ROM kernel (vermagic 7.2.3-a6l-probe+, import CRCs checked).
++# Needs the boot DT marked /chosen/hisense,a6l-cpufreq = "osm-20261007" (boot-cpufreq-osm-venus.img); on an older DT both
++# modules load and bind nothing. Order matters: CPRh (voltages) before the OSM driver. Full stock frequency tables
++# (speed bin 0/1), stock fused open-loop voltages, schedutil (kernel default), DT thermal cooling-maps (70 C passive).
++# Not unloadable. Opt-out (next boot): setprop persist.vendor.a6l.cpufreq 0. Closed loop, once validated: append
++# "a6l_closed_loop=1" to the a6l_cpr3.ko line.
++a6l_cpr3.ko
++a6l_cpufreq_osm.ko
+diff --git a/tools/stage-rom-v2-prebuilts.sh b/tools/stage-rom-v2-prebuilts.sh
+index f26dced..12658e9 100644
+--- a/tools/stage-rom-v2-prebuilts.sh
++++ b/tools/stage-rom-v2-prebuilts.sh
+@@ -139,8 +139,16 @@ esac
+ # until watchdogd opens /dev/watchdog (init.a6l-watchdog.rc, opt-in persist.vendor.a6l.watchdog=1). QEMU-tested, not phone-tested.
+ WG=$X/wdt-20260929; ( cd $WG && sha256sum -c --quiet SHA256SUMS ) || { echo "wdt SHA256SUMS mismatch"; exit 1; }
+ cp $WG/$A6L_KERNEL/qcom-wdt.ko $P/lib/modules/qcom-wdt.ko
++# cpufreq-20261007 (firmware/extracted/cpufreq-20261007): SDM660 CPRh + OSM DVFS modules, built out of tree against the r5 ROM
++# kernel only (no V67 build). Loaded by a6l-modules.sh misc via rom/modules/cpufreq.txt. A6L_CPUFREQ=0 leaves them out.
++A6L_CPUFREQ=${A6L_CPUFREQ:-1}
++if [ "$A6L_CPUFREQ" = 1 ]; then
++  [ "$A6L_KERNEL" = r5 ] || { echo "cpufreq modules exist only for A6L_KERNEL=r5 (use A6L_CPUFREQ=0)"; exit 1; }
++  CF=$X/cpufreq-20261007/modules; ( cd $CF && sha256sum -c --quiet SHA256SUMS ) || { echo "cpufreq SHA256SUMS mismatch"; exit 1; }
++  cp $CF/a6l_cpr3.ko $CF/a6l_cpufreq_osm.ko $P/lib/modules/
++fi
+ # --- module lists: every listed module must exist; dependency order across the boot sequence ---
+-for l in $T/modules/*.txt; do cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
++for l in $T/modules/*.txt; do [ "$A6L_CPUFREQ" != 1 ] && [ "${l##*/}" = cpufreq.txt ] && continue; cp $l $P/etc/a6l/modules/; grep -v '^#' $l | awk 'NF{print $1}' | while read -r k; do [ -e $P/lib/modules/$k ] || { echo "MISSING $k in $(basename $l)"; exit 1; }; done; done
+ [ -e $P/lib/modules/q6routing-upstream.ko ]
+ python3 - $P/lib/modules $T/modules <<'PY'
+ import sys, os

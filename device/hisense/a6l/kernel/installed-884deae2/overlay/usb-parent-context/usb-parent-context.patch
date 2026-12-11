@@ -1,0 +1,37 @@
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -882,11 +882,34 @@
+ {
+ 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+ 	bool wakeup = device_may_wakeup(dev);
++	bool restore_context = qcom->pm_suspended && qcom->is_suspended &&
++		of_machine_is_compatible("hisense,hlte730t") &&
++		device_property_read_bool(dev, "qcom,select-utmi-as-pipe-clk") &&
++		qcom->mode == USB_DR_MODE_PERIPHERAL;
+ 	int ret;
+ 
+ 	ret = dwc3_qcom_resume(qcom, wakeup);
+ 	if (ret)
+ 		return ret;
++
++	if (restore_context) {
++		u32 general, hs, ss;
++
++		/*
++		 * A6L has only the HS PHY. Restore the same QSCRATCH choices
++		 * made at probe after system power-domain suspend, before the
++		 * child starts EP0. Do not alter runtime or host resume.
++		 */
++		general = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++		hs = readl(qcom->qscratch_base + QSCRATCH_HS_PHY_CTRL);
++		ss = readl(qcom->qscratch_base + QSCRATCH_SS_PHY_CTRL);
++		dwc3_qcom_select_utmi_clk(qcom);
++		dwc3_qcom_vbus_override_enable(qcom, true);
++		dev_info(dev, "A6L QSCRATCH restore general=%08x->%08x hs=%08x->%08x ss=%08x->%08x\n",
++			 general, readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG),
++			 hs, readl(qcom->qscratch_base + QSCRATCH_HS_PHY_CTRL),
++			 ss, readl(qcom->qscratch_base + QSCRATCH_SS_PHY_CTRL));
++	}
+ 
+ 	qcom->pm_suspended = false;
+ 

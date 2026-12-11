@@ -1,0 +1,16 @@
+{
+  "shipped-source/a5xx_gpu.c": "6fc03846e9bf10d5816a3839417df0f283f4fb0435c48dd474b72950fed70b98",
+  "shipped-source/a6l_gpu_restore_a5xx.inc": "6190042fd59d58dca03faab13e203f7e9a96e8660c39f6b19a2bb9601cc0e4c8",
+  "shipped-source/a6l_gpu_restore_trace.h": "4de257df902ac8cce0f1127fe21c37fbb3b5554dab3b8c4f2906bc1e3a80ab6d",
+  "shipped-source/a6l_gpu_restore_trace.inc": "e4e3087ad85a7c0646f5cca2dc888d9f2187e4548570c79efbfe00a3d31de2e5",
+  "shipped-source/adreno_device.c": "a64f6d5a2f41b9c860928a5233791c51523fce1dec1156a29e08d53db812519e",
+  "shipped-source/adreno_gpu.c": "7f3ea3260333f339ed1c73777a22f8d24d1f24ae4b30e5fb61ba136d34f54898",
+  "shipped-source/msm_gpu.c": "58c18eedf87aa89e384072a801736e9875244936dd87ad91caf7715912f53d93",
+  "source/a5xx_gpu.c": "bee9d379cabce9d9cef1f7034320b2f38ed4faefc71711df1ea97bb735f78226",
+  "source/a6l_gpu_restore_a5xx.inc": "6190042fd59d58dca03faab13e203f7e9a96e8660c39f6b19a2bb9601cc0e4c8",
+  "source/a6l_gpu_restore_trace.h": "4de257df902ac8cce0f1127fe21c37fbb3b5554dab3b8c4f2906bc1e3a80ab6d",
+  "source/a6l_gpu_restore_trace.inc": "e4e3087ad85a7c0646f5cca2dc888d9f2187e4548570c79efbfe00a3d31de2e5",
+  "source/adreno_device.c": "a64f6d5a2f41b9c860928a5233791c51523fce1dec1156a29e08d53db812519e",
+  "source/adreno_gpu.c": "7f3ea3260333f339ed1c73777a22f8d24d1f24ae4b30e5fb61ba136d34f54898",
+  "source/msm_gpu.c": "58c18eedf87aa89e384072a801736e9875244936dd87ad91caf7715912f53d93"
+}

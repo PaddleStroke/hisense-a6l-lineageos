@@ -1,0 +1,51 @@
+From: A6L port (draft, not built)
+Subject: [PATCH] hwc: offer the DPU cursor plane (DMA2) as a 4th overlay
+
+With fixed DPU planes the LCD gets VIG0 (primary) + DMA0/DMA1 (overlay) + DMA2 (CURSOR,
+dpu_kms.c:842-848). drm_hwcomposer uses a cursor plane only for cursor layers, which a
+phone never has. vendor.hwc.drm.cursor_plane_as_overlay=0 restores upstream behaviour.
+Applies on top of 0007.
+
+diff -ruN a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
+--- a/drm/DrmDisplayPipeline.cpp	2026-10-12 10:22:59.330797900 +0200
++++ b/drm/DrmDisplayPipeline.cpp	2026-10-12 10:23:46.812877200 +0200
+@@ -159,6 +159,12 @@
+               "Encountered multiple cursor planes for CRTC %d. Ignoring "
+               "plane %d",
+               crtc->Get()->GetId(), plane->GetId());
++        } else if (Properties::UseOverlayPlanes() &&
++                   Properties::CursorPlaneAsOverlay()) {
++          auto op = plane->BindPipeline(this, true);
++          if (op) {
++            planes.emplace_back(op);
++          }
+         } else {
+           cursor = plane->BindPipeline(this, true);
+         }
+diff -ruN a/utils/properties.cpp b/utils/properties.cpp
+--- a/utils/properties.cpp	2026-10-12 10:22:59.345383300 +0200
++++ b/utils/properties.cpp	2026-10-12 10:23:46.801228800 +0200
+@@ -120,6 +120,12 @@
+   return (property_get_bool("ro.vendor.hwc.use_overlay_planes", 1) != 0);
+ }
+ 
++// Hisense A6L: DPU DMA2 is a CURSOR plane (catalog DMA_CURSOR_MSM8998_MASK); Android never sends cursor layers on a
++// phone, so offer it as a 4th overlay (RGB, no scaling). vendor.hwc.drm.cursor_plane_as_overlay=0 turns it off.
++auto Properties::CursorPlaneAsOverlay() -> bool {
++  return (property_get_bool("vendor.hwc.drm.cursor_plane_as_overlay", 1) != 0);
++}
++
+ auto Properties::ScaleWithGpu() -> bool {
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
+ }
+diff -ruN a/utils/properties.h b/utils/properties.h
+--- a/utils/properties.h	2026-10-12 10:22:59.378594200 +0200
++++ b/utils/properties.h	2026-10-12 10:23:46.801228800 +0200
+@@ -32,6 +32,7 @@
+   static auto InternalDisplayNames() -> std::string;
+   static auto UseOverlayPlanes() -> bool;
+   static auto ScaleWithGpu() -> bool;
++  static auto CursorPlaneAsOverlay() -> bool;
+   static auto EnableVirtualDisplay() -> bool;
+   static auto GetCtmHandling() -> CtmHandling;
+   static auto GetBackendOverride() -> std::string;

@@ -1,0 +1,31 @@
+// A6L (SDM660) Venus enable + per-Venus CX vote. CANDIDATE - applied only to a copy of DTB 2777829f.
+//
+// Why: upstream venus HFI 3xx (sdm660) uses pm_ops_v3/core_get_v1, which never adds an OPP
+// table nor attaches the rpmpd "cx" domain, and mmcc has no power-domains, so nothing raises
+// VDD_CX for video_core_clk (133 -> 320 MHz at 1080p30, up to 518.4 MHz).
+//
+// Mechanism (kernel 7.2 source read, drivers/pmdomain/core.c + drivers/clk/qcom/gdsc.c):
+//  1. &mmcc power-domains = <&rpmpd RPMPD_VDDCX>: the platform core auto-attaches mmcc to CX
+//     (single PD) and gdsc_register() adds every top-level MMSS GDSC (VENUS, MDSS, CAMSS_TOP)
+//     as a CX subdomain. NO required-opps on mmcc -> no static floor, no idle-power cost.
+//  2. &venus required-opps = <&rpmpd_opp_nom>: at genpd attach (venus driver probe),
+//     genpd_set_required_opp() sets default_pstate=256 on VENUS_GDSC; GDSC genpds have no
+//     opp_table, so genpd_xlate_performance_state() passes 256 through to CX unchanged.
+//     genpd drops the vote on venus runtime-suspend and restores it on runtime-resume, so CX
+//     is held >= NOM only while the Venus core is powered (firmware boot / active sessions).
+//  NOM covers video_core_clk <= 404 MHz under both candidate downstream corner maps, i.e.
+//  driver loads <= 432000 MB/s (1080p30 = 244800 -> 320 MHz, 720p30 = 108000 -> 133 MHz).
+//  441.6/518.4 MHz (loads > 432000, e.g. 1080p60/4K) are NOT covered: media_codecs caps at 1080p30.
+//  fw_devlink in this kernel does not parse required-opps, and sdm660 icc/mmcc/smmu have no
+//  sync_state, so an unbound venus device (stage A) blocks no sync_state.
+/dts-v1/;
+/plugin/;
+
+&mmcc {
+	power-domains = <&rpmpd 0>;		/* RPMPD_VDDCX (sdm660_rpmpds[0] = cx_rwcx0_lvl) */
+};
+
+&venus {
+	required-opps = <&rpmpd_opp_nom>;	/* opp-level 256 = RPM_SMD_LEVEL_NOM */
+	status = "okay";
+};

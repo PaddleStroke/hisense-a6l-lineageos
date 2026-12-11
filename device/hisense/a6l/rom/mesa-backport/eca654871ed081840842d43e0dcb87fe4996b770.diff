@@ -1,0 +1,41 @@
+diff --git a/src/freedreno/ci/freedreno-a530-fails.txt b/src/freedreno/ci/freedreno-a530-fails.txt
+index a497bed..ebe62f9 100644
+--- a/src/freedreno/ci/freedreno-a530-fails.txt
++++ b/src/freedreno/ci/freedreno-a530-fails.txt
+@@ -50,8 +50,6 @@
+ spec@!opengl 3.1@primitive-restart-xfb generated,Fail
+ spec@!opengl 3.1@primitive-restart-xfb written,Fail
+ 
+-spec@arb_depth_buffer_float@fbo-clear-formats stencil,Fail
+-spec@arb_depth_buffer_float@fbo-clear-formats stencil@GL_DEPTH32F_STENCIL8,Fail
+ spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-copypixels,Fail
+ spec@arb_draw_indirect@gl_vertexid used with gldrawarraysindirect,Fail
+ spec@arb_draw_indirect@gl_vertexid used with gldrawelementsindirect,Fail
+diff --git a/src/freedreno/ci/freedreno-a530-skips.txt b/src/freedreno/ci/freedreno-a530-skips.txt
+index e0eb18d..298b72e 100644
+--- a/src/freedreno/ci/freedreno-a530-skips.txt
++++ b/src/freedreno/ci/freedreno-a530-skips.txt
+@@ -76,8 +76,6 @@
+ spec@arb_uniform_buffer_object@execution@shared-array-struct-array-struct
+ spec@arb_uniform_buffer_object@execution@std140-array-struct-array-struct
+ 
+-# offending task: fbo-clear-forma (/piglit/bin/fbo-clear-formats GL_ARB_depth_buffer_float -auto -fbo
+-spec@arb_depth_buffer_float@fbo-clear-formats.*
+ # resets the board: texelFetch fs sampler3d 98x129x1-98x129x9
+ spec@glsl-1.30@execution@texelfetch fs sampler3d.*
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 211c582..e2d2db6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -463,6 +463,10 @@
+    blit.mask = util_format_get_mask(prsc->format);
+    blit.filter = PIPE_TEX_FILTER_NEAREST;
+ 
++   /* a separate stencil is not part of what was shadowed */
++   if (rsc->stencil)
++      blit.mask &= ~PIPE_MASK_S;
++
+ #define set_box(field, val)                                                    \
+    do {                                                                        \
+       blit.dst.field = (val);                                                  \

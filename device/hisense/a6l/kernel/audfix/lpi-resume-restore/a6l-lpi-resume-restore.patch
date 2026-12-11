@@ -1,0 +1,238 @@
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+@@ -11,6 +11,7 @@
+ 
+ #include "../core.h"
+ 
++struct device;
+ struct platform_device;
+ 
+ struct pinctrl_pin_desc;
+@@ -127,5 +128,8 @@
+ 
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
++/* A6L (8 Oct 2026): restore the programmed pad registers after system suspend (LPASS power collapse) */
++int lpi_pinctrl_resume_early(struct device *dev);
++int lpi_pinctrl_resume(struct device *dev);
+ 
+ #endif /*__PINCTRL_LPASS_LPI_H__*/
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -37,8 +37,31 @@
+ 	struct mutex lock;
+ 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+ 	const struct lpi_pinctrl_variant_data *data;
++	/*
++	 * A6L (8 Oct 2026, audio-silent-20261008): shadow of every register value this driver programmed. On SDM660 the
++	 * LPASS LPI TLMM loses its pad configuration across system suspend (LPASS power collapse): measured on the phone,
++	 * gpio4-7 ter_mi2s 0xd0 -> 0x2ca/0xca after ONE s2idle cycle, the TFA9894 then gets no I2S clock. The pinctrl core
++	 * never re-applies an unchanged state, so the driver restores the shadow on system resume.
++	 */
++	u32 shadow_cfg[MAX_NR_GPIO];
++	u32 shadow_val[MAX_NR_GPIO];
++	DECLARE_BITMAP(cfg_valid, MAX_NR_GPIO);
++	DECLARE_BITMAP(val_valid, MAX_NR_GPIO);
++	u32 shadow_slew[2];		/* [0] LPI_SLEW_RATE_CTL_REG, [1] LPI_SPARE_1_REG (separate slew block only) */
++	bool slew_valid[2];
+ };
+ 
++/* A6L: restore statistics (read-only module parameters: /sys/module/pinctrl_lpass_lpi/parameters/) */
++static unsigned int a6l_restore_events;
++module_param(a6l_restore_events, uint, 0444);
++MODULE_PARM_DESC(a6l_restore_events, "A6L: system resumes on which at least one LPI register had lost its programmed value");
++static unsigned int a6l_restored_regs;
++module_param(a6l_restored_regs, uint, 0444);
++MODULE_PARM_DESC(a6l_restored_regs, "A6L: total LPI registers rewritten from the shadow on system resume");
++static unsigned int a6l_last_restore_mask;
++module_param(a6l_last_restore_mask, uint, 0444);
++MODULE_PARM_DESC(a6l_last_restore_mask, "A6L: bitmask of the pins whose CFG/VALUE were rewritten on the last system resume");
++
+ static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
+ 				  unsigned int pin, unsigned int addr)
+ {
+@@ -63,6 +86,17 @@
+ 			       unsigned int val)
+ {
+ 	iowrite32(val, lpi_gpio_reg(state, pin, addr));
++
++	/* A6L: remember what was programmed (callers hold pctrl->lock or run single-threaded at probe) */
++	if (pin >= MAX_NR_GPIO)
++		return;
++	if (addr == LPI_GPIO_CFG_REG) {
++		state->shadow_cfg[pin] = val;
++		set_bit(pin, state->cfg_valid);
++	} else if (addr == LPI_GPIO_VALUE_REG) {
++		state->shadow_val[pin] = val;
++		set_bit(pin, state->val_valid);
++	}
+ }
+ 
+ static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
+@@ -259,6 +293,19 @@
+ 	sval |= slew << slew_offset;
+ 	iowrite32(sval, reg);
+ 
++	/* A6L: shadow the slew write too (restored on system resume) */
++	if (pctrl->data->flags & LPI_FLAG_SLEW_RATE_SAME_REG) {
++		if (group < MAX_NR_GPIO && reg == lpi_gpio_reg(pctrl, group, LPI_GPIO_CFG_REG)) {
++			pctrl->shadow_cfg[group] = sval;
++			set_bit(group, pctrl->cfg_valid);
++		}
++	} else {
++		int slot = g->slew_base_spare_1 ? 1 : 0;
++
++		pctrl->shadow_slew[slot] = sval;
++		pctrl->slew_valid[slot] = true;
++	}
++
+ 	mutex_unlock(&pctrl->lock);
+ 
+ 	return pm_runtime_put_autosuspend(pctrl->dev);
+@@ -496,6 +543,131 @@
+ 	return ret;
+ }
+ 
++/*
++ * A6L: rewrite every register this driver programmed whose hardware value no longer matches the shadow (CFG: function,
++ * drive, pull, OE; VALUE: output level of output pins; separate slew registers). All claimed pins are covered (speaker
++ * TERT MI2S gpio4-7, headset PDM/DMIC gpio18-29, any requested GPIO). The block must be accessible (PM clocks on).
++ * Returns the number of registers rewritten; *mask gets the pins touched.
++ */
++static unsigned int lpi_pinctrl_restore_locked(struct lpi_pinctrl *pctrl, u32 *mask)
++{
++	unsigned int pin, n = 0;
++	u32 cur;
++	int i;
++
++	for_each_set_bit(pin, pctrl->cfg_valid, MAX_NR_GPIO) {
++		bool out, cfg_lost;
++
++		if (pin >= pctrl->data->npins)
++			break;
++		out = pctrl->shadow_cfg[pin] & LPI_GPIO_OE_MASK;
++		lpi_gpio_read_reg(pctrl, pin, LPI_GPIO_CFG_REG, &cur);
++		cfg_lost = cur != pctrl->shadow_cfg[pin];
++
++		/* output pins: the level first, then output-enable (Hardware Programming Guide, as lpi_config_set()) */
++		if (out && test_bit(pin, pctrl->val_valid)) {
++			u32 v;
++
++			lpi_gpio_read_reg(pctrl, pin, LPI_GPIO_VALUE_REG, &v);
++			if (cfg_lost || (v ^ pctrl->shadow_val[pin]) & LPI_GPIO_VALUE_OUT_MASK) {
++				iowrite32(pctrl->shadow_val[pin], lpi_gpio_reg(pctrl, pin, LPI_GPIO_VALUE_REG));
++				*mask |= BIT(pin);
++				n++;
++			}
++		}
++		if (cfg_lost) {
++			iowrite32(pctrl->shadow_cfg[pin], lpi_gpio_reg(pctrl, pin, LPI_GPIO_CFG_REG));
++			*mask |= BIT(pin);
++			n++;
++		}
++	}
++
++	for (i = 0; i < 2; i++) {
++		void __iomem *reg;
++
++		if (!pctrl->slew_valid[i] || !pctrl->slew_base)
++			continue;
++		reg = pctrl->slew_base + (i ? LPI_SPARE_1_REG : LPI_SLEW_RATE_CTL_REG);
++		if (ioread32(reg) != pctrl->shadow_slew[i]) {
++			iowrite32(pctrl->shadow_slew[i], reg);
++			n++;
++		}
++	}
++
++	return n;
++}
++
++static void lpi_pinctrl_restore(struct lpi_pinctrl *pctrl, const char *phase)
++{
++	unsigned int n;
++	u32 mask = 0;
++
++	scoped_guard(mutex, &pctrl->lock)
++		n = lpi_pinctrl_restore_locked(pctrl, &mask);
++	if (!n)
++		return;
++
++	a6l_restore_events++;
++	a6l_restored_regs += n;
++	a6l_last_restore_mask = mask;
++	dev_info(pctrl->dev, "A6L_LPI_RESTORE %s: %u register(s) rewritten, pins 0x%08x\n", phase, n, mask);
++}
++
++/*
++ * A6L: system-sleep callbacks for the SoC variant drivers. resume_early runs before any device's normal resume and
++ * long before user space (audio HAL, route daemon) is thawed; runtime PM is disabled in that phase, so the PM clocks
++ * are switched on by hand if the device is runtime-suspended (SDM660 declares none: then this is a no-op).
++ * resume re-checks with runtime PM enabled, so a later clobber (if any) is both repaired and logged.
++ */
++int lpi_pinctrl_resume_early(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	bool clk_on = false;
++	int ret;
++
++	if (!pctrl)
++		return 0;
++
++	if (pm_runtime_status_suspended(dev)) {
++		ret = pm_clk_resume(dev);
++		if (ret) {
++			dev_warn(dev, "A6L_LPI_RESTORE resume_early: clocks on failed (%d), deferred to resume\n", ret);
++			return 0;
++		}
++		clk_on = true;
++	}
++
++	lpi_pinctrl_restore(pctrl, "resume_early");
++
++	if (clk_on)
++		pm_clk_suspend(dev);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(lpi_pinctrl_resume_early);
++
++int lpi_pinctrl_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	int ret;
++
++	if (!pctrl)
++		return 0;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		dev_warn(dev, "A6L_LPI_RESTORE resume: runtime resume failed (%d)\n", ret);
++		return 0;
++	}
++
++	lpi_pinctrl_restore(pctrl, "resume");
++
++	pm_runtime_put_autosuspend(dev);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(lpi_pinctrl_resume);
++
+ int lpi_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	const struct lpi_pinctrl_variant_data *data;
+--- a/drivers/pinctrl/qcom/pinctrl-sdm660-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sdm660-lpass-lpi.c
+@@ -163,6 +163,12 @@
+ 
+ static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+ 	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
++	/*
++	 * A6L (8 Oct 2026, audio-silent-20261008): the LPI TLMM loses its pad configuration across system suspend
++	 * (gpio4-7 ter_mi2s 0xd0 -> 0x2ca/0xca after one s2idle cycle: silent speaker). Restore it on resume.
++	 */
++	LATE_SYSTEM_SLEEP_PM_OPS(NULL, lpi_pinctrl_resume_early)
++	SYSTEM_SLEEP_PM_OPS(NULL, lpi_pinctrl_resume)
+ };
+ 
+ static struct platform_driver sdm660_lpi_pinctrl_driver = {

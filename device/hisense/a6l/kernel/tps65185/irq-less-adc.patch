@@ -1,0 +1,56 @@
+--- a/tps65185.c
++++ b/tps65185.c
+@@ -50,6 +50,7 @@
+ 	struct completion pgood_completion;
+ 	int pgood_irq;
+ 	struct completion tmst_completion;
++	bool tmst_irq;
+ };
+ 
+ static const struct hwmon_channel_info *tps65185_info[] = {
+@@ -66,14 +67,30 @@
+ 	int ret;
+ 
+ 	reinit_completion(&data->tmst_completion);
+-	/* start acquisition */
+-	regmap_update_bits(data->regmap, TPS65185_REG_TMST1,
+-			   TPS65185_READ_THERM, TPS65185_READ_THERM);
+-	wait_for_completion_timeout(&data->tmst_completion,
++	/* start acquisition; a PMIC completion IRQ is optional on A6L */
++	ret = regmap_update_bits(data->regmap, TPS65185_REG_TMST1,
++			 TPS65185_READ_THERM, TPS65185_READ_THERM);
++	if (ret)
++		return ret;
++	if (data->tmst_irq) {
++		wait_for_completion_timeout(&data->tmst_completion,
+ 				    msecs_to_jiffies(PGOOD_TIMEOUT_MSECS));
+-	ret = regmap_read(data->regmap, TPS65185_REG_TMST1, &val);
+-	if (!(val & TPS65185_CONV_END))
+-		return -ETIMEDOUT;
++		ret = regmap_read(data->regmap, TPS65185_REG_TMST1, &val);
++		if (ret)
++			return ret;
++		if (!(val & TPS65185_CONV_END))
++			return -ETIMEDOUT;
++	} else {
++		/* READ_THERM self-clears and CONV_END becomes one after the ADC
++		 * finishes (TI TMST1). Keep the same 200 ms bound, without waiting
++		 * for a completion that no IRQ handler can deliver. No rail change. */
++		ret = regmap_read_poll_timeout(data->regmap, TPS65185_REG_TMST1,
++				 val, !(val & TPS65185_READ_THERM) &&
++				 (val & TPS65185_CONV_END), 2000,
++				 PGOOD_TIMEOUT_MSECS * 1000);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = regmap_read(data->regmap, TPS65185_REG_TMST_VALUE, &val);
+ 	if (ret)
+@@ -382,6 +399,7 @@
+ 				     "failed to get vin regulator\n");
+ 
+ 	data->dev = &client->dev;
++	data->tmst_irq = client->irq > 0;
+ 	i2c_set_clientdata(client, data);
+ 
+ 	init_completion(&data->pgood_completion);

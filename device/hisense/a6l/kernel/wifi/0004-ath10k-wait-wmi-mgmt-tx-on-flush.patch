@@ -1,0 +1,69 @@
+wifi-20261008: ath10k: wait for pending WMI mgmt tx (deauth by reference) on a non-drop flush (WCN3990 SDM660 disconnect crash candidate)
+
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -8119,6 +8119,55 @@
+ 			    skip, ar->state, time_left);
+ }
+ 
++/* A6L (wifi-20261008): WCN3990 sends management frames by reference over WMI (mgmt-tx-by-reference): the frame is
++ * queued for ath10k_mgmt_over_wmi_tx_work and tracked in wmi.mgmt_pending_tx until the firmware's completion event.
++ * ath10k_mac_wait_tx_complete() only waits for HTT data frames, so on a disconnect mac80211's flush returns while the
++ * deauth may still be queued or owned by the firmware, and the peer delete / vdev down that follow can overtake it.
++ * Suspected trigger of the SDM660 firmware (WLAN.HL.1.0.1.c2-00681) fault in its RT thread on every disconnect
++ * (EX:wlan_process WLAN RT PC=b00c9a48, MSS fatal). Wait, bounded, for the pending WMI management frames on a
++ * non-drop flush, as the downstream driver waits for the deauth tx completion before deleting the peer.
++ * mgmt_flush_ms=0 restores the upstream behaviour.
++ */
++static unsigned int ath10k_mgmt_flush_ms = 500;
++module_param_named(mgmt_flush_ms, ath10k_mgmt_flush_ms, uint, 0644);
++MODULE_PARM_DESC(mgmt_flush_ms, "Max ms a flush waits for pending WMI management tx completions (0 = off)");
++
++static void ath10k_mac_wait_wmi_mgmt_tx(struct ath10k *ar)
++{
++	unsigned long timeout;
++	bool empty;
++
++	if (!ath10k_mgmt_flush_ms ||
++	    !test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
++		      ar->running_fw->fw_file.fw_features))
++		return;
++
++	/* a frame still in wmi_mgmt_tx_queue is not in the idr yet */
++	flush_work(&ar->wmi_mgmt_tx_work);
++
++	timeout = jiffies + msecs_to_jiffies(ath10k_mgmt_flush_ms);
++	for (;;) {
++		if (ar->state == ATH10K_STATE_WEDGED ||
++		    test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
++			return;
++
++		spin_lock_bh(&ar->data_lock);
++		empty = idr_is_empty(&ar->wmi.mgmt_pending_tx);
++		spin_unlock_bh(&ar->data_lock);
++		if (empty) {
++			ath10k_dbg(ar, ATH10K_DBG_MAC, "mac wmi mgmt tx drained\n");
++			return;
++		}
++
++		if (time_after(jiffies, timeout)) {
++			ath10k_warn(ar, "pending wmi mgmt tx not completed after %u ms\n",
++				    ath10k_mgmt_flush_ms);
++			return;
++		}
++		usleep_range(2000, 4000);
++	}
++}
++
+ static void ath10k_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			 u32 queues, bool drop)
+ {
+@@ -8139,6 +8188,8 @@
+ 		return;
+ 	}
+ 
++	ath10k_mac_wait_wmi_mgmt_tx(ar);
++
+ 	mutex_lock(&ar->conf_mutex);
+ 	ath10k_mac_wait_tx_complete(ar);
+ 	mutex_unlock(&ar->conf_mutex);

@@ -1,0 +1,50 @@
+--- a/drivers/watchdog/qcom-wdt.c	2026-10-09 12:05:51.464578677 +0200
++++ b/drivers/watchdog/qcom-wdt.c	2026-10-09 12:06:09.139130655 +0200
+@@ -12,6 +12,8 @@
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/watchdog.h>
++#include <linux/sysrq.h>
++#include <linux/panic.h>
+ 
+ enum wdt_reg {
+ 	WDT_RST,
+@@ -64,10 +66,29 @@
+ 	return container_of(wdd, struct qcom_wdt, wdd);
+ }
+ 
++/*
++ * A6L crash capture (crash-20261009, DIAGNOSTIC): a6l_bark_panic=1 turns the bark (pretimeout) IRQ into
++ * "all-CPU backtraces + panic", so that pstore/ramoops (dmesg record) holds the stacks of a hang before the bite.
++ * a6l_pretimeout = seconds between bark and bite (default 1 = upstream). Both off by default = upstream behaviour.
++ * The bark only helps if the CPU the IRQ is routed to still takes interrupts; a whole-SoC bus hang ends in the bite.
++ */
++static bool a6l_bark_panic;
++module_param(a6l_bark_panic, bool, 0644);
++MODULE_PARM_DESC(a6l_bark_panic, "A6L diag: panic (with all-CPU backtraces) on the bark/pretimeout IRQ");
++static unsigned int a6l_pretimeout = 1;
++module_param(a6l_pretimeout, uint, 0444);
++MODULE_PARM_DESC(a6l_pretimeout, "A6L diag: initial pretimeout (bark before bite) in seconds, default 1");
++
+ static irqreturn_t qcom_wdt_isr(int irq, void *arg)
+ {
+ 	struct watchdog_device *wdd = arg;
+ 
++	if (a6l_bark_panic) {
++		pr_emerg("qcom_wdt: BARK - watchdog not pet for %u s, bite in %u s: all-CPU backtraces, then panic\n",
++			 wdd->timeout - wdd->pretimeout, wdd->pretimeout);
++		handle_sysrq('l');	/* all-CPU backtraces (exported; no NMI on this kernel) */
++		panic("qcom_wdt: bark (system hang)");
++	}
+ 	watchdog_notify_pretimeout(wdd);
+ 
+ 	return IRQ_HANDLED;
+@@ -296,7 +317,7 @@
+ 			return ret;
+ 
+ 		wdt->wdd.info = &qcom_wdt_pt_info;
+-		wdt->wdd.pretimeout = 1;
++		wdt->wdd.pretimeout = a6l_pretimeout;
+ 	} else {
+ 		if (irq == -EPROBE_DEFER)
+ 			return -EPROBE_DEFER;

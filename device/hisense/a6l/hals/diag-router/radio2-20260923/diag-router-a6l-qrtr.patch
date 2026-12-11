@@ -1,0 +1,209 @@
+diff -ruN a/router/diag.c b/router/diag.c
+--- a/router/diag.c	2026-09-23 15:32:57.217074433 +0200
++++ b/router/diag.c	2026-09-23 15:34:16.969177938 +0200
+@@ -45,6 +45,13 @@
+ #include "util.h"
+ #include "watch.h"
+ 
++#ifndef HAS_LIBQRTR
++#define HAS_LIBQRTR 0
++#endif
++#ifndef HAS_LIBUDEV
++#define HAS_LIBUDEV 0
++#endif
++
+ struct list_head diag_cmds = LIST_INIT(diag_cmds);
+ 
+ void queue_push_nhdlc_flow(struct list_head *queue, const void *msg, size_t msglen,
+@@ -173,11 +180,16 @@
+ 			errx(1, "failed to open uart\n");
+ 	}
+ 
+-	diag_usb_open("/dev/ffs-diag");
++	/* A6L: no USB diag gadget on the phone; only open FunctionFS when it exists */
++	setvbuf(stdout, NULL, _IOLBF, 0);
++	if (access("/dev/ffs-diag", F_OK) == 0)
++		diag_usb_open("/dev/ffs-diag");
++	else
++		fprintf(stderr, "A6L_DIAG no /dev/ffs-diag: running without a USB host client\n");
+ 
+ 	ret = diag_unix_open();
+-	if (ret < 0)
+-		errx(1, "failed to create unix socket dm\n");
++	if (ret < 0)	/* A6L: the unix DM socket is optional (another diag-router running?) */
++		fprintf(stderr, "\nA6L_DIAG unix socket \\0diag unavailable, continuing without it\n");
+ 
+ 	peripheral_init();
+ 
+@@ -186,7 +198,10 @@
+ 	register_app_cmds();
+ 	register_common_cmds();
+ 
++	fprintf(stderr, "A6L_DIAG router running (qrtr %s, rpmsg sysfs %s)\n",
++		HAS_LIBQRTR ? "on" : "off", HAS_LIBUDEV ? "on" : "off");
+ 	watch_run();
++	fprintf(stderr, "A6L_DIAG watch loop ended\n");
+ 
+ 	return 0;
+ }
+diff -ruN a/router/peripheral-qrtr.c b/router/peripheral-qrtr.c
+--- a/router/peripheral-qrtr.c	2026-09-23 15:32:57.217410358 +0200
++++ b/router/peripheral-qrtr.c	2026-09-23 15:33:43.647431282 +0200
+@@ -77,15 +77,22 @@
+ 	n = recvfrom(fd, buf, sizeof(buf), 0, (void *)&sq, &sl);
+ 	if (n < 0) {
+ 		ret = -errno;
+-		if (ret != -ENETRESET)
+-			fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
+-		return ret;
++		if (ret == -ENETRESET) {
++			/* A6L: remote node restarted; keep the server socket, forget the peer */
++			fprintf(stderr, "A6L_DIAG qrtr %s cntl reset\n", perif->name);
++			if (perif->cntl_open)
++				watch_remove_writeq(perif->cntl_fd);
++			perif->cntl_open = false;
++			return 0;
++		}
++		fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
++		return 0;
+ 	}
+ 
+ 	ret = qrtr_decode(&pkt, buf, n, &sq);
+ 	if (ret < 0) {
+ 		fprintf(stderr, "[PD-MAPPER] unable to decode qrtr packet\n");
+-		return ret;
++		return 0;
+ 	}
+ 
+ 	switch (pkt.type) {
+@@ -93,6 +100,8 @@
+ 		break;
+ 	case QRTR_TYPE_DATA:
+ 		if (!perif->cntl_open) {
++			fprintf(stderr, "A6L_DIAG qrtr %s CNTL client %u:%u connected\n",
++				perif->name, sq.sq_node, sq.sq_port);
+ 			connect(perif->cntl_fd, (struct sockaddr *)&sq, sizeof(sq));
+ 			perif->cntl_open = true;
+ 			watch_add_writeq(perif->cntl_fd, &perif->cntlq);
+@@ -135,15 +144,19 @@
+ 	n = recvfrom(fd, buf->buf, sizeof(buf->buf), 0, (void *)&sq, &sl);
+ 	if (n < 0) {
+ 		ret = -errno;
+-		if (ret != -ENETRESET)
+-			fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
+-		return ret;
++		if (ret == -ENETRESET) {
++			fprintf(stderr, "A6L_DIAG qrtr %s cmd reset\n", perif->name);
++			watch_remove_writeq(perif->cmd_fd);
++			return 0;
++		}
++		fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
++		return 0;
+ 	}
+ 
+ 	ret = qrtr_decode(&pkt, buf->buf, n, &sq);
+ 	if (ret < 0) {
+ 		fprintf(stderr, "[PD-MAPPER] unable to decode qrtr packet\n");
+-		return ret;
++		return 0;
+ 	}
+ 
+ 	switch (pkt.type) {
+@@ -172,14 +185,18 @@
+ 		if (pkt.node == 0 && pkt.port == 0)
+ 			break;
+ 
+-		printf("Connecting CMD socket to %d:%d\n", pkt.node, pkt.port);
++		fprintf(stderr, "A6L_DIAG qrtr %s CMD server %d:%d, connecting\n", perif->name, pkt.node, pkt.port);
+ 		cmdsq.sq_family = AF_QIPCRTR;
+ 		cmdsq.sq_node = pkt.node;
+ 		cmdsq.sq_port = pkt.port;
+ 
+ 		ret = connect(perif->cmd_fd, (struct sockaddr *)&cmdsq, sizeof(cmdsq));
+-		if (ret < 0)
+-			err(1, "failed to connect to %d:%d", cmdsq.sq_node, cmdsq.sq_port);
++		if (ret < 0) {
++			/* A6L: never exit the router over one peripheral */
++			warn("A6L_DIAG failed to connect to %d:%d", cmdsq.sq_node, cmdsq.sq_port);
++			break;
++		}
++		watch_remove_writeq(perif->cmd_fd);
+ 		watch_add_writeq(perif->cmd_fd, &perif->cmdq);
+ 		break;
+ 	case QRTR_TYPE_DEL_SERVER:
+@@ -209,15 +226,21 @@
+ 	n = recvfrom(fd, buf, sizeof(buf), 0, (void *)&sq, &sl);
+ 	if (n < 0) {
+ 		ret = -errno;
+-		if (ret != -ENETRESET)
+-			fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
+-		return ret;
++		if (ret == -ENETRESET) {
++			fprintf(stderr, "A6L_DIAG qrtr %s data reset\n", perif->name);
++			if (perif->data_open)
++				watch_remove_writeq(perif->data_fd);
++			perif->data_open = false;
++			return 0;
++		}
++		fprintf(stderr, "[DIAG-QRTR] recvfrom failed: %d\n", ret);
++		return 0;
+ 	}
+ 
+ 	ret = qrtr_decode(&pkt, buf, n, &sq);
+ 	if (ret < 0) {
+ 		fprintf(stderr, "[PD-MAPPER] unable to decode qrtr packet\n");
+-		return ret;
++		return 0;
+ 	}
+ 
+ 	switch (pkt.type) {
+@@ -225,6 +248,8 @@
+ 		break;
+ 	case QRTR_TYPE_DATA:
+ 		if (!perif->data_open) {
++			fprintf(stderr, "A6L_DIAG qrtr %s DATA client %u:%u connected\n",
++				perif->name, sq.sq_node, sq.sq_port);
+ 			connect(perif->data_fd, (struct sockaddr *)&sq, sizeof(sq));
+ 			perif->data_open = true;
+ 			watch_add_writeq(perif->data_fd, &perif->dataq);
+@@ -273,11 +298,30 @@
+ {
+ }
+ 
++static int a6l_subsys_allowed(const char *name)
++{
++	const char *list = getenv("A6L_DIAG_QRTR");
++	char buf[256];
++	char *tok, *save;
++
++	if (!list || !*list)
++		list = "modem";
++	snprintf(buf, sizeof(buf), "%s", list);
++	for (tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
++		if (!strcmp(tok, name) || !strcmp(tok, "all"))
++			return 1;
++	return 0;
++}
++
+ static int qrtr_perif_init_subsystem(const char *name, int instance_base)
+ {
+ 	struct peripheral *perif;
+ 	struct watch_flow *flow;
+ 
++	/* A6L: serve only the listed subsystems (env A6L_DIAG_QRTR, default "modem") */
++	if (!a6l_subsys_allowed(name))
++		return 0;
++
+ 	perif = calloc(1, sizeof(*perif));
+ 
+ 	flow = watch_flow_new();
+@@ -323,6 +367,9 @@
+ 	watch_add_readfd(perif->cmd_fd, qrtr_cmd_recv, perif, NULL);
+ 	watch_add_readfd(perif->data_fd, qrtr_data_recv, perif, flow);
+ 	list_add(&peripherals, &perif->node);
++	fprintf(stderr, "A6L_DIAG qrtr %s: published service 4097 instances %d/%d/%d, looking up %d\n",
++		name, instance_base + DIAG_INSTANCE_CNTL, instance_base + DIAG_INSTANCE_DATA,
++		instance_base + DIAG_INSTANCE_DCI, instance_base + DIAG_INSTANCE_CMD);
+ 	return 0;
+ }
+ 

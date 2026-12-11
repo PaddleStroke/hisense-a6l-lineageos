@@ -1,0 +1,529 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -19,6 +19,7 @@
+ #define dev_fmt pr_fmt
+ 
+ #include <linux/device.h>
++#include <linux/a6l_pm_prefix.h>
+ #include <linux/export.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+@@ -65,6 +66,242 @@
+ static DEFINE_MUTEX(async_wip_mtx);
+ static int async_error;
+ 
++/* Late/noirq trial phases; NONE outside the four counted/logged phases. */
++enum {
++	A6L_LN_NONE,
++	A6L_LN_LATE,
++	A6L_LN_NOIRQ,
++	A6L_LN_RESUME_NOIRQ,
++	A6L_LN_RESUME_EARLY,
++};
++
++#ifdef CONFIG_PM_DEBUG
++/* Only an explicitly armed ordinary or late/noirq trial owns this override. */
++static struct {
++	bool active;
++	bool ordinary;
++	unsigned int limit;
++	unsigned int suspend_count;
++	unsigned int resume_count;
++	bool late_noirq;
++	int phase;
++	unsigned int late_count;
++} a6l_prefix;
++
++static const char *const a6l_ln_phase_names[] = {
++	"none", "late", "noirq", "resume_noirq", "resume_early",
++};
++
++bool a6l_pm_prefix_sync(void)
++{
++	return READ_ONCE(a6l_prefix.active);
++}
++
++void a6l_pm_prefix_begin(unsigned int limit)
++{
++	a6l_prefix.limit = limit;
++	a6l_prefix.suspend_count = 0;
++	a6l_prefix.resume_count = 0;
++	a6l_prefix.ordinary = false;
++	WRITE_ONCE(a6l_prefix.active, true);
++	pr_info("A6L_PM_PREFIX begin limit=%u effective_async=0 underlying_async=%d\n",
++		limit, READ_ONCE(pm_async_enabled));
++}
++
++void a6l_pm_prefix_begin_late_noirq(unsigned int limit)
++{
++	a6l_prefix.limit = limit;
++	a6l_prefix.suspend_count = 0;
++	a6l_prefix.resume_count = 0;
++	a6l_prefix.late_count = 0;
++	a6l_prefix.ordinary = false;
++	a6l_prefix.phase = A6L_LN_NONE;
++	a6l_prefix.late_noirq = true;
++	WRITE_ONCE(a6l_prefix.active, true);
++	pr_info("A6L_PM_LN begin limit=%u effective_async=0 underlying_async=%d\n",
++		limit, READ_ONCE(pm_async_enabled));
++}
++
++void a6l_pm_prefix_end(void)
++{
++	if (!a6l_pm_prefix_sync())
++		return;
++	if (a6l_prefix.late_noirq)
++		pr_info("A6L_PM_LN end attempted_suspend_callbacks=%u late=%u noirq=%u resumed_callbacks=%u underlying_async=%d\n",
++			a6l_prefix.suspend_count, a6l_prefix.late_count,
++			a6l_prefix.suspend_count - a6l_prefix.late_count,
++			a6l_prefix.resume_count, READ_ONCE(pm_async_enabled));
++	else
++		pr_info("A6L_PM_PREFIX end attempted_suspend_callbacks=%u resumed_callbacks=%u underlying_async=%d\n",
++			a6l_prefix.suspend_count, a6l_prefix.resume_count,
++			READ_ONCE(pm_async_enabled));
++	a6l_prefix.ordinary = false;
++	a6l_prefix.late_noirq = false;
++	a6l_prefix.phase = A6L_LN_NONE;
++	WRITE_ONCE(a6l_prefix.active, false);
++}
++
++/*
++ * Late/noirq trial: one ordinal sequence spans suspend_late then
++ * suspend_noirq; resume_noirq/resume_early callbacks are logged only.
++ */
++static bool a6l_ln_before(struct device *dev, const char *info, const void *cb)
++{
++	int phase = a6l_prefix.phase;
++	unsigned int ordinal;
++
++	if (phase == A6L_LN_LATE || phase == A6L_LN_NOIRQ) {
++		ordinal = a6l_prefix.suspend_count + 1;
++		if (a6l_prefix.suspend_count >= a6l_prefix.limit) {
++			pr_info("A6L_PM_LN boundary before phase=%s ordinal=%u device=%.96s layer=%.32s callback=%ps\n",
++				a6l_ln_phase_names[phase], ordinal, dev_name(dev),
++				info ?: "none", cb);
++			return true;
++		}
++	} else if (phase == A6L_LN_RESUME_NOIRQ || phase == A6L_LN_RESUME_EARLY) {
++		ordinal = a6l_prefix.resume_count + 1;
++	} else {
++		return false;
++	}
++	/* Diagnostic text is capped; counters keep counting. */
++	if (ordinal <= 2048)
++		pr_info("A6L_PM_LN before phase=%s ordinal=%u device=%.96s layer=%.32s callback=%ps\n",
++			a6l_ln_phase_names[phase], ordinal, dev_name(dev),
++			info ?: "none", cb);
++	return false;
++}
++
++static void a6l_ln_after(struct device *dev, const char *info, const void *cb,
++			 int error)
++{
++	int phase = a6l_prefix.phase;
++	unsigned int ordinal;
++
++	if (phase == A6L_LN_LATE || phase == A6L_LN_NOIRQ)
++		ordinal = ++a6l_prefix.suspend_count;
++	else if (phase == A6L_LN_RESUME_NOIRQ || phase == A6L_LN_RESUME_EARLY)
++		ordinal = ++a6l_prefix.resume_count;
++	else
++		return;
++	if (ordinal <= 2048)
++		pr_info("A6L_PM_LN after phase=%s ordinal=%u device=%.96s layer=%.32s callback=%ps retval=%d\n",
++			a6l_ln_phase_names[phase], ordinal, dev_name(dev),
++			info ?: "none", cb, error);
++}
++
++static void a6l_ln_phase_start(int phase)
++{
++	if (a6l_pm_prefix_sync() && a6l_prefix.late_noirq)
++		a6l_prefix.phase = phase;
++}
++
++static int a6l_ln_phase_end(int error)
++{
++	int phase;
++
++	if (!a6l_pm_prefix_sync() || !a6l_prefix.late_noirq)
++		return error;
++	phase = a6l_prefix.phase;
++	a6l_prefix.phase = A6L_LN_NONE;
++	if (phase == A6L_LN_LATE)
++		a6l_prefix.late_count = a6l_prefix.suspend_count;
++	/* Even a limit beyond all callbacks must unwind, never reach the test wait. */
++	if (phase == A6L_LN_NOIRQ && !error) {
++		pr_info("A6L_PM_LN boundary after-all count=%u late=%u noirq=%u\n",
++			a6l_prefix.suspend_count, a6l_prefix.late_count,
++			a6l_prefix.suspend_count - a6l_prefix.late_count);
++		error = -ECANCELED;
++	}
++	pr_info("A6L_PM_LN phase-end phase=%s suspend_count=%u resume_count=%u error=%d\n",
++		a6l_ln_phase_names[phase], a6l_prefix.suspend_count,
++		a6l_prefix.resume_count, error);
++	return error;
++}
++
++static bool a6l_prefix_before(struct device *dev, pm_message_t state,
++			      const char *info, const void *cb)
++{
++	unsigned int ordinal;
++
++	if (!a6l_pm_prefix_sync() || !cb)
++		return false;
++	if (a6l_prefix.late_noirq)
++		return a6l_ln_before(dev, info, cb);
++	if (a6l_prefix.ordinary && state.event == PM_EVENT_SUSPEND) {
++		ordinal = a6l_prefix.suspend_count + 1;
++		if (a6l_prefix.suspend_count >= a6l_prefix.limit) {
++			pr_info("A6L_PM_PREFIX boundary before ordinal=%u device=%.96s layer=%.32s callback=%ps\n",
++				ordinal, dev_name(dev), info ?: "none", cb);
++			return true;
++		}
++	} else if (state.event == PM_EVENT_RESUME) {
++		ordinal = a6l_prefix.resume_count + 1;
++	} else {
++		return false;
++	}
++	/* Counts are bounded by the armed suspend prefix; cap diagnostic text. */
++	if (ordinal <= 2048)
++		pr_info("A6L_PM_PREFIX before event=%d ordinal=%u device=%.96s layer=%.32s callback=%ps\n",
++			state.event, ordinal, dev_name(dev), info ?: "none", cb);
++	return false;
++}
++
++static void a6l_prefix_after(struct device *dev, pm_message_t state,
++			     const char *info, const void *cb, int error)
++{
++	unsigned int ordinal;
++
++	if (!a6l_pm_prefix_sync() || !cb)
++		return;
++	if (a6l_prefix.late_noirq) {
++		a6l_ln_after(dev, info, cb, error);
++		return;
++	}
++	if (a6l_prefix.ordinary && state.event == PM_EVENT_SUSPEND)
++		ordinal = ++a6l_prefix.suspend_count;
++	else if (state.event == PM_EVENT_RESUME)
++		ordinal = ++a6l_prefix.resume_count;
++	else
++		return;
++	if (ordinal <= 2048)
++		pr_info("A6L_PM_PREFIX after event=%d ordinal=%u device=%.96s layer=%.32s callback=%ps retval=%d\n",
++			state.event, ordinal, dev_name(dev), info ?: "none", cb, error);
++}
++
++static void a6l_prefix_start_suspend(void)
++{
++	if (a6l_pm_prefix_sync())
++		a6l_prefix.ordinary = true;
++}
++
++static int a6l_prefix_finish_suspend(int error)
++{
++	if (!a6l_pm_prefix_sync())
++		return error;
++	a6l_prefix.ordinary = false;
++	/* A late/noirq trial lets the ordinary phase finish natively. */
++	if (a6l_prefix.late_noirq)
++		return error;
++	/* Even a limit beyond all callbacks must unwind, never enter idle. */
++	if (!error) {
++		pr_info("A6L_PM_PREFIX boundary after-all count=%u\n",
++			a6l_prefix.suspend_count);
++		return -ECANCELED;
++	}
++	return error;
++}
++#else
++static inline bool a6l_prefix_before(struct device *dev, pm_message_t state,
++		const char *info, const void *cb) { return false; }
++static inline void a6l_prefix_after(struct device *dev, pm_message_t state,
++		const char *info, const void *cb, int error) { }
++static inline void a6l_prefix_start_suspend(void) { }
++static inline int a6l_prefix_finish_suspend(int error) { return error; }
++static inline void a6l_ln_phase_start(int phase) { }
++static inline int a6l_ln_phase_end(int error) { return error; }
++#endif
++
++
+ /**
+  * pm_hibernate_is_recovering - if recovering from hibernate due to error.
+  *
+@@ -257,7 +494,7 @@
+ 	if (dev->power.no_pm)
+ 		return;
+ 
+-	if (async || (pm_async_enabled && dev->power.async_suspend))
++	if (async || (pm_async_enabled && !a6l_pm_prefix_sync() && dev->power.async_suspend))
+ 		wait_for_completion(&dev->power.completion);
+ }
+ 
+@@ -503,11 +740,14 @@
+ 	if (!cb)
+ 		return 0;
+ 
++	if (a6l_prefix_before(dev, state, info, cb))
++		return -ECANCELED;
+ 	calltime = initcall_debug_start(dev, cb);
+ 
+ 	pm_dev_dbg(dev, state, info);
+ 	trace_device_pm_callback_start(dev, info, state.event);
+ 	error = cb(dev);
++	a6l_prefix_after(dev, state, info, cb, error);
+ 	trace_device_pm_callback_end(dev, error);
+ 	suspend_report_result(dev, cb, error);
+ 
+@@ -679,7 +919,7 @@
+ 
+ static bool is_async(struct device *dev)
+ {
+-	return dev->power.async_suspend && pm_async_enabled
++	return dev->power.async_suspend && pm_async_enabled && !a6l_pm_prefix_sync()
+ 		&& !pm_trace_is_enabled();
+ }
+ 
+@@ -886,6 +1126,7 @@
+ 	ktime_t starttime = ktime_get();
+ 
+ 	trace_suspend_resume(TPS("dpm_resume_noirq"), state.event, true);
++	a6l_ln_phase_start(A6L_LN_RESUME_NOIRQ);
+ 
+ 	async_error = 0;
+ 	pm_transition = state;
+@@ -920,6 +1161,7 @@
+ 	}
+ 	mutex_unlock(&dpm_list_mtx);
+ 	async_synchronize_full();
++	a6l_ln_phase_end(READ_ONCE(async_error));
+ 	dpm_show_time(starttime, state, 0, "noirq");
+ 	if (READ_ONCE(async_error))
+ 		dpm_save_failed_step(SUSPEND_RESUME_NOIRQ);
+@@ -1036,6 +1278,7 @@
+ 	ktime_t starttime = ktime_get();
+ 
+ 	trace_suspend_resume(TPS("dpm_resume_early"), state.event, true);
++	a6l_ln_phase_start(A6L_LN_RESUME_EARLY);
+ 
+ 	async_error = 0;
+ 	pm_transition = state;
+@@ -1070,6 +1313,7 @@
+ 	}
+ 	mutex_unlock(&dpm_list_mtx);
+ 	async_synchronize_full();
++	a6l_ln_phase_end(READ_ONCE(async_error));
+ 	dpm_show_time(starttime, state, 0, "early");
+ 	if (READ_ONCE(async_error))
+ 		dpm_save_failed_step(SUSPEND_RESUME_EARLY);
+@@ -1580,6 +1824,7 @@
+ 	int error;
+ 
+ 	trace_suspend_resume(TPS("dpm_suspend_noirq"), state.event, true);
++	a6l_ln_phase_start(A6L_LN_NOIRQ);
+ 
+ 	pm_transition = state;
+ 	async_error = 0;
+@@ -1629,7 +1874,7 @@
+ 
+ 	async_synchronize_full();
+ 
+-	error = READ_ONCE(async_error);
++	error = a6l_ln_phase_end(READ_ONCE(async_error));
+ 	if (error)
+ 		dpm_save_failed_step(SUSPEND_SUSPEND_NOIRQ);
+ 
+@@ -1783,6 +2028,7 @@
+ 	int error;
+ 
+ 	trace_suspend_resume(TPS("dpm_suspend_late"), state.event, true);
++	a6l_ln_phase_start(A6L_LN_LATE);
+ 
+ 	pm_transition = state;
+ 	async_error = 0;
+@@ -1834,7 +2080,7 @@
+ 
+ 	async_synchronize_full();
+ 
+-	error = READ_ONCE(async_error);
++	error = a6l_ln_phase_end(READ_ONCE(async_error));
+ 	if (error) {
+ 		dpm_save_failed_step(SUSPEND_SUSPEND_LATE);
+ 		dpm_resume_early(resume_event(state));
+@@ -1881,10 +2127,13 @@
+ 	int error;
+ 	ktime_t calltime;
+ 
++	if (a6l_prefix_before(dev, state, info, cb))
++		return -ECANCELED;
+ 	calltime = initcall_debug_start(dev, cb);
+ 
+ 	trace_device_pm_callback_start(dev, info, state.event);
+ 	error = cb(dev, state);
++	a6l_prefix_after(dev, state, info, cb, error);
+ 	trace_device_pm_callback_end(dev, error);
+ 	suspend_report_result(dev, cb, error);
+ 
+@@ -2073,6 +2322,7 @@
+ 
+ 	trace_suspend_resume(TPS("dpm_suspend"), state.event, true);
+ 	might_sleep();
++	a6l_prefix_start_suspend();
+ 
+ 	devfreq_suspend();
+ 	cpufreq_suspend();
+@@ -2125,7 +2375,7 @@
+ 
+ 	async_synchronize_full();
+ 
+-	error = READ_ONCE(async_error);
++	error = a6l_prefix_finish_suspend(READ_ONCE(async_error));
+ 	if (error)
+ 		dpm_save_failed_step(SUSPEND_SUSPEND);
+ 
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -10,6 +10,8 @@
+ #define pr_fmt(fmt) "PM: " fmt
+ 
+ #include <linux/string.h>
++#include <linux/a6l_pm_prefix.h>
++#include <linux/of.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
+@@ -497,6 +499,7 @@
+ 	return error;
+ }
+ 
++
+ /**
+  * suspend_devices_and_enter - Suspend devices and enter system sleep state.
+  * @state: System sleep state to enter.
+@@ -543,6 +546,7 @@
+ 
+  Close:
+ 	platform_resume_end(state);
++	a6l_pm_prefix_end();
+ 	pm_suspend_target_state = PM_SUSPEND_ON;
+ 	return error;
+ 
+@@ -565,6 +569,80 @@
+ 	pm_restore_console();
+ }
+ 
++#ifdef CONFIG_PM_DEBUG
++/* -1 is off; a valid arm is consumed by exactly one devices-only trial. */
++static int a6l_prefix_callbacks = -1;
++static int a6l_prefix_set(const char *val, const struct kernel_param *kp)
++{
++	int limit, ret;
++
++	ret = kstrtoint(val, 0, &limit);
++	if (ret)
++		return ret;
++	if (limit < -1 || limit > 2048)
++		return -EINVAL;
++	if (!mutex_trylock(&system_transition_mutex))
++		return -EBUSY;
++	WRITE_ONCE(*(int *)kp->arg, limit);
++	mutex_unlock(&system_transition_mutex);
++	return 0;
++}
++static const struct kernel_param_ops a6l_prefix_ops = {
++	.set = a6l_prefix_set,
++	.get = param_get_int,
++};
++module_param_cb(a6l_prefix_callbacks, &a6l_prefix_ops,
++	       &a6l_prefix_callbacks, 0600);
++MODULE_PARM_DESC(a6l_prefix_callbacks,
++	"A6L one-shot devices-only suspend callback prefix (-1 off, 0..2048)");
++
++/* -1 is off; a valid arm is consumed by exactly one platform-test trial. */
++static int a6l_prefix_late_noirq = -1;
++module_param_cb(a6l_prefix_late_noirq, &a6l_prefix_ops,
++	       &a6l_prefix_late_noirq, 0600);
++MODULE_PARM_DESC(a6l_prefix_late_noirq,
++	"A6L one-shot platform-test late+noirq callback prefix (-1 off, 0..2048)");
++
++static int a6l_prefix_arm_late_noirq(suspend_state_t state, int late)
++{
++	bool both = READ_ONCE(a6l_prefix_callbacks) >= 0;
++
++	/* Consume both arms, so a later normal suspend cannot reuse either. */
++	WRITE_ONCE(a6l_prefix_late_noirq, -1);
++	WRITE_ONCE(a6l_prefix_callbacks, -1);
++	if (both || state != PM_SUSPEND_TO_IDLE ||
++	    pm_test_level != TEST_PLATFORM ||
++	    !of_machine_is_compatible("hisense,hlte730t")) {
++		pr_warn("A6L_PM_LN refused: requires A6L s2idle platform test and no ordinary arm\n");
++		return -EINVAL;
++	}
++	a6l_pm_prefix_begin_late_noirq(late);
++	return 0;
++}
++
++static int a6l_prefix_arm(suspend_state_t state)
++{
++	int limit = READ_ONCE(a6l_prefix_callbacks);
++	int late = READ_ONCE(a6l_prefix_late_noirq);
++
++	if (late >= 0)
++		return a6l_prefix_arm_late_noirq(state, late);
++	if (limit < 0)
++		return 0;
++	/* Consume even invalid scope, so a later normal suspend cannot reuse it. */
++	WRITE_ONCE(a6l_prefix_callbacks, -1);
++	if (state != PM_SUSPEND_TO_IDLE || pm_test_level != TEST_DEVICES ||
++	    !of_machine_is_compatible("hisense,hlte730t")) {
++		pr_warn("A6L_PM_PREFIX refused: requires A6L s2idle devices test\n");
++		return -EINVAL;
++	}
++	a6l_pm_prefix_begin(limit);
++	return 0;
++}
++#else
++static inline int a6l_prefix_arm(suspend_state_t state) { return 0; }
++#endif
++
+ /**
+  * enter_state - Do common work needed to enter system sleep state.
+  * @state: System sleep state to enter.
+@@ -591,6 +669,10 @@
+ 	if (!mutex_trylock(&system_transition_mutex))
+ 		return -EBUSY;
+ 
++	error = a6l_prefix_arm(state);
++	if (error)
++		goto Unlock;
++
+ 	if (state == PM_SUSPEND_TO_IDLE)
+ 		s2idle_begin();
+ 
+@@ -622,6 +704,7 @@
+ 	pm_pr_dbg("Finishing wakeup.\n");
+ 	suspend_finish();
+  Unlock:
++	a6l_pm_prefix_end();
+ 	mutex_unlock(&system_transition_mutex);
+ 	return error;
+ }
+--- a/include/linux/a6l_pm_prefix.h
++++ b/include/linux/a6l_pm_prefix.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_A6L_PM_PREFIX_H
++#define _LINUX_A6L_PM_PREFIX_H
++#include <linux/types.h>
++#ifdef CONFIG_PM_DEBUG
++bool a6l_pm_prefix_sync(void);
++void a6l_pm_prefix_begin(unsigned int limit);
++void a6l_pm_prefix_begin_late_noirq(unsigned int limit);
++void a6l_pm_prefix_end(void);
++#else
++static inline bool a6l_pm_prefix_sync(void) { return false; }
++static inline void a6l_pm_prefix_begin(unsigned int limit) { }
++static inline void a6l_pm_prefix_begin_late_noirq(unsigned int limit) { }
++static inline void a6l_pm_prefix_end(void) { }
++#endif
++#endif

@@ -1,0 +1,8 @@
+// Fallback/diagnostic variant: Venus enabled, NO CX handling (relies on other CX votes). Not recommended
+// for sustained 1080p30 (320 MHz) use; useful only to separate CX effects from Venus effects.
+/dts-v1/;
+/plugin/;
+
+&venus {
+	status = "okay";
+};

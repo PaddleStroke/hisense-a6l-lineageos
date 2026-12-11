@@ -1,0 +1,382 @@
+diff --git a/router/peripheral-rpmsg.c b/router/peripheral-rpmsg.c
+index 5e5e0e3..161e9fb 100644
+--- a/router/peripheral-rpmsg.c
++++ b/router/peripheral-rpmsg.c
+@@ -37,7 +37,10 @@
+ #include <err.h>
+ #include <errno.h>
+ #include <fcntl.h>
+-#include <libudev.h>
++#include <dirent.h>
++#include <limits.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
+ #include <netdb.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -247,27 +250,7 @@ static void devnode_remove(const char *devnode)
+ 	free(node->name);
+ 	free(node->devnode);
+ 	free(node->rproc);
+-}
+-
+-static const char *peripheral_udev_get_name(struct udev_device *dev)
+-{
+-	return udev_device_get_sysattr_value(dev, "name");
+-}
+-
+-static const char *peripheral_udev_get_remoteproc(struct udev_device *dev)
+-{
+-	struct udev_device *parent;
+-	const char *p;
+-
+-	parent = udev_device_get_parent(dev);
+-	if (!parent)
+-		return NULL;
+-
+-	p = udev_device_get_sysattr_value(parent, "rpmsg_name");
+-	if (p)
+-		return p;
+-
+-	return peripheral_udev_get_remoteproc(parent);
++	free(node);
+ }
+ 
+ static int rpmsg_perif_cntl_recv(int fd, void *data)
+@@ -300,7 +283,7 @@ static void peripheral_open(void *data)
+ 		fd = devnode_open(rproc, "APPS_RIVA_DATA");
+ 	if (fd < 0) {
+ 		warn("unable to open DIAG channel");
+-		return;
++		goto drop;
+ 	}
+ 	peripheral->data_fd = fd;
+ 
+@@ -311,7 +294,7 @@ static void peripheral_open(void *data)
+ 		warn("unable to find DIAG_CNTL channel");
+ 		close(peripheral->data_fd);
+ 		peripheral->data_fd = -1;
+-		return;
++		goto drop;
+ 	}
+ 	peripheral->cntl_fd = fd;
+ 
+@@ -334,6 +317,14 @@ static void peripheral_open(void *data)
+ 
+ 	/* Send current message mask to the newly found peripheral */
+ 	diag_cntl_send_masks(peripheral);
++	fprintf(stderr, "A6L_DIAG peripheral %s open (data %d cntl %d cmd %d)\n",
++		peripheral->name, peripheral->data_fd, peripheral->cntl_fd, peripheral->cmd_fd);
++	return;
++
++drop:	/* A6L: forget it; the next sysfs scan re-creates it */
++	list_del(&peripheral->node);
++	free(peripheral->name);
++	free(peripheral);
+ }
+ 
+ static void perif_rpmsg_close(struct peripheral *peripheral)
+@@ -391,93 +382,228 @@ static int peripheral_create(const char *rproc, const char *channel)
+ 	return 0;
+ }
+ 
+-static int peripheral_udev_update(int fd, void *data)
++/*
++ * A6L (Hisense A6L / SDM660) Android-recovery port: no udev on the phone, so the
++ * libudev enumerate/monitor of upstream is replaced by a 1 s sysfs scan that
++ *  1. binds the rpmsg_chrdev driver (driver_override) to DIAG channels that the
++ *     REMOTE has opened (glink rx_open registered them as rpmsg devices) --
++ *     the apps side never initiates a channel open (see docs/radio-prep-20260923.md);
++ *  2. finds the resulting /sys/class/rpmsg/rpmsgN eptdevs, mknods /dev/rpmsgN,
++ *     resolves the edge name (sysfs attribute rpmsg_name on the glink edge) and
++ *     creates the peripheral once both DIAG and DIAG_CNTL are present;
++ *  3. forgets devnodes whose sysfs entry vanished (remote restart).
++ * Edges handled: env A6L_DIAG_EDGES (comma list, default "modem").
++ */
++static const char *diag_channels[] = { "DIAG", "DIAG_CNTL", "DIAG_CMD", NULL };
++
++static int read_attr(const char *path, char *buf, size_t len)
+ {
+-	struct udev_monitor *mon = data;
+-	struct udev_device *dev;
+-	const char *devnode;
+-	const char *action;
+-	const char *rproc;
+-	const char *name;
+-
+-	dev = udev_monitor_receive_device(mon);
+-	if (!dev)
+-		return 0;
++	ssize_t n;
++	int fd;
+ 
+-	action = udev_device_get_action(dev);
+-	devnode = udev_device_get_devnode(dev);
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++	n = read(fd, buf, len - 1);
++	close(fd);
++	if (n < 0)
++		return -1;
++	buf[n] = '\0';
++	buf[strcspn(buf, "\n")] = '\0';
++	return 0;
++}
++
++static int write_attr(const char *path, const char *val)
++{
++	ssize_t n;
++	int fd;
+ 
+-	if (!devnode)
+-		goto unref_dev;
++	fd = open(path, O_WRONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++	n = write(fd, val, strlen(val));
++	close(fd);
++	return n == (ssize_t)strlen(val) ? 0 : -1;
++}
+ 
+-	if (strcmp(action, "add") == 0) {
+-		name = peripheral_udev_get_name(dev);
+-		rproc = peripheral_udev_get_remoteproc(dev);
++static int is_diag_channel(const char *name)
++{
++	int i;
+ 
+-		if (!name || !rproc)
+-			goto unref_dev;
++	for (i = 0; diag_channels[i]; i++)
++		if (!strcmp(name, diag_channels[i]))
++			return 1;
++	return 0;
++}
+ 
+-		devnode_add(devnode, name, rproc);
++static int edge_allowed(const char *edge)
++{
++	const char *list = getenv("A6L_DIAG_EDGES");
++	char buf[256];
++	char *tok, *save;
++
++	if (!list || !*list)
++		list = "modem";
++	snprintf(buf, sizeof(buf), "%s", list);
++	for (tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
++		if (!strcmp(tok, edge) || !strcmp(tok, "all"))
++			return 1;
++	return 0;
++}
+ 
+-		peripheral_create(rproc, name);
+-	} else if (strcmp(action, "remove") == 0) {
+-		devnode_remove(devnode);
+-	} else {
+-		warn("unknown udev action");
++/* Walk up from a sysfs device dir until a directory carries rpmsg_name (the glink/smd edge). */
++static int sysfs_edge_name(const char *sysdir, char *edge, size_t len)
++{
++	char path[PATH_MAX], attr[PATH_MAX + 16];
++	char *slash;
++
++	if (!realpath(sysdir, path))
++		return -1;
++	for (;;) {
++		snprintf(attr, sizeof(attr), "%s/rpmsg_name", path);
++		if (!read_attr(attr, edge, len))
++			return 0;
++		slash = strrchr(path, '/');
++		if (!slash || slash == path)
++			return -1;
++		*slash = '\0';
+ 	}
++}
+ 
+-unref_dev:
+-	udev_device_unref(dev);
++static void bind_remote_channels(void)
++{
++	char path[PATH_MAX], name[64], edge[64];
++	struct dirent *de;
++	struct stat st;
++	DIR *dir;
++
++	dir = opendir("/sys/bus/rpmsg/devices");
++	if (!dir)
++		return;
++	while ((de = readdir(dir))) {
++		if (de->d_name[0] == '.')
++			continue;
++		snprintf(path, sizeof(path), "/sys/bus/rpmsg/devices/%s/name", de->d_name);
++		if (read_attr(path, name, sizeof(name)) || !is_diag_channel(name))
++			continue;
++		snprintf(path, sizeof(path), "/sys/bus/rpmsg/devices/%s/driver", de->d_name);
++		if (!lstat(path, &st))
++			continue;	/* already bound */
++		snprintf(path, sizeof(path), "/sys/bus/rpmsg/devices/%s", de->d_name);
++		if (sysfs_edge_name(path, edge, sizeof(edge)) || !edge_allowed(edge))
++			continue;
++		snprintf(path, sizeof(path), "/sys/bus/rpmsg/devices/%s/driver_override", de->d_name);
++		if (write_attr(path, "rpmsg_chrdev")) {
++			warn("A6L_DIAG driver_override %s", de->d_name);
++			continue;
++		}
++		if (write_attr("/sys/bus/rpmsg/drivers/rpmsg_chrdev/bind", de->d_name))
++			warn("A6L_DIAG bind %s", de->d_name);
++		else
++			fprintf(stderr, "A6L_DIAG bound rpmsg_chrdev to %s (%s on %s)\n", de->d_name, name, edge);
++	}
++	closedir(dir);
++}
+ 
++static int ensure_devnode(const char *cls_name, char *out, size_t len)
++{
++	char path[PATH_MAX], buf[32];
++	unsigned int ma, mi;
++	struct stat st;
++
++	snprintf(path, sizeof(path), "/sys/class/rpmsg/%s/dev", cls_name);
++	if (read_attr(path, buf, sizeof(buf)) || sscanf(buf, "%u:%u", &ma, &mi) != 2)
++		return -1;
++	snprintf(out, len, "/dev/%s", cls_name);
++	if (!stat(out, &st)) {
++		if (S_ISCHR(st.st_mode) && st.st_rdev == makedev(ma, mi))
++			return 0;
++		unlink(out);
++	}
++	if (mknod(out, S_IFCHR | 0600, makedev(ma, mi)) && errno != EEXIST)
++		return -1;
+ 	return 0;
+ }
+ 
+-int peripheral_rpmsg_init(void)
++static int devnode_present(const char *rproc, const char *name)
+ {
+-	struct udev_list_entry *devices;
+-	struct udev_list_entry *entry;
+-	struct udev_enumerate *enu;
+-	struct udev_monitor *mon;
+-	struct udev_device *dev;
+-	struct udev *udev;
+-	const char *devnode;
+-	const char *path;
+-	const char *rproc;
+-	const char *name;
+-	int fd;
++	struct list_head *item;
++	struct devnode *node;
++
++	list_for_each(item, &devnodes) {
++		node = container_of(item, struct devnode, node);
++		if (!strcmp(node->rproc, rproc) && !strcmp(node->name, name))
++			return 1;
++	}
++	return 0;
++}
+ 
+-	udev = udev_new();
+-	if (!udev)
+-		err(1, "failed to initialize libudev");
++static void forget_stale_devnodes(void)
++{
++	struct list_head *item, *next;
++	struct devnode *node;
++	char path[PATH_MAX];
++	struct stat st;
+ 
+-	mon = udev_monitor_new_from_netlink(udev, "udev");
+-	udev_monitor_filter_add_match_subsystem_devtype(mon, "rpmsg", NULL);
+-	udev_monitor_enable_receiving(mon);
++	for (item = devnodes.next; item != &devnodes; item = next) {
++		next = item->next;
++		node = container_of(item, struct devnode, node);
++		snprintf(path, sizeof(path), "/sys/class/rpmsg/%s", strrchr(node->devnode, '/') + 1);
++		if (stat(path, &st)) {
++			fprintf(stderr, "A6L_DIAG %s (%s/%s) gone\n", node->devnode, node->rproc, node->name);
++			devnode_remove(node->devnode);
++		}
++	}
++}
+ 
+-	fd = udev_monitor_get_fd(mon);
++static void rpmsg_sysfs_scan(void *data)
++{
++	char path[PATH_MAX], name[64], edge[64], dev[64];
++	struct dirent *de;
++	DIR *dir;
+ 
+-	enu = udev_enumerate_new(udev);
+-	udev_enumerate_add_match_subsystem(enu, "rpmsg");
+-	udev_enumerate_scan_devices(enu);
++	(void)data;
++	forget_stale_devnodes();
++	bind_remote_channels();
+ 
+-	devices = udev_enumerate_get_list_entry(enu);
+-	udev_list_entry_foreach(entry, devices) {
+-		path = udev_list_entry_get_name(entry);
+-		dev = udev_device_new_from_syspath(udev, path);
++	dir = opendir("/sys/class/rpmsg");
++	if (!dir)
++		return;
++	while ((de = readdir(dir))) {
++		if (strncmp(de->d_name, "rpmsg", 5) || !strncmp(de->d_name, "rpmsg_ctrl", 10))
++			continue;
++		snprintf(path, sizeof(path), "/sys/class/rpmsg/%s/name", de->d_name);
++		if (read_attr(path, name, sizeof(name)) || !is_diag_channel(name))
++			continue;
++		snprintf(path, sizeof(path), "/sys/class/rpmsg/%s", de->d_name);
++		if (sysfs_edge_name(path, edge, sizeof(edge)) || !edge_allowed(edge))
++			continue;
++		if (ensure_devnode(de->d_name, dev, sizeof(dev)))
++			continue;
++		if (devnode_get(dev))
++			continue;
++		fprintf(stderr, "A6L_DIAG found %s = %s on %s\n", dev, name, edge);
++		devnode_add(dev, name, edge);
++	}
++	closedir(dir);
+ 
+-		devnode = udev_device_get_devnode(dev);
+-		name = peripheral_udev_get_name(dev);
+-		rproc = peripheral_udev_get_remoteproc(dev);
++	/* Create the peripheral only once both mandatory channels exist, so the one-shot open cannot miss DIAG_CNTL. */
++	{
++		struct list_head *item;
++		struct devnode *node;
+ 
+-		if (devnode && name && rproc) {
+-			devnode_add(devnode, name, rproc);
+-			peripheral_create(rproc, name);
++		list_for_each(item, &devnodes) {
++			node = container_of(item, struct devnode, node);
++			if (!strcmp(node->name, "DIAG") && devnode_present(node->rproc, "DIAG_CNTL"))
++				peripheral_create(node->rproc, "DIAG");
+ 		}
+-
+-		udev_device_unref(dev);
+ 	}
++}
+ 
+-	watch_add_readfd(fd, peripheral_udev_update, mon, NULL);
++int peripheral_rpmsg_init(void)
++{
++	rpmsg_sysfs_scan(NULL);
++	watch_add_timer(rpmsg_sysfs_scan, NULL, 1000, true);
+ 
+ 	return 0;
+ }
+diff --git a/router/socket.c b/router/socket.c
+index f8f5b0f..b3a2985 100644
+--- a/router/socket.c
++++ b/router/socket.c
+@@ -40,6 +40,7 @@
+ #include <netdb.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ 

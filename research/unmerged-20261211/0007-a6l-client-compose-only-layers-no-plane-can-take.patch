@@ -1,0 +1,125 @@
+From: A6L port (draft, not built)
+Subject: [PATCH] hwc: client-compose up front only the layers no plane can take (rotated camera preview)
+
+IsClientLayer() never checked plane capabilities. A camera preview carries the sensor
+orientation as ROT_90/ROT_270 (camera_hal.yaml rotation 90/270); SDM660 DPU planes expose
+only ROTATE_0/180 + reflect (dpu_plane.c:1859-1865), so LayerToPlaneJoiningPlan finds no
+plane, TestComposition fails and ValidateDisplay flattens EVERY layer (kValidateFailed)
+on every frame. Mark such a layer client first so only it (plus whatever the plane
+budget forces) goes to RenderEngine. Also keeps YUV layers off the planes while the
+e-ink mirror runs in LCD mode (the mirror reads RGB planes only).
+Applies on top of 0003..0006 (checked with git apply --check on the WSL tree).
+
+diff -ruN a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+--- a/compositor/GenericCompositionPlanner.cpp	2026-10-12 10:22:59.246876900 +0200
++++ b/compositor/GenericCompositionPlanner.cpp	2026-10-12 10:23:46.706262700 +0200
+@@ -16,11 +16,13 @@
+ 
+ #include "GenericCompositionPlanner.h"
+ 
++#include <string_view>
+ #include <tuple>
+ #include <vector>
+ 
+ #include <android-base/properties.h>
+ 
++#include "bufferinfo/BufferInfoGetter.h"
+ #include "compositor/FlatteningController.h"
+ #include "compositor/LayerData.h"
+ #include "drm/DrmPlane.h"
+@@ -43,6 +45,16 @@
+   return lcd_blank.Get(false) && knob.Get(true);
+ }
+ 
++// Hisense A6L: a6l_eink_mirror (LCD mode with persist.sys.a6l.dualux.mirror_in_lcd=1) reads only RGB planes
++// (a6l_eink_mirror.c capture_plane: anything else is refused). While the mirror runs, keep YUV layers on the GPU.
++// Needs: get_prop(hal_graphics_composer_default, vendor_eink_prop) (persist.vendor.eink.* is vendor_eink_prop).
++bool A6lMirrorWantsRgbPlanes() {
++  static android::base::CachedProperty mode("persist.vendor.eink.mode");
++  bool changed = false;
++  const char* value = mode.Get(&changed);
++  return value != nullptr && std::string_view(value) == "mirror";
++}
++
+ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+   auto it = std::find_if(layers.begin(), layers.end(),
+                          [&](auto* layer) -> bool {
+@@ -160,10 +172,22 @@
+ 
+ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+                                               const HwcLayer* layer) {
+-  return A6lEinkGpuOnly() || !HardwareSupportsLayerType(layer->GetSfType()) ||
+-         !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+-         (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
+-          display->ForcedScalingWithGpu());
++  if (A6lEinkGpuOnly() || !HardwareSupportsLayerType(layer->GetSfType()) ||
++      !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
++      (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
++       display->ForcedScalingWithGpu())) {
++    return true;
++  }
++  const auto& data = layer->GetLayerData();
++  // A6L: SDM660 DPU planes have no 90/270 rotation (no inline rotator) and
++  // only VIG0 takes YUV: a sensor-oriented camera preview (ROT_90/ROT_270)
++  // fits no plane. Without this check it stays "device", the plane plan
++  // fails and the whole frame is flattened (kValidateFailed) every frame.
++  if (!display->AnyPlaneSupportsLayer(data)) {
++    return true;
++  }
++  return data.bi && !BufferInfoGetter::IsDrmFormatRgb(data.bi->format) &&
++         A6lMirrorWantsRgbPlanes();
+ }
+ 
+ bool GenericCompositionPlanner::HardwareSupportsLayerType(
+diff -ruN a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
+--- a/compositor/ICompositorDisplay.h	2026-10-12 10:22:59.220221900 +0200
++++ b/compositor/ICompositorDisplay.h	2026-10-12 10:23:46.674100100 +0200
+@@ -47,6 +47,13 @@
+       CompositionPlanner::ValidatedComposition &composition) const = 0;
+ 
+   virtual bool CtmByGpu() const = 0;
++  // A6L: true when at least one usable plane of this display accepts the
++  // layer as it is (format, transform, alpha, blend). A layer no plane can
++  // take must be client composited up front, else the whole frame falls
++  // back to client composition when the plane plan fails.
++  virtual bool AnyPlaneSupportsLayer(const LayerData & /*layer*/) const {
++    return true;
++  }
+   virtual bool ForcedScalingWithGpu() const = 0;
+ 
+   // Returns the currently configured display resolution as {width, height}.
+diff -ruN a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+--- a/hwc/HwcDisplay.cpp	2026-10-12 10:22:59.298113000 +0200
++++ b/hwc/HwcDisplay.cpp	2026-10-12 10:23:46.683300700 +0200
+@@ -1324,6 +1324,20 @@
+   return true;
+ }
+ 
++bool HwcDisplay::AnyPlaneSupportsLayer(const LayerData &layer) const {
++  if (IsInHeadlessMode() || !layer.bi) {
++    return true;
++  }
++  // Same plane list (and order) LayerToPlaneJoiningPlan uses.
++  auto [planes, cursor] = pipeline_->GetUsablePlanes();
++  for (const auto &plane : planes) {
++    if (plane->Get()->IsValidForLayer(&layer)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool HwcDisplay::ForcedScalingWithGpu() const {
+   return hwc_->GetResMan().ForcedScalingWithGpu();
+ }
+diff -ruN a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+--- a/hwc/HwcDisplay.h	2026-10-12 10:22:59.262967600 +0200
++++ b/hwc/HwcDisplay.h	2026-10-12 10:23:46.678098100 +0200
+@@ -234,6 +234,7 @@
+   std::shared_ptr<BindingOwner<DrmPlane>> GetCursorPlane() const override;
+ 
+   bool CtmByGpu() const override;
++  bool AnyPlaneSupportsLayer(const LayerData &layer) const override;
+ 
+   bool ForcedScalingWithGpu() const override;
+ 

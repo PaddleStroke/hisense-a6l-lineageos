@@ -1,0 +1,51 @@
+diff --git a/src/freedreno/ci/freedreno-a530-fails.txt b/src/freedreno/ci/freedreno-a530-fails.txt
+index ebe62f9..9701e3c 100644
+--- a/src/freedreno/ci/freedreno-a530-fails.txt
++++ b/src/freedreno/ci/freedreno-a530-fails.txt
+@@ -50,7 +50,6 @@
+ spec@!opengl 3.1@primitive-restart-xfb generated,Fail
+ spec@!opengl 3.1@primitive-restart-xfb written,Fail
+ 
+-spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-copypixels,Fail
+ spec@arb_draw_indirect@gl_vertexid used with gldrawarraysindirect,Fail
+ spec@arb_draw_indirect@gl_vertexid used with gldrawelementsindirect,Fail
+ spec@arb_enhanced_layouts@linker@component-layout@intrastage-vs,Fail
+@@ -110,9 +109,6 @@
+ spec@khr_texture_compression_astc@miptree-gl srgb-sd@sRGB skip decode,Fail
+ spec@khr_texture_compression_astc@miptree-gl srgb-sd,Fail
+ 
+-spec@nv_copy_image@nv_copy_image-formats,Fail
+-spec@nv_copy_image@nv_copy_image-formats@Source: GL_DEPTH32F_STENCIL8/Destination: GL_DEPTH32F_STENCIL8,Fail
+-
+ # https://gitlab.freedesktop.org/mesa/mesa/-/issues/7159
+ spec@arb_uniform_buffer_object@execution@shared-array-struct-array-struct,Fail
+ spec@arb_uniform_buffer_object@execution@std140-array-struct-array-struct,Fail
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+index af20e60..f422717 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+@@ -487,6 +487,24 @@
+       assert(info->src.resource->target != PIPE_BUFFER);
+       assert(info->dst.resource->target != PIPE_BUFFER);
+       emit_blit(batch->draw, info);
++
++      /* a separate stencil is a resource of its own, so it needs its own blit */
++      if ((info->mask & PIPE_MASK_S) && src->stencil && dst->stencil) {
++         struct pipe_blit_info sinfo = *info;
++
++         sinfo.src.resource = &src->stencil->b.b;
++         sinfo.dst.resource = &dst->stencil->b.b;
++         sinfo.src.format = src->stencil->b.b.format;
++         sinfo.dst.format = dst->stencil->b.b.format;
++         sinfo.mask = util_format_get_mask(sinfo.src.format);
++
++         fd_screen_lock(ctx->screen);
++         fd_batch_resource_read(batch, src->stencil);
++         fd_batch_resource_write(batch, dst->stencil);
++         fd_screen_unlock(ctx->screen);
++
++         emit_blit(batch->draw, &sinfo);
++      }
+    }
+ 
+    fd_batch_needs_flush(batch);

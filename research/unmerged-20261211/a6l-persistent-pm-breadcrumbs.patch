@@ -1,0 +1,246 @@
+--- a/fs/pstore/Kconfig
++++ b/fs/pstore/Kconfig
+@@ -80,6 +80,19 @@
+ 	  "ramoops.ko".
+ 
+ 	  For more information, see Documentation/admin-guide/ramoops.rst.
++
++config PSTORE_RAM_PM_DEBUG
++	bool "A6L bounded persistent PM callback diagnostic (debug only)"
++	depends on ARM64 && PSTORE_RAM=y && PSTORE_CONSOLE && PM_SLEEP && TRACEPOINTS
++	default n
++	help
++	  Diagnostic only: write bounded PM begin/end/phase records directly
++	  to the existing A6L ramoops console ring while an attended test
++	  session is armed. No userspace or suspended console dependency.
++	  The runtime pm_session parameter defaults to zero (off). Prove
++	  reserved DDR retention before relying on these records. Enabling
++	  this changes diagnostic console write serialization; not for
++	  release kernels. No persistent-ftrace or new memory reservation.
+ 
+ config PSTORE_ZONE
+ 	tristate
+--- a/fs/pstore/ram.c
++++ b/fs/pstore/ram.c
+@@ -106,6 +106,10 @@
+ 	struct pstore_info pstore;
+ };
+ 
++#ifdef CONFIG_PSTORE_RAM_PM_DEBUG
++#include "ram_pm_debug.h"
++#endif
++
+ static struct platform_device *dummy;
+ 
+ static int ramoops_pstore_open(struct pstore_info *psi)
+@@ -318,8 +322,12 @@
+ 	if (record->type == PSTORE_TYPE_CONSOLE) {
+ 		if (!cxt->cprz)
+ 			return -ENOMEM;
++#ifdef CONFIG_PSTORE_RAM_PM_DEBUG
++		return ramoops_pm_console_write(cxt->cprz, record->buf, record->size);
++#else
+ 		persistent_ram_write(cxt->cprz, record->buf, record->size);
+ 		return 0;
++#endif
+ 	} else if (record->type == PSTORE_TYPE_FTRACE) {
+ 		int zonenum;
+ 
+@@ -852,6 +860,12 @@
+ 		goto fail_buf;
+ 	}
+ 
++#ifdef CONFIG_PSTORE_RAM_PM_DEBUG
++	/* Failure of optional diagnostics must not remove the working backend. */
++	if (ramoops_pm_attach(cxt))
++		pr_warn("A6L PM breadcrumb hooks unavailable; ordinary pstore retained\n");
++#endif
++
+ 	/*
+ 	 * Update the module parameter variables as well so they are visible
+ 	 * through /sys/module/ramoops/parameters/
+@@ -886,6 +900,9 @@
+ {
+ 	struct ramoops_context *cxt = &oops_cxt;
+ 
++#ifdef CONFIG_PSTORE_RAM_PM_DEBUG
++	ramoops_pm_detach(cxt);
++#endif
+ 	pstore_unregister(&cxt->pstore);
+ 
+ 	kvfree(cxt->pstore.buf);
+--- /dev/null
++++ b/fs/pstore/ram_pm_debug.h
+@@ -0,0 +1,172 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* A6L diagnostic candidate. Included only with CONFIG_PSTORE_RAM_PM_DEBUG. */
++#ifndef A6L_PM_HOST_TEST
++#include <linux/atomic.h>
++#include <linux/ktime.h>
++#include <linux/panic_notifier.h>
++#include <linux/reboot.h>
++#include <trace/events/power.h>
++#endif
++
++static DEFINE_RAW_SPINLOCK(ramoops_pm_lock);
++static atomic64_t ramoops_pm_dropped = ATOMIC64_INIT(0);
++static u64 ramoops_pm_sequence;
++static unsigned long ramoops_pm_active_session;
++static u64 ramoops_pm_start_ns;
++static unsigned int ramoops_pm_records;
++static unsigned long ramoops_pm_session;
++static bool ramoops_pm_attached;
++static unsigned int ramoops_pm_registered;
++module_param_named(pm_session, ramoops_pm_session, ulong, 0644);
++MODULE_PARM_DESC(pm_session, "A6L persistent PM diagnostic session; 0 disables records (default)");
++module_param_named(pm_attached, ramoops_pm_attached, bool, 0444);
++
++/* One owner/mapping. Both normal console and diagnostic writes use this lock.
++ * Trylock prevents NMI/panic recursion from waiting on the interrupted writer.
++ * Contended writes are dropped and counted rather than modifying PM execution. */
++static int ramoops_pm_console_write(struct persistent_ram_zone *prz,
++				   const char *buf, unsigned int size)
++{
++	unsigned long flags;
++	if (!raw_spin_trylock_irqsave(&ramoops_pm_lock, flags)) {
++		atomic64_inc(&ramoops_pm_dropped);
++		return -EBUSY;
++	}
++	persistent_ram_write(prz, buf, size);
++	wmb();
++	raw_spin_unlock_irqrestore(&ramoops_pm_lock, flags);
++	return 0;
++}
++
++static void ramoops_pm_record(struct ramoops_context *cxt, const char *kind,
++			      const char *device, const char *operation, int value)
++{
++	unsigned long flags, session = READ_ONCE(ramoops_pm_session);
++	char line[256];
++	int size;
++	u64 now;
++	if (!session || !cxt->cprz)
++		return;
++	if (!raw_spin_trylock_irqsave(&ramoops_pm_lock, flags)) {
++		atomic64_inc(&ramoops_pm_dropped);
++		return;
++	}
++	session = READ_ONCE(ramoops_pm_session);
++	if (!session) {
++		raw_spin_unlock_irqrestore(&ramoops_pm_lock, flags);
++		return;
++	}
++	now = ktime_get_boot_fast_ns();
++	if (ramoops_pm_active_session != session) {
++		ramoops_pm_active_session = session;
++		ramoops_pm_start_ns = now;
++		ramoops_pm_records = 0;
++	}
++	/* No timer/workqueue wakeups: expire on the next event after120 seconds
++	 * or4096 records, preserving one explicit terminal breadcrumb. */
++	if (now - ramoops_pm_start_ns >= 120ULL * NSEC_PER_SEC ||
++	    ramoops_pm_records >= 4096) {
++		kind = "LIMIT";
++		device = "session";
++		operation = "duration-or-count";
++		value = ramoops_pm_records;
++		cmpxchg(&ramoops_pm_session, session, 0);
++	}
++	++ramoops_pm_records;
++	size = scnprintf(line, sizeof(line),
++		"A6L_PM s=%lx n=%llu ns=%llu cpu=%u k=%s dev=%.64s op=%.24s val=%d dropped=%lld\n",
++		session, (unsigned long long)++ramoops_pm_sequence,
++		(unsigned long long)now, raw_smp_processor_id(),
++		kind, device, operation, value,
++		(long long)atomic64_read(&ramoops_pm_dropped));
++	persistent_ram_write(cxt->cprz, line, size);
++	wmb();
++	raw_spin_unlock_irqrestore(&ramoops_pm_lock, flags);
++}
++
++static void ramoops_pm_begin(void *data, struct device *dev, const char *ops, int event)
++{
++	ramoops_pm_record(data, "B", dev_name(dev), ops ?: "none", event);
++}
++static void ramoops_pm_end(void *data, struct device *dev, int error)
++{
++	ramoops_pm_record(data, "E", dev_name(dev), "callback", error);
++}
++static void ramoops_pm_phase(void *data, const char *action, int value, bool start)
++{
++	ramoops_pm_record(data, start ? "P+" : "P-", "phase", action, value);
++}
++
++static struct ramoops_context *ramoops_pm_cxt;
++static int ramoops_pm_reboot(struct notifier_block *nb, unsigned long event, void *command)
++{
++	(void)nb;
++	(void)command; /* No dereference of reboot command or other arbitrary data. */
++	ramoops_pm_record(ramoops_pm_cxt, "R", "reboot", "notifier", event);
++	return NOTIFY_DONE;
++}
++static int ramoops_pm_panic(struct notifier_block *nb, unsigned long event, void *message)
++{
++	(void)nb;
++	(void)message;
++	ramoops_pm_record(ramoops_pm_cxt, "X", "panic", "notifier", event);
++	return NOTIFY_DONE;
++}
++static struct notifier_block ramoops_pm_reboot_nb = { .notifier_call = ramoops_pm_reboot };
++static struct notifier_block ramoops_pm_panic_nb = { .notifier_call = ramoops_pm_panic };
++
++static void ramoops_pm_detach(struct ramoops_context *cxt)
++{
++	WRITE_ONCE(ramoops_pm_session, 0);
++	WRITE_ONCE(ramoops_pm_attached, false);
++	if (ramoops_pm_registered & 16)
++		atomic_notifier_chain_unregister(&panic_notifier_list, &ramoops_pm_panic_nb);
++	if (ramoops_pm_registered & 8)
++		unregister_reboot_notifier(&ramoops_pm_reboot_nb);
++	if (ramoops_pm_registered & 4)
++		unregister_trace_suspend_resume(ramoops_pm_phase, cxt);
++	if (ramoops_pm_registered & 2)
++		unregister_trace_device_pm_callback_end(ramoops_pm_end, cxt);
++	if (ramoops_pm_registered & 1)
++		unregister_trace_device_pm_callback_start(ramoops_pm_begin, cxt);
++	tracepoint_synchronize_unregister();
++	ramoops_pm_registered = 0;
++	ramoops_pm_cxt = NULL;
++}
++
++static int ramoops_pm_attach(struct ramoops_context *cxt)
++{
++	int error;
++	/* No guessed machine/region and no alternate mapping of live pstore RAM. */
++	if (!of_machine_is_compatible("hisense,hlte730t") || !cxt->cprz ||
++	    cxt->phys_addr != 0xb0180000ULL || cxt->size != 0x400000 ||
++	    cxt->console_size != 0x200000 || cxt->record_size != 0x20000 ||
++	    cxt->pmsg_size != 0x40000 || cxt->ftrace_size || cxt->ecc_info.ecc_size)
++		return -ENODEV;
++	ramoops_pm_cxt = cxt;
++	error = register_trace_device_pm_callback_start(ramoops_pm_begin, cxt);
++	if (error)
++		goto fail;
++	ramoops_pm_registered |= 1;
++	error = register_trace_device_pm_callback_end(ramoops_pm_end, cxt);
++	if (error)
++		goto fail;
++	ramoops_pm_registered |= 2;
++	error = register_trace_suspend_resume(ramoops_pm_phase, cxt);
++	if (error)
++		goto fail;
++	ramoops_pm_registered |= 4;
++	error = register_reboot_notifier(&ramoops_pm_reboot_nb);
++	if (error)
++		goto fail;
++	ramoops_pm_registered |= 8;
++	error = atomic_notifier_chain_register(&panic_notifier_list, &ramoops_pm_panic_nb);
++	if (error)
++		goto fail;
++	ramoops_pm_registered |= 16;
++	WRITE_ONCE(ramoops_pm_attached, true);
++	return 0;
++fail:
++	ramoops_pm_detach(cxt);
++	return error;
++}

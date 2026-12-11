@@ -1,0 +1,167 @@
+wifi-20261008: ath10k: WCN3990 HL1.0 (SDM660) disconnect workarounds (disassoc_quirks, default 1 = no TXBF reset after VDEV_DOWN) + optional mgmt_flush_ms (default off). Supersedes 0004.
+
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -2867,6 +2867,26 @@
+ 					 ath10k_smps_map[smps]);
+ }
+ 
++/* A6L (wifi-20261008): WCN3990 WLAN.HL.1.0.1.c2-00681 (SDM660) takes a fatal exception in its RT thread
++ * (EX:wlan_process WLAN RT:xxxx PC=b00c9a48, the whole MSS restarts) on every STA disconnect. Round 19 trace: the firmware
++ * returns the credits for VDEV_DOWN, then dies on the next command, the vdev TXBF param (45) reset that
++ * ath10k_bss_disassoc() sends after VDEV_DOWN (the PDEV txpower command that follows is never transmitted).
++ * Bits (runtime writable, for A/B):
++ *   1  do not send the TXBF reset on disassoc (the next association recalculates it in ath10k_bss_assoc())
++ *   2  send the TXBF reset BEFORE VDEV_DOWN instead (only when bit 1 is clear)
++ *   4  skip the tx power recalculation on disassoc
++ *   8  skip the ERP vdev params (rts/cts, cts protection, slot, preamble) in the bss_info_changed call that disassociates
++ * 0 = upstream behaviour.
++ */
++static unsigned int ath10k_disassoc_quirks = 1;
++module_param_named(disassoc_quirks, ath10k_disassoc_quirks, uint, 0644);
++MODULE_PARM_DESC(disassoc_quirks, "A6L WCN3990 disconnect workarounds: 1 no txbf reset, 2 txbf before vdev down, 4 no txpower recalc, 8 no ERP params on disassoc");
++
++#define A6L_DQ_NO_TXBF		BIT(0)
++#define A6L_DQ_TXBF_FIRST	BIT(1)
++#define A6L_DQ_NO_TXPOWER	BIT(2)
++#define A6L_DQ_NO_ERP		BIT(3)
++
+ static int ath10k_mac_vif_recalc_txbf(struct ath10k *ar,
+ 				      struct ieee80211_vif *vif,
+ 				      struct ieee80211_sta_vht_cap vht_cap)
+@@ -3193,6 +3213,7 @@
+ 	struct ath10k *ar = hw->priv;
+ 	struct ath10k_vif *arvif = (void *)vif->drv_priv;
+ 	struct ieee80211_sta_vht_cap vht_cap = {};
++	unsigned int quirks;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+@@ -3200,6 +3221,18 @@
+ 	ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %i disassoc bssid %pM\n",
+ 		   arvif->vdev_id, arvif->bssid);
+ 
++	quirks = READ_ONCE(ath10k_disassoc_quirks);
++	if (quirks)
++		ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %i disassoc quirks 0x%x\n",
++			   arvif->vdev_id, quirks);
++
++	if (!(quirks & A6L_DQ_NO_TXBF) && (quirks & A6L_DQ_TXBF_FIRST)) {
++		ret = ath10k_mac_vif_recalc_txbf(ar, vif, vht_cap);
++		if (ret)
++			ath10k_warn(ar, "failed to recalc txbf for vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++	}
++
+ 	ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
+ 	if (ret)
+ 		ath10k_warn(ar, "failed to down vdev %i: %d\n",
+@@ -3207,16 +3240,19 @@
+ 
+ 	arvif->def_wep_key_idx = -1;
+ 
+-	ret = ath10k_mac_vif_recalc_txbf(ar, vif, vht_cap);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to recalc txbf for vdev %i: %d\n",
+-			    arvif->vdev_id, ret);
+-		return;
++	if (!(quirks & (A6L_DQ_NO_TXBF | A6L_DQ_TXBF_FIRST))) {
++		ret = ath10k_mac_vif_recalc_txbf(ar, vif, vht_cap);
++		if (ret) {
++			ath10k_warn(ar, "failed to recalc txbf for vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++			return;
++		}
+ 	}
+ 
+ 	arvif->is_up = false;
+ 
+-	ath10k_mac_txpower_recalc(ar);
++	if (!(quirks & A6L_DQ_NO_TXPOWER))
++		ath10k_mac_txpower_recalc(ar);
+ 
+ 	cancel_delayed_work_sync(&arvif->connection_loss_work);
+ }
+@@ -6214,6 +6250,18 @@
+ 	if (changed & BSS_CHANGED_BEACON_ENABLED)
+ 		ath10k_control_beaconing(arvif, info);
+ 
++	if ((READ_ONCE(ath10k_disassoc_quirks) & A6L_DQ_NO_ERP) &&
++	    (changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc &&
++	    (changed & (BSS_CHANGED_ERP_CTS_PROT | BSS_CHANGED_ERP_SLOT |
++			BSS_CHANGED_ERP_PREAMBLE))) {
++		ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %d skip ERP params on disassoc (changed 0x%llx)\n",
++			   arvif->vdev_id, (unsigned long long)changed);
++		if (changed & BSS_CHANGED_ERP_CTS_PROT)
++			arvif->use_cts_prot = info->use_cts_prot;
++		changed &= ~(BSS_CHANGED_ERP_CTS_PROT | BSS_CHANGED_ERP_SLOT |
++			     BSS_CHANGED_ERP_PREAMBLE);
++	}
++
+ 	if (changed & BSS_CHANGED_ERP_CTS_PROT) {
+ 		arvif->use_cts_prot = info->use_cts_prot;
+ 
+@@ -8119,6 +8167,54 @@
+ 			    skip, ar->state, time_left);
+ }
+ 
++/* A6L (wifi-20261008): WCN3990 sends management frames by reference over WMI (mgmt-tx-by-reference): the frame is
++ * queued for ath10k_mgmt_over_wmi_tx_work and tracked in wmi.mgmt_pending_tx until the firmware's completion event.
++ * ath10k_mac_wait_tx_complete() only waits for HTT data frames, so on a disconnect mac80211's flush returns while the
++ * deauth may still be queued or owned by the firmware, and the peer delete / vdev down that follow can overtake it.
++ * Optional bounded wait for the pending WMI management frames on a non-drop flush (the downstream driver waits for
++ * the deauth tx completion before deleting the peer). Round 19 showed the deauth completing before the peer delete,
++ * so this is NOT the SDM660 disconnect crash (see disassoc_quirks); default off, mgmt_flush_ms=N enables it.
++ */
++static unsigned int ath10k_mgmt_flush_ms;
++module_param_named(mgmt_flush_ms, ath10k_mgmt_flush_ms, uint, 0644);
++MODULE_PARM_DESC(mgmt_flush_ms, "Max ms a flush waits for pending WMI management tx completions (0 = off)");
++
++static void ath10k_mac_wait_wmi_mgmt_tx(struct ath10k *ar)
++{
++	unsigned long timeout;
++	bool empty;
++
++	if (!ath10k_mgmt_flush_ms ||
++	    !test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
++		      ar->running_fw->fw_file.fw_features))
++		return;
++
++	/* a frame still in wmi_mgmt_tx_queue is not in the idr yet */
++	flush_work(&ar->wmi_mgmt_tx_work);
++
++	timeout = jiffies + msecs_to_jiffies(ath10k_mgmt_flush_ms);
++	for (;;) {
++		if (ar->state == ATH10K_STATE_WEDGED ||
++		    test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
++			return;
++
++		spin_lock_bh(&ar->data_lock);
++		empty = idr_is_empty(&ar->wmi.mgmt_pending_tx);
++		spin_unlock_bh(&ar->data_lock);
++		if (empty) {
++			ath10k_dbg(ar, ATH10K_DBG_MAC, "mac wmi mgmt tx drained\n");
++			return;
++		}
++
++		if (time_after(jiffies, timeout)) {
++			ath10k_warn(ar, "pending wmi mgmt tx not completed after %u ms\n",
++				    ath10k_mgmt_flush_ms);
++			return;
++		}
++		usleep_range(2000, 4000);
++	}
++}
++
+ static void ath10k_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			 u32 queues, bool drop)
+ {
+@@ -8139,6 +8235,8 @@
+ 		return;
+ 	}
+ 
++	ath10k_mac_wait_wmi_mgmt_tx(ar);
++
+ 	mutex_lock(&ar->conf_mutex);
+ 	ath10k_mac_wait_tx_complete(ar);
+ 	mutex_unlock(&ar->conf_mutex);

@@ -1,0 +1,53 @@
+{
+  "applied": false,
+  "checks": [
+    {
+      "source_root": "/home/a6l/mesa-a6l/src",
+      "commit": "66d34e1a9f83b6bfc2f335d4d884f5abbc18cb5e",
+      "source_file": "src/gallium/drivers/freedreno/a5xx/fd5_blitter.c",
+      "source_sha256": "5159ece21b10a095906190d7ff24a8fd4a2f272d364aa26efbc5d3a34f835f93",
+      "check_pass": true,
+      "stderr": ""
+    },
+    {
+      "source_root": "/home/a6l/mesa-a6l/src",
+      "commit": "eca654871ed081840842d43e0dcb87fe4996b770",
+      "source_file": "src/gallium/drivers/freedreno/freedreno_resource.c",
+      "source_sha256": "2587caf57c05a19e5674e09132bf406e62120497bc054a632423c5a609dfd809",
+      "check_pass": true,
+      "stderr": ""
+    },
+    {
+      "source_root": "/home/a6l/mesa-a6l/src",
+      "commit": "1453845c317b2b64aeb4f5fd8e924e93cfc6a7ec",
+      "source_file": "src/gallium/drivers/freedreno/a5xx/fd5_blitter.c",
+      "source_sha256": "5159ece21b10a095906190d7ff24a8fd4a2f272d364aa26efbc5d3a34f835f93",
+      "check_pass": true,
+      "stderr": ""
+    },
+    {
+      "source_root": "/home/a6l/mesa-a6l-arm/src",
+      "commit": "66d34e1a9f83b6bfc2f335d4d884f5abbc18cb5e",
+      "source_file": "src/gallium/drivers/freedreno/a5xx/fd5_blitter.c",
+      "source_sha256": "5159ece21b10a095906190d7ff24a8fd4a2f272d364aa26efbc5d3a34f835f93",
+      "check_pass": true,
+      "stderr": ""
+    },
+    {
+      "source_root": "/home/a6l/mesa-a6l-arm/src",
+      "commit": "eca654871ed081840842d43e0dcb87fe4996b770",
+      "source_file": "src/gallium/drivers/freedreno/freedreno_resource.c",
+      "source_sha256": "2587caf57c05a19e5674e09132bf406e62120497bc054a632423c5a609dfd809",
+      "check_pass": true,
+      "stderr": ""
+    },
+    {
+      "source_root": "/home/a6l/mesa-a6l-arm/src",
+      "commit": "1453845c317b2b64aeb4f5fd8e924e93cfc6a7ec",
+      "source_file": "src/gallium/drivers/freedreno/a5xx/fd5_blitter.c",
+      "source_sha256": "5159ece21b10a095906190d7ff24a8fd4a2f272d364aa26efbc5d3a34f835f93",
+      "check_pass": true,
+      "stderr": ""
+    }
+  ]
+}
