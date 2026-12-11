@@ -2699,3 +2699,45 @@ After each meaningful test: update this chart, link the report, and separate "co
   out of git until the owner decides) and general fixes (panic=5 at boot, radio start retry, factory Wi-Fi address
   under enforcing, checks that cannot fail, reboot guard sync; low-battery analysis). Camera and e-ink changes are
   planned for rel6, which then serves as the update-from-Settings test from rel5.
+
+## 11 Dec 2026 (evening): audits, agents' results, rel5 signed and staged
+
+- **Work outside git** (audit: docs/review-20261211/outside-git.md): 12 of the 135 shipped kernel modules and parts of
+  the kernel image had no tracked source. 258 source and patch files were copied into git (eb1157c; index:
+  device/hisense/a6l/kernel/SOURCES-SAVED-20261211.md). Still open: the build reads the old working folders, not the
+  tracked copies; the kernel base is a commit of a community branch (sdm660-mainline, qcom-sdm660-7.2.y), still an
+  ancestor of that branch on 11 Dec, not secured by a fork or tag; a fuel gauge patch of 9 Oct has not shipped since
+  1 Dec (saved as "not-shipped"; whether the drop was meant is open).
+- **Flashing tools for any A6L** (audit: docs/review-20261211/flashing-tools-generic.md): 43 pins, a public path
+  through the signed update package and the Lineage recovery, a 13-step plan. Steps 1 to 3 (phone identity, identity
+  record in captures, model partition table) are written and host-tested (flash guards 13, keep-data 35, stage-kit
+  7), on branch `tools-identity-steps-1-3`, NOT on main: the eMMC serial path has never been read on the phone and
+  two stage scripts do not yet carry the new files. First try = a no-write backup-only run.
+- **General fixes** (5a33ea6, on main, in rel5): kernel.panic=5 from early-init; radio prerequisites retried up to four
+  times; factory Wi-Fi address set by a labelled helper (the driver's permanent address stays random: needs an
+  ath10k patch); release checks that can fail; reboot guard syncs and powers off on a power-off request. Host tests
+  only. Left out on purpose: the watchdog (attended test first) and low battery (analysis: off-mode charging cannot
+  trigger with `androidboot.mode=normal` on the pinned cmdline; nobody has seen this phone run empty).
+- **E-ink proposal 1** (streamed scan-out, frame pool, 1 s rail hold, real-time scan-out): written, 43 host tests
+  pass, the scanned-out frame sequence is identical to the old daemon's in six configurations. On branch
+  `eink-s1-streamed-scanout`, NOT on main, planned for rel6. Real-time priority needs an rc change
+  (`rlimit rtprio` or CAP_SYS_NICE + a policy rule). Runtime switch: `stream 0|1|default` on the daemon's socket.
+- **Camera A to C** (ABF strength carried across sessions; video dataspace; lens shading from stock meshes): written,
+  host-tested (kernel 110, parser 379, dataspace 12), on branch `camera-iq-abf-lsc`, NOT on main, planned for rel6.
+  The stock tuning tables are generated into a git-ignored folder and are not in the repository. D (stock noise
+  profiles) and E (white balance) in progress.
+- **Wipe mode and encryption** (def305f): the wipe-data update refused every encrypted target; it now accepts ext4
+  that is plain or in the one wired mode (`fileencryption=aes-256-xts:aes-256-cts:v2`), both ways, and nothing else.
+  New host test tools/tests/test-rom-wipe-compat.py.
+- **rel5 signed** (14:15-14:34; `24.0-20261211`, build utc 1796995015): rel4 + /data file-based encryption + charge
+  guard N1 + general fixes. The e-ink, camera and tools branches are not in it. Images: system `265acf02`, vendor
+  `9239e689`, boot `903db5a0`, dtbo `69251122`; Lineage recovery slot hash to expect `6ad97b2a...`.
+  Independent look at the signed images: PASS. The vendor fstab is `fstab.qcom.fbe`; the recovery fstab carries the
+  flag; the recovery policy is rel4's; against the rel4 vendor image only the fstab, four scripts/rc files, the
+  recovery and its install script, build stamps and 17 modules (build id) differ, and the vendor policy differs by
+  source line markers only.
+- **rel5 kits staged** in WSL: `rel5` (rel4 -> rel5) and `rel5-revert` (back to rel4), BOTH WIPE-DATA kits (first MiB
+  of metadata and of userdata zeroed; the keep-data dry run refuses "encryption differs", as it must). Not flashed.
+  Before the flash: the diagnostic recovery must be back in the recovery slot (switch, owner's yes), and the flash
+  itself erases the spare's data (owner's yes naming the wipe).
+- Still not done on the spare: the first start of the rel4 Lineage recovery (in the slot since 13:40).
