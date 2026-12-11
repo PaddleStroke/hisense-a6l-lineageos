@@ -26,6 +26,7 @@
 #include "libcamera/internal/software_isp/debayer_params.h"
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
+#include "a6l_abf.h"
 #include "a6l_lsc.h"
 #include "a6l_lut_session.h"
 #include "debayer.h"
@@ -61,6 +62,9 @@ public:
 	/* A6L 0122: lens shading mesh (camss 0006) */
 	bool hasLsc() const;
 	bool applyLsc(const a6l_lsc::Control &mesh);
+	/* A6L 0123: ABF noise profile (camss 0007) */
+	bool hasNoiseProfile() const;
+	bool applyNoiseProfile(const a6l_abf::Control &profile);
 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
 	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
@@ -112,6 +116,9 @@ private:
 	void loadA6lStockTables(const std::string &tuningFile);
 	void configureLsc();
 	void updateLsc(float gain);
+	/* A6L 0123 */
+	void configureAbfProfile();
+	void updateAbfProfile(float gain);
 
 	struct HwState {
 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
@@ -175,6 +182,13 @@ private:
 	/* A6L 0120 */
 	bool abfTrue_ = false;		/* kernel with camss 0005: the control is the wanted strength, no workaround */
 	int ownNr_ = -1;		/* this camera's last strength, written before its next STREAMON (0005 kernels) */
+	/* A6L 0123: stock ABF noise profiles (from <tuning>_stock.yaml) */
+	a6l_abf::Tables abfTables_;
+	bool abfStock_ = true;		/* persist.vendor.a6l.hwisp.abf.stock */
+	bool abfProfileOn_ = false;	/* a stock profile is in the kernel control for this stream */
+	bool abfStepValid_ = false;
+	int abfStep_ = 0;		/* gain step (1/8 stop) of the profile in the control */
+	unsigned int abfProfileFailures_ = 0;
 	/* A6L 0122: lens shading (stock meshes from <tuning>_stock.yaml) */
 	a6l_lsc::Tables lscTables_;
 	bool lscStockGain_ = false;	/* stock's low-light control went by sensor gain: use its points */

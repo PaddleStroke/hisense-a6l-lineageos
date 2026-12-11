@@ -1,14 +1,16 @@
-17630946c41b9bb48ef9c10bce93ef6e01e5a366d1d0e13e3986fef4c0ebbd93 *./README.md
+58763e5505af7a733459b88d3beca9c6740e521a652b5426fc12aaddcb71fa72 *./README.md
 3eb66f4f6c6b27eb10bcb37cc7516574a4dc62de5640c1e3cee130f42d1bf567 *./patches/0001-camss-vfe48-hw-isp-m1-rom1.patch
 ce9645f2d1677784412647d950eb58e8e0ecc9c21b748e9065ae05a49f93051a *./patches/0002-camss-vfe48-hw-isp-m2a-rom1.patch
 006866b696050f68b0ff8e0f3ca1c332835d9c024407f71eed94105a4fc02536 *./patches/0003-camss-vfe48-hw-isp-m3-defensive-rom1.patch
 8d913f1d887aa687fa5cb142d6fafe74109cd1cbfb771fe267d7e3e93fba3fe9 *./patches/0004-camss-vfe48-hw-isp-m4-rom1.patch
 233775433bbc15cb19bfb4253feb5e3080f3a5d2bd64094fc2ab5fca2da4fa23 *./patches/0005-camss-vfe48-hw-isp-m5-abf-strength-rom1.patch
 58826be937c021f4affd83df96cc2e16f0d603efe106a4bee4cc6f1bdda2e080 *./patches/0006-camss-vfe48-hw-isp-m6-lens-shading-rom1.patch
+016e9d605f6c9f1336f6a9e182e303fd2bb695a627fcf7fa849c9ed24d4f75c0 *./patches/0007-camss-vfe48-hw-isp-m7-abf-noise-profile-rom1.patch
+385e83a9c3a6a2f27fd38cd1bede767444e98b776d70d80be912bccf8ecdb403 *./src/camss-vfe-4-8-isp-abf.h
 51ce58f216740cb01833fb52168e0d0e94805e8f1bd3d44da284363be7ff7d36 *./src/camss-vfe-4-8-isp-gamma.h
 5eb84654562d55ae393c3856c93e0b1f0b72866eb8cc937c4924d08aaa6ccb1e *./src/camss-vfe-4-8-isp-lsc.h
-04e18c45648ad674eda05313be686c6740574b98dd5f27335ad1930f5bc6dda8 *./src/camss-vfe-4-8-isp.c
-bb6fd2e3b8cffd066db875f41cbc53f761b31a6a6178c29f82543d23877cde68 *./src/camss-vfe-4-8-isp.h
+60c7d18cc2b209dcf20a96294e2faca2a03b642b904d19e1e4768439adb10c09 *./src/camss-vfe-4-8-isp.c
+f3db7a37bdd1c171ff55b562cfccc9c1903ba156909fea836b62c77decea4f53 *./src/camss-vfe-4-8-isp.h
 3401f48d420f1df92469997ee626140ef4e58ebafb9b2f343e22b7f80092e90e *./tests/run-tests.sh
 4d7fcc632aab680e91cfd5febe8b22fb83c89be409b7b8485daaad253638d830 *./tests/shim/a6l_kshim.h
 7e8dd300a1adcc59742bb4d84e311ff540c0b5ace3e6dc86c829e602f931ea8f *./tests/shim/a6l_kshim_vfe.h
@@ -24,4 +26,4 @@ bb6fd2e3b8cffd066db875f41cbc53f761b31a6a6178c29f82543d23877cde68 *./src/camss-vf
 0f6571f156c82a8abd98dea29af6bbb741914f2ec984457cfbec82ca741baa9f *./tests/shim/linux/workqueue.h
 0f6571f156c82a8abd98dea29af6bbb741914f2ec984457cfbec82ca741baa9f *./tests/shim/media/v4l2-ctrls.h
 0f6571f156c82a8abd98dea29af6bbb741914f2ec984457cfbec82ca741baa9f *./tests/shim/media/v4l2-subdev.h
-7f408228d16edce9b79c6c7bd8cd549f7475d4480728cf45e8a95ed4b496a69c *./tests/test_isp.c
+bb958b6d232afc78833078cb8429a6aa4dd28d02ac8f20aa71a29c2036cefc08 *./tests/test_isp.c

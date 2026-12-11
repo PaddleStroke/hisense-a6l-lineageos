@@ -575,8 +575,176 @@ static int resample_cli(u32 w, u32 h)
 	return 0;
 }
 
+/* ---- item D (patch 0007): ABF noise profile ---- */
+
+static int set_profile(const u16 *np)
+{
+	struct v4l2_ctrl *c = find_ctrl(A6L_CID_ISP_NOISE_PROFILE);
+
+	if (!c || c->elems != A6L_ISP_NP_ENTRIES)
+		return -EINVAL;
+	memcpy(c->p_new.p_u16, np, c->elems * sizeof(u16));
+	return vfe48_isp_s_ctrl(c);
+}
+
+/*
+ * Expected values, by hand from abf48.c (table: 691-697 and 512-540; noise preserve: 700-760).
+ * Profile 1: product (noise std x edge softness) of bin i = 8 + 2 i, sent as Q5. Table value = min(round(8192 /
+ * product), 511): bins 0..4 -> 1024, 819, 683, 585, 512 all capped to 511; bin 5 -> 8192 / 18 = 455.1 -> 455;
+ * bin 6 -> 409.6 -> 410; bin 7 -> 372.4 -> 372; bin 63 -> 8192 / 134 = 61.1 -> 61; bin 64 -> 60.2 -> 60.
+ * Entry = value | |next - value| << 9: [0] 511, [4] 511 | 56 << 9, [5] 455 | 45 << 9, [6] 410 | 38 << 9,
+ * [63] 61 | 1 << 9.
+ *   Noise preserve GrGb lo 192 (0.75) hi 230 (0.9), anchors 160 and 226: gap 66, difference 38;
+ *   38 << 10 / 66 = 589, << 9: 294, << 8: 147 (first not above 256) -> shift 8, slope round(147.39) = 147.
+ *   RB lo = hi = 51: slope 0 at shift 10.
+ * Profile 2: bin 0 product 0 (-> 8192, capped 511), bin 1 16.5 (Q5 528: 262144 / 528 = 496.5 -> 496), bin 2 31.25
+ * (Q5 1000: 262.1 -> 262), the rest 64 (-> 128). Entries [0] 511 | 15 << 9, [1] 496 | 234 << 9, [2] 262 | 134 << 9.
+ *   GrGb lo 128 hi 90 (falling), anchors 160 and 224: gap 64, difference 38; << 8: 152 -> shift 8, slope -152 in
+ *   10 bits = 872.  RB lo 100 hi 228 with both anchors 300 -> anchor_hi 301, gap 1; 128 << 1 = 256 -> shift 1,
+ *   slope 256. This profile's anchors are tested separately (anchor word 300 | 1 << 16).
+ */
+static void test_noise_profile(void)
+{
+	u16 p1[A6L_ISP_NP_ENTRIES] = { 0 }, p2[A6L_ISP_NP_ENTRIES] = { 0 }, p3[A6L_ISP_NP_ENTRIES] = { 0 };
+	u32 w[3];
+	unsigned int i;
+
+	for (i = 0; i < A6L_ISP_NP_STD_ENTRIES; i++) {
+		p1[i] = 32 * (8 + 2 * i);
+		p2[i] = 32 * 64;
+	}
+	p1[A6L_ISP_NP_LO_GRGB] = 192;
+	p1[A6L_ISP_NP_HI_GRGB] = 230;
+	p1[A6L_ISP_NP_LO_RB] = 51;
+	p1[A6L_ISP_NP_HI_RB] = 51;
+	p1[A6L_ISP_NP_ANCHOR_LO] = 160;
+	p1[A6L_ISP_NP_ANCHOR_HI] = 226;
+	p1[A6L_ISP_NP_VALID] = 1;
+	p2[0] = 0;
+	p2[1] = 528;
+	p2[2] = 1000;
+	p2[A6L_ISP_NP_LO_GRGB] = 128;
+	p2[A6L_ISP_NP_HI_GRGB] = 90;
+	p2[A6L_ISP_NP_LO_RB] = 100;
+	p2[A6L_ISP_NP_HI_RB] = 228;
+	p2[A6L_ISP_NP_ANCHOR_LO] = 160;
+	p2[A6L_ISP_NP_ANCHOR_HI] = 224;
+	p2[A6L_ISP_NP_VALID] = 1;
+
+	/* D0. the arithmetic alone */
+	memcpy(p3, p2, sizeof(p3));
+	p3[A6L_ISP_NP_ANCHOR_LO] = 300;
+	p3[A6L_ISP_NP_ANCHOR_HI] = 300;
+	isp48_np_preserve(p3, w);
+	CHECK("D0 equal anchors: gap 1", w[0], 300 | (1 << 16));
+	CHECK("D0 rb lo 100 hi 228 over gap 1", w[2], 100 | (256 << 12) | (1U << 24));
+	p3[A6L_ISP_NP_ANCHOR_LO] = 2000;
+	p3[A6L_ISP_NP_ANCHOR_HI] = 5000;
+	p3[A6L_ISP_NP_LO_RB] = 300;
+	p3[A6L_ISP_NP_HI_RB] = 400;
+	isp48_np_preserve(p3, w);
+	CHECK("D0 anchor and gap limits 1023", w[0], 1023 | (1023 << 16));
+	CHECK("D0 weights limited to 256", w[2], 256 | (10U << 24));
+
+	/* D1. a profile set before the stream: the stream starts with it */
+	fresh(2880, 2156);
+	CHECK("D1 caps bit", find_ctrl(A6L_CID_ISP_CAPS)->val & A6L_ISP_CAP_NOISE_PROFILE, A6L_ISP_CAP_NOISE_PROFILE);
+	CHECK("D1 set profile", set_profile(p1), 0);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("D1 64 entries in bank 0", dmi_count[0x0c], 64);
+	CHECK("D1 entry 0", dmi_mem[0x0c][0], 511);
+	CHECK("D1 entry 4", dmi_mem[0x0c][4], 511 | (56 << 9));
+	CHECK("D1 entry 5", dmi_mem[0x0c][5], 455 | (45 << 9));
+	CHECK("D1 entry 6", dmi_mem[0x0c][6], 410 | (38 << 9));
+	CHECK("D1 entry 63", dmi_mem[0x0c][63], 61 | (1 << 9));
+	CHECK("D1 anchors", reg(0x640), 160 | (66 << 16));
+	CHECK("D1 preserve GrGb", reg(0x644), 192 | (147 << 12) | (8U << 24));
+	CHECK("D1 preserve RB", reg(0x648), 51 | (10U << 24));
+	CHECK("D1 ABF config unchanged, bank 0", reg(0x5e8), 0x06363005);
+
+	/* D2. the gain changes 50 ms later: the other bank after the guard, table and weights together */
+	advance_ms(50);
+	CHECK("D2 set profile 2", set_profile(p2), 0);
+	CHECK("D2 no bank 1 load yet", dmi_count[0x0d], 0);
+	CHECK("D2 weights still those of the loaded table", reg(0x644), 192 | (147 << 12) | (8U << 24));
+	advance_ms(160);
+	CHECK("D2 bank 1 loaded", dmi_count[0x0d], 64);
+	CHECK("D2 entry 0", dmi_mem[0x0d][0], 511 | (15 << 9));
+	CHECK("D2 entry 1", dmi_mem[0x0d][1], 496 | (234 << 9));
+	CHECK("D2 entry 2", dmi_mem[0x0d][2], 262 | (134 << 9));
+	CHECK("D2 entry 3", dmi_mem[0x0d][3], 128);
+	CHECK("D2 bank bit", reg(0x5e8), 0x06363005 | 2);
+	CHECK("D2 anchors", reg(0x640), 160 | (64 << 16));
+	CHECK("D2 falling weight GrGb", reg(0x644), 128 | (872 << 12) | (8U << 24));
+	CHECK("D2 bank 0 untouched", dmi_mem[0x0c][5], 455 | (45 << 9));
+
+	/* D3. strength 0 = bright light: nothing filtered; back on: the profile's weights again */
+	advance_ms(300);
+	set_ctrl(A6L_CID_ISP_NOISE, 0);
+	CHECK("D3 preserve 256", reg(0x644), 256 | (10U << 24));
+	CHECK("D3 no table traffic", dmi_count[0x0c], 64);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	CHECK("D3 profile weights back", reg(0x644), 128 | (872 << 12) | (8U << 24));
+	CHECK("D3 still bank 1", reg(0x5e8), 0x06363005 | 2);
+
+	/* D4. user space withdraws the profile: the reference table for the strength, reference weights */
+	p3[A6L_ISP_NP_VALID] = 0;
+	CHECK("D4 withdraw", set_profile(p3), 0);
+	CHECK("D4 reference table for 96 in bank 0", dmi_mem[0x0c][1], 195 | (58 << 9));
+	CHECK("D4 bank bit clear", reg(0x5e8), 0x06363005);
+	CHECK("D4 reference anchors", reg(0x640), 160 | (64 << 16));
+	CHECK("D4 reference weight", reg(0x644), 80 | (10U << 24));
+	vfe48_isp_disable(&vfe);
+
+	/* D5. a6l_isp_np = 0: the profile is ignored */
+	a6l_isp_np = 0;
+	fresh(2880, 2156);
+	set_profile(p1);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("D5 reference table", dmi_mem[0x0c][1], 195 | (58 << 9));
+	CHECK("D5 reference weight", reg(0x644), 80 | (10U << 24));
+	advance_ms(500);
+	set_profile(p2);
+	CHECK("D5 no live load", dmi_count[0x0d], 0);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_np = 1;
+
+	/* D6. no profile from user space (old libcamera): exactly the behaviour of patch 0005 */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_NOISE, 160);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("D6 table for 160", dmi_mem[0x0c][1], 117 | (35 << 9));
+	CHECK("D6 weight 80", reg(0x644), 80 | (10U << 24));
+	CHECK("D6 anchors", reg(0x640), 160 | (64 << 16));
+	vfe48_isp_disable(&vfe);
+}
+
+/* "test_isp nplut": 72 control values on stdin -> the 64 table words, then the 3 noise-preserve words */
+static int nplut_cli(void)
+{
+	u16 np[A6L_ISP_NP_ENTRIES];
+	u32 lut[A6L_ISP_ABF_LUT_ENTRIES], w[3];
+	unsigned int i, v;
+
+	for (i = 0; i < A6L_ISP_NP_ENTRIES; i++) {
+		if (scanf("%u", &v) != 1)
+			return 2;
+		np[i] = (u16)v;
+	}
+	isp48_np_lut(np, lut);
+	isp48_np_preserve(np, w);
+	for (i = 0; i < A6L_ISP_ABF_LUT_ENTRIES; i++)
+		printf("%u%c", lut[i], i + 1 == A6L_ISP_ABF_LUT_ENTRIES ? '\n' : ' ');
+	printf("%u %u %u\n", w[0], w[1], w[2]);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "nplut"))
+		return nplut_cli();
 	if (argc == 4 && !strcmp(argv[1], "resample"))
 		return resample_cli((u32)atoi(argv[2]), (u32)atoi(argv[3]));
 	if (argc > 1)
@@ -584,6 +752,7 @@ int main(int argc, char **argv)
 	a6l_isp_dbg = 0;
 	test_abf_sessions();
 	test_lsc();
+	test_noise_profile();
 #ifdef A6L_TEST_EXTRA
 	A6L_TEST_EXTRA();
 #endif

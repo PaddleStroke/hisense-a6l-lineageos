@@ -31,6 +31,7 @@
 #include "camss-vfe-4-8-isp.h"
 #include "camss-vfe-4-8-isp-gamma.h"
 #include "camss-vfe-4-8-isp-lsc.h"
+#include "camss-vfe-4-8-isp-abf.h"
 
 static int a6l_isp_dbg = 1;
 module_param(a6l_isp_dbg, int, 0644);
@@ -81,6 +82,15 @@ MODULE_PARM_DESC(a6l_isp_nr_def, "A6L ISP: initial ABF strength control (0..255,
 static int a6l_isp_abf_live = 1;
 module_param(a6l_isp_abf_live, int, 0644);
 MODULE_PARM_DESC(a6l_isp_abf_live, "A6L ISP: 1 = the ABF noise table follows the strength control while streaming (other bank, then bank switch; default), 0 = one table per stream built for a6l_isp_nr_def");
+
+/*
+ * Patch 0007: the ABF noise table and noise-preserve weights come from the ISP Noise Profile control (user space
+ * sends the stock tuning's profile for the current gain) instead of the reference profile scaled by the strength.
+ * 0 ignores the profile control (the behaviour of patch 0005). Takes effect at the next control write or stream.
+ */
+static int a6l_isp_np = 1;
+module_param(a6l_isp_np, int, 0644);
+MODULE_PARM_DESC(a6l_isp_np, "A6L ISP: 1 = the ABF uses the noise profile control when user space has set one (default), 0 = always the reference profile scaled by the strength");
 
 static uint a6l_isp_bpc_def = 64;
 module_param(a6l_isp_bpc_def, uint, 0444);
@@ -211,6 +221,7 @@ MODULE_PARM_DESC(a6l_isp_lsc, "A6L ISP: lens shading correction: 0 = off, 1 = th
 #define ISP48_DMI_ROLLOFF_GB_B_BANK1	0x13
 #define ISP48_ABF_STRENGTH_REF		80	/* filter_strength 0.3125 (9uQ8) of the reference chromatix */
 #define ISP48_ABF_PRESERVE_OFF		256	/* 9uQ8 1.0: all the noise is left in, i.e. nothing is filtered */
+#define ISP48_ABF_PRSV_ANCHOR_REF	(160 | (64 << 16))	/* anchors 160 and 224 of the reference chromatix */
 /*
  * A table bank may be rewritten only when the hardware no longer reads it. The bank bit takes effect at the frame
  * start after the REG_UPDATE, so a second switch inside the same frame would rewrite the bank still in use (review
@@ -496,11 +507,29 @@ static u32 isp48_abf_preserve(unsigned int nr, unsigned int nr_lut)
 	return clamp_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * nr_lut, nr), 16, ISP48_ABF_PRESERVE_OFF);
 }
 
-/* slope 0, shift 10: the same weight below and above the anchors */
+static bool isp48_np_active(const struct vfe48_isp *isp)
+{
+	return a6l_isp_np && isp->np[A6L_ISP_NP_VALID];
+}
+
+/*
+ * The noise-preserve words that belong to the loaded table. From a profile: the profile's own (patch 0007).
+ * Otherwise slope 0, shift 10: the same weight below and above the reference anchors. Strength 0 switches the
+ * filtering off in both cases.
+ */
 static void isp48_abf_strength(struct vfe_device *vfe, const struct vfe48_isp *isp)
 {
 	u32 s = isp48_abf_preserve(isp->nr, isp->nr_lut);
 
+	if (isp->np_lut && isp->nr) {
+		isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, isp->np_prsv[0]);
+		isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, isp->np_prsv[1]);
+		isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, isp->np_prsv[2]);
+		return;
+	}
+	if (isp->np_lut)
+		s = ISP48_ABF_PRESERVE_OFF;
+	isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, ISP48_ABF_PRSV_ANCHOR_REF);
 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, (10 << 24) | s);
 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, (10 << 24) | s);
 }
@@ -509,7 +538,15 @@ static void isp48_abf_load_lut(struct vfe_device *vfe, struct vfe48_isp *isp, un
 {
 	u32 lut[A6L_ISP_ABF_LUT_ENTRIES];
 
-	isp48_abf_lut(lut, isp->nr_lut);
+	if (isp48_np_active(isp)) {
+		isp48_np_lut(isp->np, lut);
+		isp48_np_preserve(isp->np, isp->np_prsv);
+		isp->np_lut = true;
+	} else {
+		isp48_abf_lut(lut, isp->nr_lut);
+		isp->np_lut = false;
+	}
+	isp->np_dirty = false;
 	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
 	wmb();
 	isp48_dmi_write32(vfe, ISP48_DMI_ABF_STD_BANK0 + bank, lut, ARRAY_SIZE(lut));
@@ -617,8 +654,7 @@ static void isp48_write_abf(struct vfe_device *vfe, struct vfe48_isp *isp, u32 w
 	isp_w(vfe, ISP48_ABF_RNR_SHIFT, sh);
 	isp_w(vfe, ISP48_ABF_BPC_CFG0, 8 | (8 << 8) | (256 << 16));	/* fmax 8, fmin 8, bpc offset 64 x 4 */
 	isp_w(vfe, ISP48_ABF_BPC_CFG1, 4 | (4 << 4) | (min_t(u32, isp->black, 4095) << 8));
-	isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, 160 | (64 << 16));
-	isp48_abf_strength(vfe, isp);
+	isp48_abf_strength(vfe, isp);		/* with the noise-preserve anchors */
 	isp->abf_cfg = ISP48_ABF_CFG_REF;
 	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg);	/* bank 0 */
 }
@@ -662,13 +698,21 @@ static void isp48_write_bpc(struct vfe_device *vfe, const struct vfe48_isp *isp)
  */
 static bool isp48_abf_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
 {
-	if (!isp->abf_on || !a6l_isp_abf_live || !isp->nr || isp->nr == isp->nr_lut)
+	if (!isp->abf_on || !a6l_isp_abf_live)
 		return false;
+	if (isp48_np_active(isp)) {
+		/* patch 0007: a new profile, or the loaded table is not from a profile */
+		if (isp->np_lut && !isp->np_dirty)
+			return false;
+	} else if (!isp->nr || (isp->nr == isp->nr_lut && !isp->np_lut)) {
+		return false;
+	}
 	if (!isp48_bank_guard_ok(isp->abf_bank_jiffies)) {
 		isp48_bank_defer(isp, isp->abf_bank_jiffies);
 		return false;
 	}
-	isp->nr_lut = isp->nr;
+	if (isp->nr)
+		isp->nr_lut = isp->nr;
 	isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
 	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
 	isp48_abf_strength(vfe, isp);
@@ -794,7 +838,7 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 
 	if (a6l_isp_dbg)
 		dev_info(vfe->camss->dev,
-			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
+			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u%s preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
 			 vfe->id, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height,
 			 pattern, readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN),
 			 readl_relaxed(vfe->base + ISP48_MODULE_COLOR_EN), readl_relaxed(vfe->base + 0x04c),
@@ -802,7 +846,7 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG0),
 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG1),
 			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->abf_on ? isp->nr : 0,
-			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut,
+			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut, isp->np_lut ? " (profile)" : "",
 			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff,
 			 isp->lsc_on ? "on" : isp->lsc_unity ? "off (no mesh)" : "off",
 			 isp->lsc_on ? isp->lsc_grid.nx : 0, isp->lsc_on ? isp->lsc_grid.ny : 0,
@@ -907,6 +951,9 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	case A6L_CID_ISP_LSC_MESH:
 		what = ISP48_APPLY_LSC;		/* stored below, under the lock: the bank work reads it */
 		break;
+	case A6L_CID_ISP_NOISE_PROFILE:
+		what = ISP48_APPLY_NR;		/* stored below, under the lock */
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -916,6 +963,10 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	live = isp->live && vfe->power_count > 0;
 	if (ctrl->id == A6L_CID_ISP_LSC_MESH)
 		isp48_lsc_store(isp, ctrl->p_new.p_u16);
+	if (ctrl->id == A6L_CID_ISP_NOISE_PROFILE) {
+		memcpy(isp->np, ctrl->p_new.p_u16, sizeof(isp->np));
+		isp->np_dirty = true;
+	}
 	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
 		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
 		deferred = true;
@@ -978,6 +1029,9 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->bpc_session = false;
 	isp->abf_bank = 0;
 	isp->abf_bank_jiffies = jiffies;
+	memset(isp->np, 0, sizeof(isp->np));
+	isp->np_dirty = false;
+	isp->np_lut = false;
 	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
 		isp->lsc_mesh[i] = ISP48_LSC_UNITY;
 	isp->lsc_unity = true;
@@ -987,7 +1041,7 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->lsc_bank_jiffies = jiffies;
 	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
 
-	v4l2_ctrl_handler_init(hdl, 25);
+	v4l2_ctrl_handler_init(hdl, 26);
 
 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
 	cfg.name = "ISP Black Level";
@@ -1069,6 +1123,19 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	cfg.step = 1;
 	cfg.def = ISP48_LSC_UNITY;
 	cfg.dims[0] = A6L_ISP_LSC_MESH_ENTRIES;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	/* Patch 0007: ABF noise profile (layout: A6L_ISP_NP_* in the header); all 0 = none */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.id = A6L_CID_ISP_NOISE_PROFILE;
+	cfg.name = "ISP Noise Profile";
+	cfg.type = V4L2_CTRL_TYPE_U16;
+	cfg.min = 0;
+	cfg.max = 65535;
+	cfg.step = 1;
+	cfg.def = 0;
+	cfg.dims[0] = A6L_ISP_NP_ENTRIES;
 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 
 	/*

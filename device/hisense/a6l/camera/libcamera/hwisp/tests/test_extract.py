@@ -84,6 +84,158 @@ def fake_isp(method=1, gain=(6.5, 9.25), lux=(300, 340)):
 	return fake_elf(b'\0\0\0\0' + bytes(body))
 
 
+def fake_isp_abf(noise_step=2, second_start=3.0):
+	"""An ISP library image with an ABF 3.4 section of known values: region k (0..5), bin i -> noise k * 100 + i * step."""
+	body = bytearray(x.OFF_ISP_ABF34 + 56 + x.ABF_SETS * x.ABF_SET_BYTES + 64)
+	struct.pack_into('<H', body, 0, 0x0310)
+	struct.pack_into('<2i', body, 0x2c, 1, 1)
+	body[0x34] = 1
+	struct.pack_into('<2f2i', body, 0x38, 6.5, 9.25, 300, 340)
+	off = x.OFF_ISP_ABF34
+	struct.pack_into('<4i', body, off, 1, 0, 1, 1)
+	struct.pack_into('<2f2i', body, off + 16, 0.8, 0.9, 220, 230)
+	struct.pack_into('<2f2i', body, off + 32, 8.0, 9.6, 380, 392)
+	for k in range(x.ABF_SETS):
+		o = off + 56 + k * x.ABF_SET_BYTES
+		start = second_start if k == 1 else 1.5 + 4.0 * k
+		struct.pack_into('<2f2i', body, o, start, start + 1.0, 250 + 20 * k, 260 + 20 * k)
+		struct.pack_into('<5H2B', body, o + 0x10, 8, 8, 4, 4, 64, k, k + 1)
+		struct.pack_into('<6H', body, o + 0x1c, 3, 2, 1, 3, 2, 1)
+		struct.pack_into('<65I', body, o + 0x28, *[k * 100 + (i * noise_step if noise_step > 0 else 200 - i) for i in range(65)])
+		struct.pack_into('<4H', body, o + 0x12c, 1, 2, 3, 4)
+		struct.pack_into('<4f', body, o + 0x134, 0.1 * (k + 1), 0.11 * (k + 1), 0.12 * (k + 1), 0.13 * (k + 1))
+		struct.pack_into('<2I', body, o + 0x144, 160, 224 + k)
+		struct.pack_into('<f', body, o + 0x14c, 1.5 + 0.5 * k)
+		struct.pack_into('<10I', body, o + 0x150, *[255 - k - i for i in range(10)])
+	o = off + 56 + x.ABF_SETS * x.ABF_SET_BYTES
+	struct.pack_into('<i5f2i', body, o, 1, 0.0, 0.25, 0.4444, 0.6944, 1.0, 2004, 1560)
+	return fake_elf(b'\0\0\0\0' + bytes(body))
+
+
+def fake_3a(swap=False):
+	"""A 3A library image: structure 8 bytes into .data, 12 reference points from 0x30, limits behind them."""
+	body = bytearray(0x200)
+	struct.pack_into('<H', body, 0, 0x0310)
+	rg = [0.40, 0.35, 0.72, 0.57, 0.52, 0.94, 0.46, 0.57, 0.49, 0.51, 0.72, 0.72]
+	bg = [0.69, 0.81, 0.34, 0.42, 0.40, 0.21, 0.54, 0.42, 0.61, 0.47, 0.34, 0.34]
+	if swap:
+		rg[0], rg[2] = rg[2], rg[0]
+	for i in range(12):
+		struct.pack_into('<2f', body, x.OFF_3A_AWB_REF + 8 * i, rg[i], bg[i])
+	struct.pack_into('<2i6f', body, x.OFF_3A_AWB_REF + 128, 270, 170, 0.5, 0.5, 0.5, 3.99, 3.99, 3.99)
+	return fake_elf(b'\0' * 8 + bytes(body))
+
+
+def expect_error(name, fn):
+	try:
+		fn()
+		check(name, False)
+	except (x.TuningError, struct.error):
+		check(name, True)
+
+
+def test_synthetic_abf_awb(tmp):
+	a = x.parse_abf34(fake_isp_abf())
+	check('synthetic abf flags', (a['enable'], a['sbpc_enable'], a['control_enable'], a['control_gain']) == (1, 0, 1, 1))
+	check('synthetic abf hysteresis', close(a['hysteresis']['gain_end'], 0.9, 1e-6) and a['sbpc_hysteresis']['lux_end'] == 392)
+	for k in (0, 3, 5):
+		t = a['sets'][k]
+		check('synthetic abf region %d' % k, close(t['gain_start'], 1.5 + 4.0 * k, 1e-6) and t['lux_end'] == 260 + 20 * k and
+		      t['blk_matching'] == [k, k + 1] and t['noise_std'][64] == k * 100 + 128 and t['noise_std'][0] == k * 100 and
+		      t['curve_offset'] == [1, 2, 3, 4] and close(t['strength_lo'][1], 0.11 * (k + 1), 1e-6) and
+		      close(t['strength_hi'][0], 0.12 * (k + 1), 1e-6) and (t['anchor_lo'], t['anchor_hi']) == (160, 224 + k) and
+		      close(t['edge_softness'], 1.5 + 0.5 * k, 1e-6) and t['base_table'][9] == 255 - k - 9)
+	check('synthetic abf reserve', a['reserve']['centre'] == [2004, 1560] and close(a['reserve']['radial_anchor'][2], 0.4444, 1e-6))
+	expect_error('synthetic falling noise table rejected', lambda: x.parse_abf34(fake_isp_abf(noise_step=-1)))
+	expect_error('synthetic overlapping regions rejected', lambda: x.parse_abf34(fake_isp_abf(second_start=2.0)))
+	expect_error('synthetic library without the section rejected', lambda: x.parse_abf34(fake_isp()))
+	w = x.parse_awb(fake_3a())
+	check('synthetic awb points', close(w['reference']['d65'][0], 0.40, 1e-6) and close(w['reference']['h'][1], 0.21, 1e-6) and
+	      close(w['reference']['d50'][0], 0.46, 1e-6) and w['indoor_index'] == 270 and close(w['max_gains'][2], 3.99, 1e-6))
+	expect_error('synthetic awb points out of order rejected', lambda: x.parse_awb(fake_3a(swap=True)))
+	expect_error('synthetic 3A structure at the wrong place rejected', lambda: x.parse_awb(fake_isp()))
+	path = os.path.join(tmp, 'synthetic2_stock.yaml')
+	x.write_tables(path, 'synthetic2', {'common': ('a.so', '00')}, x.parse_common(fake_common()), x.parse_isp(fake_isp()), a, w)
+	y = read_sections(path)
+	check('synthetic file abf lists', y['abf']['gain_start'][5] == 21.5 and y['abf']['anchor_hi'] == [224 + k for k in range(6)] and
+	      len(y['abf']['noise_std']) == 390 and y['abf']['noise_std'][65 * 4 + 7] == 414 and y['abf']['control_gain'] == 1)
+	check('synthetic file awb lists', close(y['awb']['rg'][5], 0.94, 1e-4) and close(y['awb']['bg'][1], 0.81, 1e-4))
+	check('synthetic file without the optional sections', 'abf' not in read_sections(os.path.join(tmp, 'synthetic_stock.yaml')))
+
+
+def read_sections(path):
+	"""Independent reader of the abf and awb sections: top-level key, then "  key: [numbers]" or "  key: number"."""
+	out = {}
+	sec = None
+	text = open(path).read()
+	text = re.sub(r'\[\n((?:    .*\n)+)  \]', lambda m: '[' + m.group(1).replace('\n', ' ') + ']', text)
+	for line in text.split('\n'):
+		m = re.match(r'^(\w+):\s*$', line)
+		if m:
+			sec = out.setdefault(m.group(1), {})
+			continue
+		if line and not line.startswith(' '):
+			sec = None
+		m = re.match(r'^  (\w+): \[([-\d., e]*)\]$', line)
+		if m and sec is not None:
+			sec[m.group(1)] = [float(v) for v in m.group(2).split(',') if v.strip()]
+			continue
+		m = re.match(r'^  (\w+): (-?[\d.]+)$', line)
+		if m and sec is not None:
+			sec[m.group(1)] = float(m.group(2))
+	return out
+
+
+def abf_flat(a):
+	"""The section's numbers in the order of the reference header."""
+	v = [a['enable'], a['sbpc_enable'], a['control_enable'], a['control_gain']]
+	for key in ('hysteresis', 'sbpc_hysteresis'):
+		v += [a[key]['gain_start'], a[key]['gain_end'], a[key]['lux_start'], a[key]['lux_end']]
+	v += a['snapshot_hyst_flags']
+	for t in a['sets']:
+		v += [t['gain_start'], t['gain_end'], t['lux_start'], t['lux_end']] + t['bpc'] + t['blk_matching'] + t['distance_ker']
+		v += t['noise_std'] + t['curve_offset'] + t['strength_lo'] + t['strength_hi'] + [t['anchor_lo'], t['anchor_hi'], t['edge_softness']]
+		v += t['base_table']
+	return v + [a['reserve']['cross_channel']] + a['reserve']['radial_anchor'] + a['reserve']['centre']
+
+
+def ref_profile(a, gain):
+	"""Stock's arithmetic in floating point (abf48.c): region, blend, table values, noise-preserve words."""
+	sets = a['sets']
+	idx, ratio = 5, 0.0
+	for i in range(6):
+		idx, ratio = i, 0.0
+		if i == 5:
+			break
+		s, e = sets[i]['gain_start'], sets[i]['gain_end']
+		if s <= gain < e:
+			ratio = (gain - s) / (e - s)
+		if gain < e:
+			break
+	p, q = sets[idx], sets[min(idx + 1, 5)]
+	mix = lambda u, v: u + ratio * (v - u)
+	soft = mix(p['edge_softness'], q['edge_softness'])
+	val = []
+	for i in range(65):
+		prod = mix(p['noise_std'][i], q['noise_std'][i]) * soft
+		val.append(min(int(math.floor(8192.0 / prod + 0.5)) if prod > 0 else 8192, 511))
+	rnd = lambda f: int(math.floor(f + 0.5))
+	lo_a, hi_a = rnd(mix(p['anchor_lo'], q['anchor_lo'])), rnd(mix(p['anchor_hi'], q['anchor_hi']))
+	lo_a = min(lo_a, 1023)
+	if hi_a == lo_a:
+		hi_a += 1
+	gap = min(hi_a - lo_a, 1023)
+	words = [lo_a | gap << 16]
+	for c in (0, 1):
+		lo = min(rnd(256 * mix(p['strength_lo'][c], q['strength_lo'][c])), 256)
+		hi = min(rnd(256 * mix(p['strength_hi'][c], q['strength_hi'][c])), 256)
+		for sh in range(10, -1, -1):
+			if ((hi - lo) << sh) // gap <= 256:
+				words.append(lo | rnd(((hi - lo) << sh) / gap) << 12 | sh << 24)
+				break
+	return idx, ratio, val, words
+
+
 def test_synthetic(tmp):
 	c = x.parse_common(fake_common())
 	check('synthetic CCT trigger', c['cct_trigger'] == {'h': [2550, 2400], 'a': [3300, 2950], 'd65': [4500, 6500]})
@@ -199,18 +351,25 @@ def main():
 	ap.add_argument('--imx362-header')
 	ap.add_argument('--kernel-test')
 	ap.add_argument('--lsc-test')
+	ap.add_argument('--imx362-isp-header')
+	ap.add_argument('--abf-test')
+	ap.add_argument('--awb-test')
 	a = ap.parse_args()
 
 	test_synthetic(a.tmp)
+	test_synthetic_abf_awb(a.tmp)
 	print('  parser on a synthetic library: %d checks' % checks)
 
 	have_libs = a.vendor_lib and os.path.isdir(a.vendor_lib)
 	parsed = {}
 	if have_libs:
-		for tuning, (stem, isp) in x.A6L_CAMERAS.items():
-			names = ('libchromatix_%s_common.so' % stem, 'libchromatix_%s_%s.so' % (stem, isp))
-			parsed[tuning] = (x.parse_common(open(os.path.join(a.vendor_lib, names[0]), 'rb').read()),
-					  x.parse_isp(open(os.path.join(a.vendor_lib, names[1]), 'rb').read()), names)
+		for tuning, (stem, isp, aaa) in x.A6L_CAMERAS.items():
+			names = ('libchromatix_%s_common.so' % stem, 'libchromatix_%s_%s.so' % (stem, isp), 'libchromatix_%s_%s.so' % (stem, aaa))
+			isp_blob = open(os.path.join(a.vendor_lib, names[1]), 'rb').read()
+			isp_parsed = x.parse_isp(isp_blob)
+			isp_parsed['abf'] = x.parse_abf34(isp_blob)
+			isp_parsed['awb'] = x.parse_awb(open(os.path.join(a.vendor_lib, names[2]), 'rb').read())
+			parsed[tuning] = (x.parse_common(open(os.path.join(a.vendor_lib, names[0]), 'rb').read()), isp_parsed, names)
 
 	# values read by hand
 	if have_libs and a.hand_read and os.path.exists(a.hand_read):
@@ -219,16 +378,27 @@ def main():
 		for tuning, (c, i, names) in parsed.items():
 			by_file[names[0]] = c
 			by_file[names[1]] = i
+			by_file[names[2]] = i
 		for line in open(a.hand_read):
 			if line.startswith('#') or not line.strip():
 				continue
 			fname, what, _off, val = line.split()
 			p = by_file[fname]
 			m = re.match(r'(\w+)\.(\w+)\[(\d+)\]', what)
-			if m:
+			if m and not what.startswith(('abf.', 'awb.')):
 				got = p['mesh'][m.group(1)][m.group(2)][int(m.group(3))]
 			elif what.startswith('rolloff.'):
 				got = p['rolloff'][what.split('.')[1]]
+			elif what.startswith('abf.set'):
+				m = re.match(r'abf\.set(\d)\.(\w+)(?:\[(\d+)\])?$', what)
+				got = p['abf']['sets'][int(m.group(1)) - 1][m.group(2)]
+				got = got[int(m.group(3))] if m.group(3) else got
+			elif what.startswith('abf.'):
+				got = p['abf'][what.split('.')[1]]
+			elif what.startswith('awb.max_gains'):
+				got = p['awb']['max_gains'][0]
+			elif what.startswith('awb.'):
+				got = p['awb']['reference'][what.split('.')[1]][0 if what.endswith('.rg') else 1]
 			else:
 				continue	# version and size word: the parser refuses the file when they differ
 			check('hand-read %s %s' % (fname, what), close(got, float(val), 2e-6 * max(1.0, abs(got))), '%r vs %s' % (got, val))
@@ -253,6 +423,21 @@ def main():
 					ok = len(y['meshes'][nm][ch]) == 221 and all(close(u, v, 5.1e-5) for u, v in zip(y['meshes'][nm][ch], c['mesh'][nm][ch]))
 					check('%s file %s.%s' % (tuning, nm, ch), ok)
 					n += 221
+			s = read_sections(os.path.join(a.tables, '%s_stock.yaml' % tuning))
+			ab, aw = i['abf'], i['awb']
+			ok = s.get('abf', {}).get('control_gain') == ab['control_gain'] and len(s['abf'].get('noise_std', [])) == 390
+			for key in ('gain_start', 'gain_end', 'edge_softness', 'anchor_lo', 'anchor_hi'):
+				ok = ok and all(close(u, t[key], 5.1e-5) for u, t in zip(s['abf'][key], ab['sets']))
+			for c4 in (0, 1):
+				ok = ok and all(close(u, t['strength_lo'][c4], 5.1e-5) for u, t in zip(s['abf']['strength_lo_%d' % c4], ab['sets']))
+				ok = ok and all(close(u, t['strength_hi'][c4], 5.1e-5) for u, t in zip(s['abf']['strength_hi_%d' % c4], ab['sets']))
+			ok = ok and s['abf']['noise_std'] == [float(v) for t in ab['sets'] for v in t['noise_std']]
+			check('%s file abf section' % tuning, ok)
+			ok = all(close(s['awb']['rg'][k], aw['reference'][nm][0], 5.1e-5) and close(s['awb']['bg'][k], aw['reference'][nm][1], 5.1e-5)
+				 for k, nm in enumerate(x.AWB_NAMES))
+			check('%s file awb section' % tuning, ok)
+			n += 390 + 6 * 9 + 24
+			tables[tuning]['sections'] = s
 		print('  generated table files: %d values equal to the parser within 0.00005' % n)
 	else:
 		print('  generated table files: skipped')
@@ -281,6 +466,78 @@ def main():
 		print('  reference header cross-check (imx362): %d gains in 56 tables, worst relative difference %.1e' % (n, worst))
 	else:
 		print('  reference header cross-check: skipped')
+
+	# reference header of another sensor: the whole ABF 3.4 section
+	lib362i = os.path.join(a.vendor_lib or '', 'libchromatix_imx362_preview.so')
+	if a.imx362_isp_header and os.path.exists(a.imx362_isp_header) and os.path.exists(lib362i):
+		lines = open(a.imx362_isp_header, errors='replace').read().split('\n')
+		first = [k for k, ln in enumerate(lines) if '/* ABF34 */' in ln][0]
+		last = [k for k in range(first + 4, len(lines)) if re.match(r'   /\* [A-Z]', lines[k])][0]
+		text = re.sub(r'/\*.*?\*/', '', '\n'.join(ln for ln in lines[first:last] if not ln.strip().startswith('//')))
+		want = [float(v.rstrip('f')) for v in re.findall(r'-?\d+\.\d+f|-?\d+', text)]
+		got = abf_flat(x.parse_abf34(open(lib362i, 'rb').read()))
+		bad = [k for k, (u, v) in enumerate(zip(got, want)) if not close(u, v, 2e-6 * max(1.0, abs(v)))]
+		check('imx362 ISP library equals its reference header (ABF34)', len(want) == 640 and len(got) == 640 and not bad,
+		      '%d numbers in the header, %d parsed, first difference at %s' % (len(want), len(got), bad[:1]))
+		print('  reference header cross-check (imx362 ABF34): %d numbers, %d differ' % (len(want), len(bad)))
+	else:
+		print('  reference header cross-check (ABF34): skipped')
+
+	# the real noise profiles through both arithmetic stages, against stock's arithmetic in floating point
+	if have_libs and a.abf_test and a.kernel_test:
+		for tuning, (c, i, names) in parsed.items():
+			ab = i['abf']
+			text = ' '.join('%r %r %r %r %r %r %r %d %d' % (t['gain_start'], t['gain_end'], t['edge_softness'], t['strength_lo'][0],
+									 t['strength_lo'][1], t['strength_hi'][0], t['strength_hi'][1], t['anchor_lo'],
+									 t['anchor_hi']) for t in ab['sets'])
+			text += ' ' + ' '.join(str(v) for t in ab['sets'] for v in t['noise_std'])
+			worst, summary = 0, []
+			for gain in (1.0, 1.7, 3.2, 5.4, 9.0, 24.0, 64.0):
+				r = subprocess.run([a.abf_test, 'control', repr(gain), '100'], input=text, capture_output=True, text=True)
+				out = r.stdout.split('\n')
+				ctl = [int(v) for v in out[0].split()]
+				idx, ratio, val, words = ref_profile(ab, gain)
+				check('%s gain %g region' % (tuning, gain), int(out[1].split()[0]) == idx and close(float(out[1].split()[1]), ratio, 1e-5))
+				k = subprocess.run([a.kernel_test, 'nplut'], input=' '.join(str(v) for v in ctl), capture_output=True, text=True)
+				kl = k.stdout.split('\n')
+				lut = [int(v) for v in kl[0].split()]
+				d = max(abs((w & 511) - val[j]) for j, w in enumerate(lut))
+				worst = max(worst, d)
+				check('%s gain %g table within 1 of stock arithmetic' % (tuning, gain), len(lut) == 64 and d <= 1, 'worst %d' % d)
+				check('%s gain %g deltas consistent' % (tuning, gain), all((lut[j] >> 9) == abs((lut[j + 1] & 511) - (lut[j] & 511)) for j in range(63)))
+				check('%s gain %g noise-preserve words' % (tuning, gain), [int(v) for v in kl[1].split()] == words, '%s vs %s' % (kl[1], words))
+				summary.append('%g: region %d+%.2f keep %d/256' % (gain, idx + 1, ratio, words[1] & 511))
+			print('  %s noise profiles: worst table difference to stock arithmetic %d; %s' % (tuning, worst, '; '.join(summary)))
+	else:
+		print('  real noise profiles through the arithmetic: skipped')
+
+	# the real reference points through the hold: every illuminant of the line passes, a green cast is pulled back
+	if have_libs and a.awb_test:
+		casts = []
+		for tuning, (c, i, names) in parsed.items():
+			ref = i['awb']['reference']
+			line = ['d75', 'd65', 'd50', 'cw', 'tl84', 'a', 'h']
+			gains = [(1.0 / ref[nm][0], 1.0 / ref[nm][1]) for nm in line]
+			gains.append((gains[1][0] * 1.4, gains[1][1] * 1.4))	# D65 scene with 40 % too little green measured
+			text = ' '.join('%r' % ref[nm][0] for nm in x.AWB_NAMES) + ' ' + ' '.join('%r' % ref[nm][1] for nm in x.AWB_NAMES)
+			text += ' ' + ' '.join('%r %r' % g for g in gains)
+			tol = math.log(1.15)
+			r = subprocess.run([a.awb_test, 'hold', repr(tol)], input=text, capture_output=True, text=True)
+			out = [ln.split() for ln in r.stdout.strip().split('\n')]
+			check('%s reference line accepted' % tuning, out[0] == ['1'])
+			for nm, g, o in zip(line, gains, out[1:8]):
+				check('%s %s passes' % (tuning, nm), o[3] == '0' and float(o[2]) < 1e-4 and close(float(o[0]), g[0], 1e-4 * g[0]))
+			o = out[8]
+			# the pulled-back estimate fed in again with a slightly wider tolerance: it sits at the tolerance
+			r2 = subprocess.run([a.awb_test, 'hold', repr(tol * 1.002)], input=text.rsplit(' ', 2)[0] + ' %s %s' % (o[0], o[1]),
+					    capture_output=True, text=True)
+			o2 = r2.stdout.strip().split('\n')[-1].split()
+			check('%s cast pulled back to the tolerance' % tuning, o[3] == '1' and float(o[2]) > 0.4 and o2[3] == '0' and
+			      close(float(o2[2]), tol, 1e-3), '%s then %s' % (o, o2))
+			casts.append('%s %.2f -> %.3f' % (tuning, float(o[2]), float(o2[2])))
+		print('  real reference points through the hold: 7 illuminants pass untouched; D65 measured with 40 %% too little green, distance from the line: %s' % '; '.join(casts))
+	else:
+		print('  real reference points through the hold: skipped')
 
 	# the real meshes through both arithmetic stages
 	if tables and a.kernel_test and a.lsc_test:

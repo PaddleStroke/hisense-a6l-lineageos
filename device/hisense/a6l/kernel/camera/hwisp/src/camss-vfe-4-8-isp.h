@@ -30,10 +30,28 @@ struct v4l2_subdev;
 #define A6L_CID_ISP_CAPS		(A6L_CID_ISP_BASE + 6)
 #define A6L_ISP_CAP_ABF_STRENGTH	0x1	/* ISP Noise Filter = wanted strength, table and blend follow it live */
 #define A6L_ISP_CAP_LSC			0x2	/* ISP Lens Shading Mesh is implemented */
-#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC)
+#define A6L_ISP_CAP_NOISE_PROFILE	0x4	/* ISP Noise Profile is implemented */
+#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC | A6L_ISP_CAP_NOISE_PROFILE)
 /* patch 0006: u16[4 x 221] = R, Gr, Gb, B meshes of 17 x 13 gains, Q12 (4096 = 1.0 .. 32767) */
 #define A6L_CID_ISP_LSC_MESH		(A6L_CID_ISP_BASE + 7)
 #define A6L_ISP_LSC_MESH_ENTRIES	884
+/*
+ * Patch 0007: ABF noise profile, u16[72]: what stock's abf48 holds after interpolating its tuning for the current
+ * gain. [0..64] noise std x edge softness per intensity bin, Q5; then the noise-preserve weights (9uQ8, 256 = keep
+ * all the noise) below (lo) and above (hi) the anchors, the two anchors, and a valid flag (0 = no profile: the
+ * table is built from the ISP Noise Filter strength and the reference profile, as before).
+ */
+#define A6L_CID_ISP_NOISE_PROFILE	(A6L_CID_ISP_BASE + 8)
+#define A6L_ISP_NP_STD			0
+#define A6L_ISP_NP_STD_ENTRIES		65
+#define A6L_ISP_NP_LO_GRGB		65
+#define A6L_ISP_NP_LO_RB		66
+#define A6L_ISP_NP_HI_GRGB		67
+#define A6L_ISP_NP_HI_RB		68
+#define A6L_ISP_NP_ANCHOR_LO		69
+#define A6L_ISP_NP_ANCHOR_HI		70
+#define A6L_ISP_NP_VALID		71
+#define A6L_ISP_NP_ENTRIES		72
 
 #define A6L_ISP_LUT_ENTRIES		512
 #define A6L_ISP_ABF_LUT_ENTRIES		64
@@ -68,6 +86,11 @@ struct vfe48_isp {
 	u32 abf_cfg;		/* ABF_CFG (0x5E8) as programmed, without the bank bit */
 	/* Patch 0005 */
 	unsigned long abf_bank_jiffies;	/* when the ABF bank was last loaded (guard time before the next switch) */
+	/* Patch 0007 */
+	u16 np[A6L_ISP_NP_ENTRIES];	/* noise profile control */
+	bool np_dirty;			/* profile changed since the table was loaded */
+	bool np_lut;			/* the loaded table was built from a profile */
+	u32 np_prsv[3];			/* noise-preserve words of the profile the loaded table was built from */
 	struct delayed_work bank_work;
 
 	/* patch 0006: lens shading (mesh rolloff) */

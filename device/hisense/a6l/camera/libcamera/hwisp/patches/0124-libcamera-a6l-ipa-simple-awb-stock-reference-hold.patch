@@ -1,0 +1,258 @@
+--- a/src/ipa/simple/algorithms/a6l_awb_locus.h
++++ b/src/ipa/simple/algorithms/a6l_awb_locus.h
+@@ -0,0 +1,121 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L 0124: white balance held to the stock tuning's reference points (simple IPA, Awb).
++ *
++ * The stock tuning lists, per camera, the sensor's R/G and B/G for a grey surface under twelve illuminants
++ * (<tuning>_stock.yaml, section "awb", written by hwisp/tools/extract_stock_tuning.py). Seven of them make the
++ * line of real light sources from cold to warm: D75, D65, D50, cool white, TL84, A, Horizon. The grey-world
++ * estimate of the IPA is a point in the same plane (R/G = 1 / red gain, B/G = 1 / blue gain). A scene that is not
++ * grey on average (grass, wood, a wall, skin) pushes that point away from the line; real light does not. So the
++ * estimate may be at most "tolerance" away from the line (natural-log units, about a relative gain error): a
++ * point farther out is pulled back to that distance, towards its nearest point of the line. Points inside are
++ * untouched, so ordinary scenes keep the grey-world result exactly.
++ *
++ * Arithmetic only (no libcamera types): hwisp/tests/test_awb_locus.cpp runs it on the build host.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace a6l_awb {
++
++constexpr unsigned int kStockPoints = 12;
++constexpr unsigned int kLocusPoints = 7;
++/* places of D75, D65, D50, cool white, TL84, A, Horizon in the stock order (D65, D75, A, TL84, CW, H, D50, ...) */
++constexpr std::array<unsigned int, kLocusPoints> kLocusOrder = { 1, 0, 6, 4, 3, 2, 5 };
++
++struct Locus {
++	bool valid = false;
++	std::array<float, kLocusPoints> x{};	/* ln(R/G), rising */
++	std::array<float, kLocusPoints> y{};	/* ln(B/G) */
++};
++
++inline Locus makeLocus(const std::vector<double> &rg, const std::vector<double> &bg)
++{
++	Locus l;
++
++	if (rg.size() != kStockPoints || bg.size() != kStockPoints)
++		return l;
++	std::array<std::pair<float, float>, kLocusPoints> p;
++	for (unsigned int i = 0; i < kLocusPoints; i++) {
++		const double r = rg[kLocusOrder[i]], b = bg[kLocusOrder[i]];
++		if (!(r > 0.05 && r < 4.0 && b > 0.05 && b < 4.0))
++			return l;
++		p[i] = { static_cast<float>(std::log(r)), static_cast<float>(std::log(b)) };
++	}
++	std::sort(p.begin(), p.end());
++	for (unsigned int i = 0; i < kLocusPoints; i++) {
++		l.x[i] = p[i].first;
++		l.y[i] = p[i].second;
++	}
++	/* cold to warm: R/G must rise from end to end and B/G must fall */
++	l.valid = l.x[kLocusPoints - 1] > l.x[0] + 0.1f && l.y[kLocusPoints - 1] < l.y[0] - 0.1f;
++	return l;
++}
++
++struct Hold {
++	float r = 1.0f;		/* red gain */
++	float b = 1.0f;		/* blue gain */
++	float distance = 0.0f;	/* of the estimate from the line, ln units */
++	bool held = false;
++};
++
++inline Hold hold(const Locus &l, float gainR, float gainB, float tolerance)
++{
++	Hold h;
++
++	h.r = gainR;
++	h.b = gainB;
++	if (!l.valid || !(gainR > 0.0f) || !(gainB > 0.0f) || !(tolerance > 0.0f))
++		return h;
++
++	const float ex = -std::log(gainR), ey = -std::log(gainB);
++	float best = -1.0f, qx = 0.0f, qy = 0.0f;
++	for (unsigned int i = 0; i + 1 < kLocusPoints; i++) {
++		const float dx = l.x[i + 1] - l.x[i], dy = l.y[i + 1] - l.y[i];
++		const float len2 = dx * dx + dy * dy;
++		float t = len2 > 0.0f ? ((ex - l.x[i]) * dx + (ey - l.y[i]) * dy) / len2 : 0.0f;
++		t = std::clamp(t, 0.0f, 1.0f);
++		const float px = l.x[i] + t * dx, py = l.y[i] + t * dy;
++		const float d = std::hypot(ex - px, ey - py);
++		if (best < 0.0f || d < best) {
++			best = d;
++			qx = px;
++			qy = py;
++		}
++	}
++	h.distance = best;
++	if (best <= tolerance)
++		return h;
++	const float k = tolerance / best;
++	h.r = std::exp(-(qx + (ex - qx) * k));
++	h.b = std::exp(-(qy + (ey - qy) * k));
++	h.held = true;
++	return h;
++}
++
++/* <tuning>_hwisp.yaml or <tuning>.yaml -> <tuning>_stock.yaml (the name DebayerHwIsp uses) */
++inline std::string stockFile(const std::string &tuningFile)
++{
++	for (const char *suffix : { "_hwisp.yaml", ".yaml" }) {
++		const std::string s = suffix;
++		if (tuningFile.size() > s.size() && tuningFile.compare(tuningFile.size() - s.size(), s.size(), s) == 0)
++			return tuningFile.substr(0, tuningFile.size() - s.size()) + "_stock.yaml";
++	}
++	return std::string();
++}
++
++/* The IPA module's tuning file, noted by soft_simple.cpp before the algorithms are created */
++inline std::string &tuningFile()
++{
++	static std::string path;
++	return path;
++}
++
++} /* namespace a6l_awb */
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -12,11 +12,15 @@
+ #include <numeric>
+ #include <vector>
+ #include <stdint.h>
++#include <stdlib.h>
+ 
++#include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
+ 
++#include "libcamera/internal/yaml_parser.h"
++
+ #include "libipa/colours.h"
+ #include "simple/ipa_context.h"
+ 
+@@ -55,6 +59,29 @@
+ 	filter_.deadband = std::clamp(tuningData["deadband"].get<float>().value_or(0.015f), 0.0f, 0.2f);
+ 	filter_.maxStep = std::clamp(tuningData["maxStep"].get<float>().value_or(0.3f), 0.02f, 2.0f);
+ 	restoreYaml_ = tuningData["restore"].get<bool>().value_or(true);
++
++	/*
++	 * A6L 0124: the stock tuning's white balance reference points. They are the device maker's data and not in
++	 * the tuning file: hwisp/tools/extract_stock_tuning.py writes them to <tuning>_stock.yaml beside it.
++	 * Without that file the estimate is not held (the behaviour before 0124).
++	 */
++	locus_ = a6l_awb::Locus();
++	std::string stock = a6l_awb::stockFile(a6l_awb::tuningFile());
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_STOCK"); env && env[0])
++		stock = env;
++	File stockFile(stock);
++	if (!stock.empty() && stockFile.open(File::OpenModeFlag::ReadOnly)) {
++		std::unique_ptr<ValueNode> stockData = YamlParser::parse(stockFile);
++		if (stockData && stockData->contains("awb")) {
++			const auto rg = (*stockData)["awb"]["rg"].get<std::vector<float>>();
++			const auto bg = (*stockData)["awb"]["bg"].get<std::vector<float>>();
++			if (rg && bg)
++				locus_ = a6l_awb::makeLocus(std::vector<double>(rg->begin(), rg->end()),
++							    std::vector<double>(bg->begin(), bg->end()));
++		}
++	}
++	LOG(IPASoftAwb, Info) << "A6L_AWB: 0124 stock reference points "
++			      << (locus_.valid ? "read from '" : "not available ('") << stock << "')";
+ 	LOG(IPASoftAwb, Info) << "Grey-world strength " << strength_
+ 			      << " reference R/B " << referenceR_ << "/" << referenceB_;
+ 	return 0;
+@@ -71,6 +98,15 @@
+ 	filter_.speed = speed >= 0 ? std::clamp(speed / 100.0f, 0.05f, 1.0f) : speedYaml_;
+ 	restore_ = a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AWBRESTORE", "persist.vendor.a6l.hwisp.awbrestore",
+ 				   restoreYaml_ ? 1 : 0) != 0;
++	/* A6L 0124: tolerance in percent around the line of stock's reference points; 0 = no hold */
++	const int locus = std::clamp(a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AWBLOCUS", "persist.vendor.a6l.hwisp.awblocus",
++						     15), 0, 200);
++	locusTol_ = locus_.valid && locus > 0 ? std::log1p(locus / 100.0f) : 0.0f;
++	held_ = 0;
++	LOG(IPASoftAwb, Info) << "A6L_AWB: 0124 hold to the stock reference points "
++			      << (locusTol_ > 0.0f ? "on, tolerance " + std::to_string(locus) + " %"
++						   : locus_.valid ? std::string("off (switch)")
++								  : std::string("off (no stock tables)"));
+ 	haveEstimate_ = false;
+ 	startupSkipped_ = false;
+ 	logs_ = 0;
+@@ -160,6 +196,17 @@
+ 		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
+ 	} };
+ 
++	/*
++	 * A6L 0124: a grey-world estimate farther from the line of stock's reference points than the tolerance is
++	 * pulled back to that distance (a6l_awb_locus.h). Inside the tolerance nothing changes.
++	 */
++	const a6l_awb::Hold locusHold = a6l_awb::hold(locus_, est.r(), est.b(), locusTol_);
++	if (locusHold.held) {
++		est.r() = std::clamp(locusHold.r, 0.25f, 4.0f);
++		est.b() = std::clamp(locusHold.b, 0.25f, 4.0f);
++		held_++;
++	}
++
+ 	/* A6L (0033): blend towards the reference gains in the log domain. */
+ 	if (strength_ < 1.0f) {
+ 		est.r() = std::pow(referenceR_, 1.0f - strength_) * std::pow(est.r(), strength_);
+@@ -198,7 +245,9 @@
+ 		logs_++;
+ 		LOG(IPASoftAwb, Info) << "A6L_AWB frame " << frame << " estimate " << est.r() << "/" << est.b()
+ 				      << " gains " << gains.r() << "/" << gains.b() << " "
+-				      << context.activeState.awb.temperatureK << " K (" << how
++				      << context.activeState.awb.temperatureK << " K, reference line distance "
++				      << locusHold.distance << (locusHold.held ? " HELD" : "") << " (" << held_ << " held) ("
++				      << how
+ 				      << (timed ? "" : ", core without 0113") << ")";
+ 	}
+ 
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -10,6 +10,7 @@
+ #include "libcamera/internal/vector.h"
+ 
+ #include "a6l_aeawb.h"
++#include "a6l_awb_locus.h"
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -52,6 +53,10 @@
+ 	unsigned int lastCt_ = 0;
+ 	unsigned int logs_ = 0;
+ 	unsigned int updates_ = 0;
++	/* A6L 0124: hold to the stock tuning's reference points (a6l_awb_locus.h) */
++	a6l_awb::Locus locus_;
++	float locusTol_ = 0.0f;
++	unsigned int held_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -28,6 +28,7 @@
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ #include "libcamera/internal/yaml_parser.h"
+ 
++#include "algorithms/a6l_awb_locus.h"
+ #include "algorithms/adjust.h"
+ #include "libipa/camera_sensor_helper.h"
+ 
+@@ -146,6 +147,9 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/* A6L 0124: Awb::init() reads the stock tables that lie beside the tuning file */
++	a6l_awb::tuningFile() = settings.configurationFile;
++
+ 	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+ 	if (ret)
+ 		return ret;
