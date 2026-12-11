@@ -109,7 +109,7 @@
 #     evaluations in a row (the guard not suspending the input, no unplug pending), it is said once per episode with
 #     the input voltage (hvdcp_status), and the evaluations come every MM_TICKS ticks until then.
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
-PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}
+PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}; ND_GRACE=${ND_GRACE:-4}      # N1: evaluations (about a minute) a missing gauge keeps the last decision
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
 case "$PERIOD" in *[!0-9]*) TICK=${TICK:-$PERIOD};; *) TICK=${TICK:-1};; esac
 case "$PERIOD$TICK" in *[!0-9]*) TICKS=${TICKS:-1};; *) TICKS=${TICKS:-$((PERIOD / TICK))};; esac
@@ -125,7 +125,7 @@ log() { [ -e $HVP/guard_log ] && ( echo "$*" > $HVP/guard_log ) 2>/dev/null && r
 rd() { cat "$1" 2>/dev/null; }
 # write in a subshell: a failed redirection must not abort the daemon; the exit status reports the write result
 wr() { [ -e "$1" ] && ( echo "$2" > "$1" ) 2>/dev/null; }
-state=""; zone=""; want=0; applied=""; serr=0; ierr=0; last=""; whold=0; icl=""; seen=""
+state=""; zone=""; want=0; applied=""; serr=0; ierr=0; last=""; whold=0; icl=""; seen=""; nd=0; ndmode=""
 pu=""; pu_off=0; rr=0; hvlast=""; gb_prev=0
 # Q1-Q5 helpers. Properties are read at every evaluation (setprop takes effect without a restart); env overrides (tests).
 prop() { getprop "$1" 2>/dev/null; }
@@ -299,10 +299,27 @@ apply_icl() {
 while :; do
     t=$(rd $BAT/temp); vb=$(rd $BAT/voltage_now); on=$(rd $CHG/online)
     case "$t$vb" in *[!0-9-]*) t="";; esac          # non-numeric telemetry = no data
-    if [ -z "$t" ] || [ -z "$vb" ] || [ ! -e $CHG/current_max ]; then
-        [ "$state" != nodata ] && log "no battery/charger data (fg or qcom_smbx not bound): suspending input as a precaution"
-        state=nodata; want=1; icl=""; hv_set 0 nodata; apply_susp 1      # P2: zone + warm hold kept for the next valid sample
+    if [ ! -e $CHG/current_max ]; then
+        # N1: no charger node (qcom_smbx not bound): nothing can be written; the PMIC keeps what it was programmed with
+        [ "$ndmode" != nocharger ] && log "no charger node (qcom_smbx not bound): nothing to control"
+        ndmode=nocharger; state=nodata; icl=""
+    elif [ -z "$t" ] || [ -z "$vb" ]; then
+        # N1 (11 Dec 2026): the fuel gauge is unreadable. Until rel4 the guard suspended the input here, which leaves a
+        # phone with a broken gauge driver unable to charge at all. The charger chip keeps its own limits whatever
+        # Linux can read (qcom_smbx jeita_hard: no charging outside 0/55 C; jeita_soft: reduced current when cool/warm;
+        # float 4.40 V), as on stock. So: back to 5 V at once (the 9 V limits need the temperature), keep the last
+        # decision for ND_GRACE evaluations (P2: a glitch does not undo a hot/cold/warm hold), then charge at 5 V with
+        # the source's input limit. P2: zone + warm hold are kept for the next valid sample.
+        nd=$((nd + 1)); hv_set 0 nodata
+        if [ -n "$zone" ] && [ $nd -le $ND_GRACE ]; then
+            [ "$ndmode" != hold ] && log "no battery data (fuel gauge unreadable): 5 V, last decision kept for $ND_GRACE checks"
+            ndmode=hold; state=nodata; icl=""
+        else
+            [ "$ndmode" != charge ] && log "no battery data (fuel gauge unreadable): charging at 5 V on the charger chip's own limits (0/55 C)"
+            ndmode=charge; state=nodata; want=0; icl=$(source_icl); apply_icl $icl; apply_susp 0
+        fi
     else
+        nd=0; ndmode=""
         prev=$zone
         # temperature zone with hysteresis around the suspend zones
         if [ "$t" -lt $COLD ] || { [ "$prev" = cold ] && [ "$t" -lt $((COLD + HYST)) ]; }; then state=cold

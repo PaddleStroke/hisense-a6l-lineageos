@@ -142,9 +142,9 @@ echo "[Unknown] SDP CDP DCP" > $G/c/usb_type
 exp "guard Unknown cool" "$(st 50 4000000)" 500000/1
 exp "guard Unknown warm" "$(st 460 4000000)" 500000/1
 exp "guard Unknown normal" "$(st 300 4000000)" 500000/1
-rm $G/b/temp; sleep 0.5; exp "guard no data suspends" "$(cat $G/c/status)" 0
+rm $G/b/temp; sleep 0.5; exp "N1 guard no data keeps charging (was: suspends)" "$(cat $G/c/status)" 1
 echo 250 > $G/b/temp; sleep 0.5; exp "guard data back resumes" "$(cat $G/c/status)" 1
-echo abc > $G/b/temp; sleep 0.5; exp "guard invalid telemetry suspends" "$(cat $G/c/status)" 0
+echo abc > $G/b/temp; sleep 0.5; exp "N1 guard invalid telemetry keeps charging" "$(cat $G/c/status)" 1
 kill $GP 2>/dev/null; wait 2>/dev/null
 # ---- guard r5 F2: desired vs applied suspend state, fault injection
 echo "Unknown SDP CDP [DCP]" > $G/c/usb_type
@@ -191,7 +191,7 @@ echo 400000 > $G/c/current_max; sleep 0.6
 exp "P1 AICL below the request: no rewrite loop (readback lower kept)" "$(cat $G/c/current_max)" 400000
 kill $GP 2>/dev/null; wait 2>/dev/null
 echo 560 > $G/b/temp; echo 4000000 > $G/b/voltage_now; echo 1 > $G/c/status; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type
-BAT=$G/b CHG=$G/c PERIOD=0.1 dash $P/rom/a6l-chg-guard.sh > $W/g4.log 2>&1 & GP=$!
+BAT=$G/b CHG=$G/c PERIOD=0.1 ND_GRACE=30 dash $P/rom/a6l-chg-guard.sh > $W/g4.log 2>&1 & GP=$!
 sleep 0.5; exp "P2 hot suspended" "$(cat $G/c/status)" 0
 rm $G/b/temp; sleep 0.4; echo 540 > $G/b/temp; sleep 0.5
 exp "P2 hot hysteresis survives a telemetry glitch (54.0 C stays suspended)" "$(cat $G/c/status)" 0
@@ -199,6 +199,21 @@ echo 520 > $G/b/temp; sleep 0.5; exp "P2 below 53 C -> warm, resumes" "$(cat $G/
 echo 4120000 > $G/b/voltage_now; sleep 0.4; echo 4070000 > $G/b/voltage_now; rm $G/b/temp; sleep 0.4; echo 460 > $G/b/temp; sleep 0.5
 exp "P2 warm-voltage hold survives a telemetry glitch" "$(cat $G/c/status)" 0
 kill $GP 2>/dev/null; wait 2>/dev/null
+# ---- N1 (11 Dec 2026): a gauge that stays unreadable must not stop charging for good
+echo 560 > $G/b/temp; echo 4000000 > $G/b/voltage_now; echo 1 > $G/c/status; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo 100000 > $G/c/current_max
+BAT=$G/b CHG=$G/c PERIOD=0.2 ND_GRACE=3 dash $P/rom/a6l-chg-guard.sh > $W/g4n.log 2>&1 & GP=$!
+sleep 0.6; exp "N1 hot: suspended" "$(cat $G/c/status)" 0
+rm $G/b/temp; sleep 0.3; exp "N1 gauge gone, within the grace: the hot suspend is kept" "$(cat $G/c/status)" 0
+sleep 1.6; exp "N1 gauge still gone after the grace: charging again at the source limit" "$(cat $G/c/status)/$(cat $G/c/current_max)" 1/2000000
+exp "N1 both steps logged once" "$(grep -c 'last decision kept' $W/g4n.log)/$(grep -c "charging at 5 V on the charger chip" $W/g4n.log)" 1/1
+echo 560 > $G/b/temp; sleep 0.6; exp "N1 gauge back and still 56 C: suspended again" "$(cat $G/c/status)" 0
+echo 300 > $G/b/temp; sleep 0.6; exp "N1 gauge back at 30 C: normal" "$(cat $G/c/status)/$(cat $G/c/current_max)" 1/2000000
+kill $GP 2>/dev/null; wait 2>/dev/null
+# never any valid sample since the start: straight to charging, no grace
+rm -f $G/b/temp; echo 0 > $G/c/status; echo 100000 > $G/c/current_max
+BAT=$G/b CHG=$G/c PERIOD=0.2 dash $P/rom/a6l-chg-guard.sh > $W/g4m.log 2>&1 & GP=$!
+sleep 0.7; exp "N1 no gauge from the start: input resumed at the source limit" "$(cat $G/c/status)/$(cat $G/c/current_max)" 1/2000000
+kill $GP 2>/dev/null; wait 2>/dev/null; echo 250 > $G/b/temp
 # ---- fastcharge-rom (29 Sep 2026): guard Q1-Q5 = 9 V awareness (hvdcp_enable), driver-owned ramp ICL, USB pull-up, rerun, monitor
 H2=$W/hv; U2=$W/udc; mkdir -p $H2 $U2/a800000.usb
 echo 1 > $H2/hvdcp_enable; echo "state=active qc=3 pulses=20 target_uV=9000000 usbin_uV=9060000" > $H2/hvdcp_status; : > $H2/hvdcp_rerun
@@ -229,7 +244,7 @@ echo "state=active qc=2" > $H2/hvdcp_status
 exp "Q1 hot 56C: 5 V + suspended" "$(qs 560 3900000)" 0/700000/0
 exp "Q2 back to 25C: QC on" "$(qs 250 3900000)" 1/2000000/1
 echo "state=active qc=2" > $H2/hvdcp_status; rm $G/b/temp; sleep 1.2
-exp "Q1 no telemetry: 5 V + suspended" "$(cat $H2/hvdcp_enable)/$(cat $G/c/status)" 0/0
+exp "Q1/N1 no telemetry: back to 5 V, still charging" "$(cat $H2/hvdcp_enable)/$(cat $G/c/status)" 0/1
 exp "Q2 telemetry back: QC on" "$(qs 250 3900000)" 1/2000000/1
 kill $GP 2>/dev/null; wait $GP 2>/dev/null
 QC=0 QG > $W/q0.log 2>&1 & GP=$!
