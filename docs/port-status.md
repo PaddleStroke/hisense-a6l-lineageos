@@ -2109,6 +2109,26 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
         owner keeps), `out-user` 133G, prebuilts 61G, .repo 32G, kernel 27G, release-build 16G. A6L on C:
         outside WSL: 39.8 GiB. The sign phase's 40 GiB "possible growth" has measured zero in six runs;
         the check could subtract the slack the file already holds (not changed: owner's yes needed).
+      - **rel4 FLASHED on the spare, 11 Dec 12:09-12:24 (t112), boots.** Owner's yes "Yes, flash rel4" (kit +
+        the 4 KiB bootloader-message repair). The flash script stopped three times at the repair step, each
+        time before any write, and was corrected and resumed from the diagnostic recovery:
+        1. the diagnostic recovery has no eMMC until `sdhci-msm.ko` is loaded (the kit tool loads it itself,
+           later): the step now loads it first, wants exactly one partition named misc at the layout's start
+           and size (17104896, 2048 sectors), and keeps its stderr (`sim-bcb-find.sh`, 5 checks, bash + dash).
+           This is also why the read at the rel3 flash printed nothing;
+        2. `/tmp` is mounted `nodev` there: a block node made in `/tmp` cannot be opened (read returned
+           nothing, `e3b0c442`); the node is now made in `/dev` (`t112-recovery-node-look.sh`);
+        3. no `/dev/zero` there: the block came out 19 bytes long and the script's size and hash check
+           refused it; it is now padded with `truncate` (`t112-recovery-zero-look.sh`: 4096 bytes, `8ac9baa0`).
+        Fourth run: misc held exactly `boot-recovery` alone (`8698abf4`, as predicted on 10 Dec), rewritten to
+        `bootonce-bootloader`, read back `8ac9baa0`; kit tool: predecessor verified, boot and dtbo skipped,
+        vendor `508aac62` and system written and read back, invariant regions unchanged, worker exit 0.
+        Restart 12:23:53, adb on USB 12:24:08 (15 s), boot complete after 74 s. rel4 (`ro.build.date.utc`
+        1796936555), user/release-keys, Enforcing, 52 denials at boot (same sources as rel3), 0 fatal, battery
+        98 %. Switch `check` on rel4: slot = diag `8ecb8e9e`, Lineage image would give `6f2a7192` = the
+        release's record. Laptop capture loop running. Stay-awake still 15 (owner's call).
+        Lesson for scripts that run in the diagnostic recovery: no eMMC before the module, no `/dev/zero`,
+        no device nodes in `/tmp`; never hide stderr there.
       - **Reviews started 11 Dec 12:10 at the owner's request** (four read-only agents; reports to
         `docs/review-20261211/`: `sleep-drain.md`, `camera-isp.md` (picture quality against stock first),
         `eink.md` (speed and clarity), `general.md`).
