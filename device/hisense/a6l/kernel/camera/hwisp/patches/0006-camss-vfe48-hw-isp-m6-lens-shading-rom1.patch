@@ -1,0 +1,556 @@
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-lsc.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-lsc.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-lsc.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-lsc.h
+@@ -0,0 +1,227 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * A6L VFE 4.8 lens shading correction (mesh rolloff block, register 0x6BC): the arithmetic only. Integer, no
++ * kernel services, so that tests/test_isp.c runs the same code on the build host.
++ *
++ * Checked against the Qualcomm camera stack for this VFE (mm-camera2 media-controller/modules/isp2):
++ *   hw/rolloff/mesh_rolloff44/mesh_rolloff44.c
++ *     809-861  mesh_rolloff44_calc_grid_config(): block / subgrid sizes for a CAMIF frame   -> isp48_lsc_grid()
++ *     878-927  mesh_rolloff_calc_config(): the grid fields of the config words              -> isp48_lsc_cfg()
++ *     48-97, 124-232  extend by one block, resample the tuning mesh onto the hardware grid
++ *              (Catmull-Rom inside, bilinear on the border, clamp 1.0 .. 7.9)               -> isp48_lsc_resample()
++ *     698-751  mesh_rolloff44_prepare_hw_table(): Q10, 13 bit, R | Gr << 13 and B | Gb << 13 -> isp48_lsc_pack()
++ *   hw/rolloff/mesh_rolloff44/include47/mesh_rolloff_reg.h
++ *     13-14    0x6BC, 11 words; 57-124 the bit fields (MESH_RollOff_v4_ConfigParams)
++ *   hw/rolloff/mesh_rolloff44/mesh_rolloff44.h
++ *     30-31    CLAMP_DATA 1024 .. 8191; 53-57 grid limits (16 x 12 blocks, at least 8 x 6)
++ *
++ * The tuning mesh is the stock one: 17 x 13 gains per colour channel over the full sensor area, row-major. Here it
++ * is Q12 (4096 = 1.0). Assumption of this port: the CAMIF frame shows the full sensor area (all A6L sensor modes in
++ * use are full-area, binned or not), so the mesh is mapped onto the frame with no crop offset (the stock code's
++ * offset_x = offset_y = 0, full size = frame size x scale factor).
++ */
++#ifndef QC_MSM_CAMSS_VFE_4_8_ISP_LSC_H
++#define QC_MSM_CAMSS_VFE_4_8_ISP_LSC_H
++
++#include "camss-vfe-4-8-isp.h"		/* struct isp48_lsc_grid */
++
++#define ISP48_LSC_MESH_W	17
++#define ISP48_LSC_MESH_H	13
++#define ISP48_LSC_POINTS	(ISP48_LSC_MESH_W * ISP48_LSC_MESH_H)	/* 221 */
++#define ISP48_LSC_CHANNELS	4					/* R, Gr, Gb, B */
++#define ISP48_LSC_UNITY		4096					/* Q12 */
++#define ISP48_LSC_MAX		32767					/* 7.9998 */
++#define ISP48_LSC_CFG_WORDS	11
++#define ISP48_LSC_EXT_W		(ISP48_LSC_MESH_W + 2)
++#define ISP48_LSC_EXT_H		(ISP48_LSC_MESH_H + 2)
++#define ISP48_LSC_HW_MIN	1024					/* Q10 1.0 */
++#define ISP48_LSC_HW_MAX	8090					/* Q10 7.9 */
++
++/* Grid for a CAMIF frame of camif_w x camif_h Bayer pixels. False: frame too small for the block */
++static inline bool isp48_lsc_grid(u32 camif_w, u32 camif_h, struct isp48_lsc_grid *g)
++{
++	int w = camif_w >> 1, h = camif_h >> 1;
++	int level = 4, nx = 16, ny = 12;
++	int sgh, sgv, gh, gv, dh, dv;
++
++	if (w < 36 || h < 36 || w > 8192 || h > 8192)
++		return false;
++	do {
++		if (level == 0 && nx <= 8 && ny <= 6)
++			return false;
++		if (level > 0) {
++			level--;
++		} else if (nx > 8 && ny > 6) {
++			nx -= 4;
++			ny -= 3;
++			level = 3;
++		}
++		sgh = (w + nx - 1) / nx;
++		sgh = (sgh + (1 << level) - 1) >> level;
++		gh = sgh << level;
++		dh = gh * nx - w;
++		sgv = (h + ny - 1) / ny;
++		sgv = (sgv + (1 << level) - 1) >> level;
++		gv = sgv << level;
++		dv = gv * ny - h;
++	} while (sgh < 9 || sgv < 9 || dh >= gh || dv >= gv || gh - (dh + 1) / 2 < 18 || gv - (dv + 1) / 2 < 9 ||
++		 sgh - (((dh + 1) / 2) % sgh) < 9);
++
++	/* the register fields: block 11 / 10 bit, subgrid 11 / 10 bit */
++	if (gh > 2048 || gv > 1024)
++		return false;
++	g->level = level;
++	g->sgh = sgh;
++	g->sgv = sgv;
++	g->dh = (dh + 1) >> 1;
++	g->dv = (dv + 1) >> 1;
++	g->nx = nx;
++	g->ny = ny;
++	return true;
++}
++
++/* The 11 words at 0x6BC. bank = the table bank the block reads. The right-half (dual VFE) words stay 0 */
++static inline void isp48_lsc_cfg(const struct isp48_lsc_grid *g, u32 bank, u32 *w)
++{
++	u32 scale = 1U << g->level;
++	u32 xdelta = (1U << 20) / g->sgh;		/* X_DELTA_Q_LEN 20 */
++	u32 ydelta = (1U << 20) / g->sgv;
++	u32 px = g->dh % g->sgh, py = g->dv % g->sgv;
++
++	/* pixelOffset [11:0] = 0, pcaLutBankSel [16], num_meshgain_h [23:18], num_meshgain_v [29:24] */
++	w[0] = (bank ? 1U << 16 : 0) | ((g->nx - 1) & 0x3f) << 18 | ((g->ny - 1) & 0x3f) << 24;
++	/* blockWidth [10:0], blockHeight [25:16] */
++	w[1] = ((g->sgh * scale - 1) & 0x7ff) | ((g->sgv * scale - 1) & 0x3ff) << 16;
++	/* subGridHeight [9:0], subGridYDelta [28:12], interpFactor [31:30] */
++	w[2] = ((g->sgv - 1) & 0x3ff) | (ydelta & 0x1ffff) << 12 | (g->level & 3) << 30;
++	/* subGridWidth [10:0], subGridXDelta [28:12] */
++	w[3] = ((g->sgh - 1) & 0x7ff) | (xdelta & 0x1ffff) << 12;
++	w[4] = 0;
++	w[5] = 0;
++	w[6] = 0;
++	/* blockXIndex [5:0], blockYIndex [11:6], yDeltaAccum [31:12] */
++	w[7] = ((g->dh / (g->sgh * scale)) & 0x3f) | ((g->dv / (g->sgv * scale)) & 0x3f) << 6 |
++	       ((ydelta * py) & 0xfffff) << 12;
++	/* PixelXIndex [10:0], PixelYIndex [21:12], subGridXIndex [26:24], subGridYIndex [30:28] */
++	w[8] = (px & 0x7ff) | (py & 0x3ff) << 12 | ((g->dh / g->sgh) & 7) << 24 | ((g->dv / g->sgv) & 7) << 28;
++	w[9] = 0;
++	w[10] = 0;
++}
++
++/* Twice the Catmull-Rom weights for the fraction s (Q12), Q12: the four always add up to 8192 */
++static inline void isp48_lsc_cubic(s32 s, s32 *c)
++{
++	s32 s2 = (s * s + 2048) >> 12;
++	s32 s3 = (s2 * s + 2048) >> 12;
++
++	c[0] = -s3 + 2 * s2 - s;
++	c[1] = 3 * s3 - 5 * s2 + 2 * 4096;
++	c[2] = -3 * s3 + 4 * s2 + s;
++	c[3] = s3 - s2;
++}
++
++/* Position of grid line i on the extended mesh: integer part and Q12 fraction, kept inside lo .. hi */
++static inline void isp48_lsc_pos(int i, u32 pitch, u32 delta, u32 size, int cells, int lo, int hi, int *ip, s32 *frac)
++{
++	/* (i x pitch - delta) / ((size - 1) / cells) + 1 */
++	s64 num = ((s64)i * pitch - delta) * cells + (size - 1);
++	s32 den = size - 1;
++	s64 q;
++
++	if (num < 0)
++		num = 0;
++	q = num / den;
++	*frac = (s32)(((num - q * den) << 12) / den);
++	*ip = (int)q;
++	if (*ip < lo) {
++		*ip = lo;
++		*frac = 0;
++	} else if (*ip > hi) {
++		*ip = hi;
++		*frac = 4096;
++	}
++}
++
++/*
++ * One colour channel: mesh (17 x 13, Q12) -> out ((nx + 1) x (ny + 1) points, row-major, Q10, 1024 .. 8090).
++ * ext: scratch of ISP48_LSC_EXT_W x ISP48_LSC_EXT_H words.
++ */
++static inline void isp48_lsc_resample(const u16 *mesh, u32 camif_w, u32 camif_h, const struct isp48_lsc_grid *g,
++				      s32 *ext, u16 *out)
++{
++	const int W = ISP48_LSC_MESH_W, H = ISP48_LSC_MESH_H, EW = ISP48_LSC_EXT_W;
++	u32 w = camif_w >> 1, h = camif_h >> 1;
++	u32 gh = g->sgh << g->level, gv = g->sgv << g->level;
++	int i, j, k;
++
++	/* the mesh with a border of one cell, extrapolated linearly */
++	for (i = 1; i <= H; i++)
++		for (j = 1; j <= W; j++)
++			ext[i * EW + j] = mesh[(i - 1) * W + (j - 1)];
++	for (i = 1; i <= H; i++) {
++		ext[i * EW] = 2 * ext[i * EW + 1] - ext[i * EW + 2];
++		ext[i * EW + W + 1] = 2 * ext[i * EW + W] - ext[i * EW + W - 1];
++	}
++	for (j = 1; j <= W; j++) {
++		ext[j] = 2 * ext[EW + j] - ext[2 * EW + j];
++		ext[(H + 1) * EW + j] = 2 * ext[H * EW + j] - ext[(H - 1) * EW + j];
++	}
++	ext[0] = 2 * ext[EW + 1] - ext[2 * EW + 2];
++	ext[W + 1] = 2 * ext[EW + W] - ext[2 * EW + W - 1];
++	ext[(H + 1) * EW] = 2 * ext[H * EW + 1] - ext[(H - 1) * EW + 2];
++	ext[(H + 1) * EW + W + 1] = 2 * ext[H * EW + W] - ext[(H - 1) * EW + W - 1];
++
++	for (i = 0; i <= (int)g->ny; i++) {
++		for (j = 0; j <= (int)g->nx; j++) {
++			bool border = i == 0 || j == 0 || i == (int)g->ny || j == (int)g->nx;
++			int ix, iy;
++			s32 fx, fy;
++			s64 v;
++
++			isp48_lsc_pos(j, gh, g->dh, w, W - 1, border ? 0 : 1, border ? W : W - 1, &ix, &fx);
++			isp48_lsc_pos(i, gv, g->dv, h, H - 1, border ? 0 : 1, border ? H : H - 1, &iy, &fy);
++			if (border) {
++				const s32 *r0 = &ext[iy * EW + ix], *r1 = r0 + EW;
++				s64 b0 = (s64)(4096 - fx) * r0[0] + (s64)fx * r0[1];
++				s64 b1 = (s64)(4096 - fx) * r1[0] + (s64)fx * r1[1];
++
++				/* Q12 x Q12 x Q12 -> Q10 */
++				v = ((4096 - fy) * b0 + fy * b1 + (1LL << 25)) >> 26;
++			} else {
++				s32 cx[4], cy[4];
++
++				isp48_lsc_cubic(fx, cx);
++				isp48_lsc_cubic(fy, cy);
++				v = 0;
++				for (k = 0; k < 4; k++) {
++					const s32 *r = &ext[(iy - 1 + k) * EW + ix - 1];
++
++					v += cy[k] * ((s64)cx[0] * r[0] + (s64)cx[1] * r[1] + (s64)cx[2] * r[2] +
++						      (s64)cx[3] * r[3]);
++				}
++				/* Q12 x Q13 x Q13 -> Q10 */
++				v = (v + (1LL << 27)) >> 28;
++			}
++			if (v < ISP48_LSC_HW_MIN)
++				v = ISP48_LSC_HW_MIN;
++			else if (v > ISP48_LSC_HW_MAX)
++				v = ISP48_LSC_HW_MAX;
++			out[i * (g->nx + 1) + j] = (u16)v;
++		}
++	}
++}
++
++/* DMI words: low 13 bits R (or B), next 13 bits Gr (or Gb). Always 221 words, unused points 1.0 */
++static inline void isp48_lsc_pack(const u16 *lo, const u16 *hi, unsigned int points, u32 *tbl)
++{
++	unsigned int i;
++
++	for (i = 0; i < ISP48_LSC_POINTS; i++) {
++		u32 a = i < points ? lo[i] : ISP48_LSC_HW_MIN;
++		u32 b = i < points ? hi[i] : ISP48_LSC_HW_MIN;
++
++		tbl[i] = (a & 0x1fff) | (b & 0x1fff) << 13;
++	}
++}
++
++#endif /* QC_MSM_CAMSS_VFE_4_8_ISP_LSC_H */
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+@@ -30,6 +30,7 @@
+ #include "camss-vfe.h"
+ #include "camss-vfe-4-8-isp.h"
+ #include "camss-vfe-4-8-isp-gamma.h"
++#include "camss-vfe-4-8-isp-lsc.h"
+ 
+ static int a6l_isp_dbg = 1;
+ module_param(a6l_isp_dbg, int, 0644);
+@@ -85,12 +86,22 @@
+ module_param(a6l_isp_bpc_def, uint, 0444);
+ MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255, 64 = the 1x reference thresholds) until userspace sets it");
+ 
++/*
++ * Patch 0006: lens shading correction in the mesh rolloff block (mesh_rolloff44, after BLS, before the demosaic).
++ * Userspace sets the "ISP Lens Shading Mesh" control (the stock tuning's 17 x 13 mesh); with an all-1.0 mesh, or
++ * with this switch at 0, the block stays off.
++ */
++static int a6l_isp_lsc = 2;
++module_param(a6l_isp_lsc, int, 0644);
++MODULE_PARM_DESC(a6l_isp_lsc, "A6L ISP: lens shading correction: 0 = off, 1 = the mesh set before the stream starts, 2 = also follow mesh changes while streaming (inactive table bank + bank bit)");
++
+ /* Module enable registers (bit layout repeated in the CGC override registers 0x2c/0x30/0x34/0x38) */
+ #define ISP48_MODULE_LENS_EN		0x040
+ #define ISP48_LENS_EN_DEMUX		BIT(2)
+ #define ISP48_LENS_EN_CHROMA_UPSAMPLE	BIT(3)
+ #define ISP48_LENS_EN_BPC		BIT(6)
+ #define ISP48_LENS_EN_ABF		BIT(7)
++#define ISP48_LENS_EN_ROLLOFF		BIT(8)	/* isp_pipeline_reg.h ISP_ModuleEn: rolloff */
+ #define ISP48_LENS_CGC_OVERRIDE		0x02c
+ #define ISP48_LENS_EN_DEMOSAIC		BIT(10)
+ #define ISP48_LENS_EN_BLS		BIT(11)
+@@ -187,6 +198,17 @@
+ #define ISP48_ABF_NOISE_PRSV_RB		0x648
+ #define ISP48_DMI_ABF_STD_BANK0		0x0c
+ #define ISP48_LENS_CGC_ABF		BIT(7)
++
++/*
++ * mesh_rolloff44 (include47/mesh_rolloff_reg.h: 0x6BC, 11 words; clock override 0x2C bit 8). Table banks:
++ * isp_pipeline_reg.h (isp48) ROLLOFF_RAM_L_GR_R_BANK0 0xE, L_GB_B_BANK0 0xF, L_GR_R_BANK1 0x12, L_GB_B_BANK1 0x13.
++ */
++#define ISP48_ROLLOFF_CFG		0x6bc
++#define ISP48_LENS_CGC_ROLLOFF		BIT(8)
++#define ISP48_DMI_ROLLOFF_GR_R_BANK0	0x0e
++#define ISP48_DMI_ROLLOFF_GB_B_BANK0	0x0f
++#define ISP48_DMI_ROLLOFF_GR_R_BANK1	0x12
++#define ISP48_DMI_ROLLOFF_GB_B_BANK1	0x13
+ #define ISP48_ABF_STRENGTH_REF		80	/* filter_strength 0.3125 (9uQ8) of the reference chromatix */
+ #define ISP48_ABF_PRESERVE_OFF		256	/* 9uQ8 1.0: all the noise is left in, i.e. nothing is filtered */
+ /*
+@@ -234,6 +256,7 @@
+ #define ISP48_APPLY_DGAIN	BIT(4)
+ #define ISP48_APPLY_NR		BIT(5)
+ #define ISP48_APPLY_BPC		BIT(6)
++#define ISP48_APPLY_LSC		BIT(7)
+ 
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern)
+ {
+@@ -509,6 +532,64 @@
+ 	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : 1);
+ }
+ 
++/*
++ * Patch 0006: resample the mesh onto the hardware grid of this frame size, load both tables into "bank", then
++ * the 11 config words with the bank bit (mesh_rolloff44_store_hw_update: clock override, GR_R table, GB_B table,
++ * config). Called with output_lock held; the scratch buffers live in the state structure.
++ */
++static void isp48_lsc_load(struct vfe_device *vfe, struct vfe48_isp *isp, unsigned int bank)
++{
++	const unsigned int points = (isp->lsc_grid.nx + 1) * (isp->lsc_grid.ny + 1);
++	u32 cfg[ISP48_LSC_CFG_WORDS];
++	unsigned int c, i;
++
++	for (c = 0; c < ISP48_LSC_CHANNELS; c++)
++		isp48_lsc_resample(&isp->lsc_mesh[c * ISP48_LSC_POINTS], isp->lsc_w, isp->lsc_h, &isp->lsc_grid,
++				   isp->lsc_ext, isp->lsc_hw[c]);
++	isp48_lsc_cfg(&isp->lsc_grid, bank, cfg);
++
++	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ROLLOFF);
++	wmb();
++	isp48_lsc_pack(isp->lsc_hw[0], isp->lsc_hw[1], points, isp->lsc_tbl);	/* R | Gr << 13 */
++	isp48_dmi_write32(vfe, bank ? ISP48_DMI_ROLLOFF_GR_R_BANK1 : ISP48_DMI_ROLLOFF_GR_R_BANK0, isp->lsc_tbl,
++			  ISP48_LSC_POINTS);
++	isp48_lsc_pack(isp->lsc_hw[3], isp->lsc_hw[2], points, isp->lsc_tbl);	/* B | Gb << 13 */
++	isp48_dmi_write32(vfe, bank ? ISP48_DMI_ROLLOFF_GB_B_BANK1 : ISP48_DMI_ROLLOFF_GB_B_BANK0, isp->lsc_tbl,
++			  ISP48_LSC_POINTS);
++	wmb();
++	isp_clr(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ROLLOFF);
++	for (i = 0; i < ISP48_LSC_CFG_WORDS; i++)
++		isp_w(vfe, ISP48_ROLLOFF_CFG + 4 * i, cfg[i]);
++	isp->lsc_bank = bank;
++	isp->lsc_bank_jiffies = jiffies;
++	isp->lsc_dirty = false;
++}
++
++/* A new mesh while streaming: the other bank, at most once per guard time (as isp48_abf_follow) */
++static bool isp48_lsc_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
++{
++	if (!isp->lsc_on || a6l_isp_lsc < 2 || !isp->lsc_dirty)
++		return false;
++	if (!isp48_bank_guard_ok(isp->lsc_bank_jiffies)) {
++		isp48_bank_defer(isp, isp->lsc_bank_jiffies);
++		return false;
++	}
++	isp48_lsc_load(vfe, isp, !isp->lsc_bank);
++	return true;
++}
++
++static void isp48_lsc_store(struct vfe48_isp *isp, const u16 *mesh)
++{
++	unsigned int i;
++
++	memcpy(isp->lsc_mesh, mesh, sizeof(isp->lsc_mesh));
++	isp->lsc_unity = true;
++	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
++		if (isp->lsc_mesh[i] != ISP48_LSC_UNITY)
++			isp->lsc_unity = false;
++	isp->lsc_dirty = true;
++}
++
+ /* Full ABF programming at stream start (bank 0), w x h = CAMIF frame (radial centre) */
+ static void isp48_write_abf(struct vfe_device *vfe, struct vfe48_isp *isp, u32 w, u32 h)
+ {
+@@ -615,14 +696,21 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+-	if (isp->live && vfe->power_count > 0 && isp48_abf_follow(vfe, isp))
+-		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
++	if (isp->live && vfe->power_count > 0) {
++		bool abf = isp48_abf_follow(vfe, isp);
++		bool lsc = isp48_lsc_follow(vfe, isp);
++
++		if (abf || lsc)
++			vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
++	}
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ }
+ 
+ static void isp48_apply(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
+ {
+ 	isp48_apply_nf(vfe, isp, what, live);
++	if (live && (what & ISP48_APPLY_LSC))
++		isp48_lsc_follow(vfe, isp);
+ 	if (what & ISP48_APPLY_BLS)
+ 		isp48_write_bls(vfe, isp);
+ 	if (what & (ISP48_APPLY_DGAIN | ISP48_APPLY_BLS))
+@@ -658,13 +746,14 @@
+ 	isp->abf_on = false;
+ 	isp->nr_lut = 0;
+ 	isp->bpc_session = false;
++	isp->lsc_on = false;
+ 	isp48_write_demux(vfe, isp, pattern);
+ 	isp48_write_demosaic(vfe, isp);
+ 	isp48_write_ce(vfe);
+ 	isp48_apply(vfe, isp, ISP48_APPLY_BLS | ISP48_APPLY_CCM | ISP48_APPLY_GAMMA, false);
+ 
+ 	lens = readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN);
+-	lens &= ~(ISP48_LENS_EN_CHROMA_UPSAMPLE | ISP48_LENS_EN_ABF | ISP48_LENS_EN_BPC);
++	lens &= ~(ISP48_LENS_EN_CHROMA_UPSAMPLE | ISP48_LENS_EN_ABF | ISP48_LENS_EN_BPC | ISP48_LENS_EN_ROLLOFF);
+ 	lens |= ISP48_LENS_EN_DEMUX | ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC;
+ 
+ 	/*
+@@ -683,6 +772,15 @@
+ 		isp48_write_bpc(vfe, isp);
+ 		lens |= ISP48_LENS_EN_BPC;
+ 	}
++	/* Patch 0006: lens shading, tables in bank 0 */
++	if (a6l_isp_lsc > 0 && !isp->lsc_unity &&
++	    isp48_lsc_grid(line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height, &isp->lsc_grid)) {
++		isp->lsc_w = line->fmt[MSM_VFE_PAD_SINK].width;
++		isp->lsc_h = line->fmt[MSM_VFE_PAD_SINK].height;
++		isp48_lsc_load(vfe, isp, 0);
++		isp->lsc_on = true;
++		lens |= ISP48_LENS_EN_ROLLOFF;
++	}
+ 	isp_w(vfe, ISP48_MODULE_LENS_EN, lens);
+ 	isp_w(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_CE |
+ 	      (isp->gamma ? ISP48_COLOR_EN_GAMMA : 0));
+@@ -696,7 +794,7 @@
+ 
+ 	if (a6l_isp_dbg)
+ 		dev_info(vfe->camss->dev,
+-			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u\n",
++			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
+ 			 vfe->id, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height,
+ 			 pattern, readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN),
+ 			 readl_relaxed(vfe->base + ISP48_MODULE_COLOR_EN), readl_relaxed(vfe->base + 0x04c),
+@@ -705,7 +803,12 @@
+ 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG1),
+ 			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->abf_on ? isp->nr : 0,
+ 			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut,
+-			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff);
++			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff,
++			 isp->lsc_on ? "on" : isp->lsc_unity ? "off (no mesh)" : "off",
++			 isp->lsc_on ? isp->lsc_grid.nx : 0, isp->lsc_on ? isp->lsc_grid.ny : 0,
++			 isp->lsc_on ? isp->lsc_grid.sgh : 0, isp->lsc_on ? isp->lsc_grid.sgv : 0,
++			 isp->lsc_on ? 1U << isp->lsc_grid.level : 0,
++			 isp->lsc_on ? readl_relaxed(vfe->base + ISP48_ROLLOFF_CFG) : 0);
+ }
+ 
+ /* Called from vfe_set_module_cfg(vfe, 0) (output_lock held) */
+@@ -718,8 +821,9 @@
+ 	vfe->a6l_isp.abf_on = false;
+ 	vfe->a6l_isp.nr_lut = 0;
+ 	vfe->a6l_isp.bpc_session = false;
++	vfe->a6l_isp.lsc_on = false;
+ 	isp_clr(vfe, ISP48_MODULE_LENS_EN, ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC | ISP48_LENS_EN_ABF |
+-		ISP48_LENS_EN_BPC);
++		ISP48_LENS_EN_BPC | ISP48_LENS_EN_ROLLOFF);
+ 	isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_GAMMA | ISP48_COLOR_EN_CE);
+ 	isp_clr(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
+ 	if (a6l_isp_dbg >= 2)
+@@ -800,6 +904,9 @@
+ 		isp->bpc = ctrl->val;
+ 		what = ISP48_APPLY_BPC;
+ 		break;
++	case A6L_CID_ISP_LSC_MESH:
++		what = ISP48_APPLY_LSC;		/* stored below, under the lock: the bank work reads it */
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -807,6 +914,8 @@
+ 	/* Not streaming: the value is used at the next stream start */
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 	live = isp->live && vfe->power_count > 0;
++	if (ctrl->id == A6L_CID_ISP_LSC_MESH)
++		isp48_lsc_store(isp, ctrl->p_new.p_u16);
+ 	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
+ 		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
+ 		deferred = true;
+@@ -869,9 +978,16 @@
+ 	isp->bpc_session = false;
+ 	isp->abf_bank = 0;
+ 	isp->abf_bank_jiffies = jiffies;
++	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
++		isp->lsc_mesh[i] = ISP48_LSC_UNITY;
++	isp->lsc_unity = true;
++	isp->lsc_on = false;
++	isp->lsc_dirty = false;
++	isp->lsc_bank = 0;
++	isp->lsc_bank_jiffies = jiffies;
+ 	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
+ 
+-	v4l2_ctrl_handler_init(hdl, 24);
++	v4l2_ctrl_handler_init(hdl, 25);
+ 
+ 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
+ 	cfg.name = "ISP Black Level";
+@@ -940,6 +1056,22 @@
+ 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+ 
+ 	/*
++	 * Patch 0006: lens shading mesh, the stock tuning's layout: R, Gr, Gb, B, each 17 x 13 gains row-major over
++	 * the full sensor area, Q12 (4096 = 1.0, the default: block off).
++	 */
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.ops = &vfe48_isp_ctrl_ops;
++	cfg.id = A6L_CID_ISP_LSC_MESH;
++	cfg.name = "ISP Lens Shading Mesh";
++	cfg.type = V4L2_CTRL_TYPE_U16;
++	cfg.min = ISP48_LSC_UNITY;
++	cfg.max = ISP48_LSC_MAX;
++	cfg.step = 1;
++	cfg.def = ISP48_LSC_UNITY;
++	cfg.dims[0] = A6L_ISP_LSC_MESH_ENTRIES;
++	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++
++	/*
+ 	 * Patch 0005: what this driver version does, for userspace (libcamera DebayerHwIsp) to adapt: with
+ 	 * A6L_ISP_CAP_ABF_STRENGTH the noise control is the wanted strength at any time (no carry-over, no inverted
+ 	 * blend), so the 0112 workaround must not be applied.
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+@@ -29,11 +29,23 @@
+ /* Patch 0005: read-only bit mask of what the driver does (absent on older modules) */
+ #define A6L_CID_ISP_CAPS		(A6L_CID_ISP_BASE + 6)
+ #define A6L_ISP_CAP_ABF_STRENGTH	0x1	/* ISP Noise Filter = wanted strength, table and blend follow it live */
+-#define A6L_ISP_CAPS			A6L_ISP_CAP_ABF_STRENGTH
++#define A6L_ISP_CAP_LSC			0x2	/* ISP Lens Shading Mesh is implemented */
++#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC)
++/* patch 0006: u16[4 x 221] = R, Gr, Gb, B meshes of 17 x 13 gains, Q12 (4096 = 1.0 .. 32767) */
++#define A6L_CID_ISP_LSC_MESH		(A6L_CID_ISP_BASE + 7)
++#define A6L_ISP_LSC_MESH_ENTRIES	884
+ 
+ #define A6L_ISP_LUT_ENTRIES		512
+ #define A6L_ISP_ABF_LUT_ENTRIES		64
+ 
++/* patch 0006: the mesh rolloff grid of one frame size (camss-vfe-4-8-isp-lsc.h) */
++struct isp48_lsc_grid {
++	u32 level;	/* log2 of the subgrids per block (interpolation factor) */
++	u32 sgh, sgv;	/* subgrid width and height in pixels of one colour channel */
++	u32 dh, dv;	/* the grid starts dh, dv channel pixels left of / above the frame */
++	u32 nx, ny;	/* blocks; the table has (nx + 1) x (ny + 1) points */
++};
++
+ struct vfe48_isp {
+ 	struct v4l2_ctrl_handler hdl;
+ 	bool hdl_ready;
+@@ -56,7 +68,20 @@
+ 	u32 abf_cfg;		/* ABF_CFG (0x5E8) as programmed, without the bank bit */
+ 	/* Patch 0005 */
+ 	unsigned long abf_bank_jiffies;	/* when the ABF bank was last loaded (guard time before the next switch) */
+-	struct delayed_work bank_work;	/* a table change that had to wait for the guard time */
++	struct delayed_work bank_work;
++
++	/* patch 0006: lens shading (mesh rolloff) */
++	bool lsc_on;			/* rolloff block enabled for this stream */
++	bool lsc_unity;			/* the mesh control is all 1.0: nothing to correct */
++	bool lsc_dirty;			/* mesh changed since the tables were loaded */
++	u8 lsc_bank;			/* table bank currently selected */
++	unsigned long lsc_bank_jiffies;
++	u32 lsc_w, lsc_h;		/* CAMIF frame of this stream */
++	struct isp48_lsc_grid lsc_grid;	/* hardware grid of this stream */
++	u16 lsc_mesh[A6L_ISP_LSC_MESH_ENTRIES];
++	u16 lsc_hw[4][221];		/* scratch: resampled channels, Q10 */
++	u32 lsc_tbl[221];		/* scratch: one packed table */
++	s32 lsc_ext[19 * 15];		/* scratch: mesh with border */	/* a table change that had to wait for the guard time */
+ };
+ 
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern);

@@ -3,16 +3,37 @@
 Written 6 Oct 2026; put under version control on 11 Dec 2026 (until then the sources lived only in git-ignored working
 folders, `firmware/extracted/hw-isp-20261006` and WSL `/home/a6l/hwisp-r6-20261006`).
 
-- `src/camss-vfe-4-8-isp.c`, `.h`, `-gamma.h`: the last version ("m4", 6 Oct 23:16). Programs the VFE pixel path:
-  CAMIF, demux, black level, bad pixel correction, Bayer noise filter (ABF), demosaic with white-balance gains,
-  colour correction, tone LUT, RGB to YCbCr, scaler, NV12 write masters.
-- `patches/0001..0004-*-rom1.patch`: the same work as a series against the ROM kernel's camss (m1, m2a, m3, m4).
+- `src/camss-vfe-4-8-isp.c`, `.h`, `-gamma.h`, `-lsc.h`: the current version ("m6", 11 Dec 2026 = m4 + patches 0005
+  and 0006). Programs the VFE pixel path: CAMIF, demux, black level, bad pixel correction, Bayer noise filter (ABF),
+  lens shading (mesh rolloff), demosaic with white-balance gains, colour correction, tone LUT, RGB to YCbCr, scaler,
+  NV12 write masters.
+- `patches/0001..0004-*-rom1.patch`: the work of October as a series against the ROM kernel's camss (m1, m2a, m3, m4).
+- `patches/0005` (11 Dec, review item K1/K3): the "ISP Noise Filter" control is the wanted strength at any time.
+  Before, the noise table was built once per stream from whatever the last camera session left in the control (0 =
+  no filter for the whole session) and later writes went to the noise-preserve weight in the wrong direction. Now
+  the ABF is on in every stream, the table follows the control while streaming (inactive bank, then the bank bit, at
+  most every 200 ms), strength 0 means preserve weight 1.0. New read-only control "ISP Capabilities" tells libcamera.
+  Switch: `a6l_isp_abf_live` (1; 0 = one table per stream for the default strength, blend only).
+- `patches/0006` (11 Dec): lens shading correction in the mesh rolloff block (0x6BC, table banks 0x0E/0x0F and
+  0x12/0x13). New control "ISP Lens Shading Mesh": u16[884] = R, Gr, Gb, B meshes of 17 x 13 gains over the full
+  sensor area, Q12, the layout of the stock tuning. The driver resamples it onto the hardware grid of the frame size
+  (`-lsc.h`, the arithmetic of Qualcomm's mesh_rolloff44, file and line references in the header). An all-1.0 mesh
+  (the default) leaves the block off. Switch: `a6l_isp_lsc` (2; 1 = no table change while streaming; 0 = off).
+  The driver holds no tuning data: libcamera sends the mesh.
+- `tests/`: host tests, no kernel tree needed: `bash tests/run-tests.sh`. The driver file is compiled unchanged
+  against `tests/shim/` and its register and table writes are compared with values worked by hand (110 checks:
+  ABF session sequences, rolloff grid for three frame sizes, the register and table stream for a known mesh, bank
+  switching, the switches, resampling against a floating-point reference, worst difference 1/1024).
 - `SHA256SUMS`: hashes of everything here.
 
-Which binary this is: the `qcom-camss.ko` shipped in release rel4 exports exactly the eight `a6l_isp*` module
-parameters of this source (`a6l_isp_black`, `_bpc_def`, `_dbg`, `_live_lut`, `_nf`, `_nr_def`, `_xform`,
-`a6l_ispif_pixlb`); the m3 source has no `a6l_isp_nf`. Checked on 11 Dec 2026 by strings, not by a rebuild.
+Which binary is installed: the `qcom-camss.ko` shipped in release rel4 is m4 (it exports exactly the eight `a6l_isp*`
+parameters of that source; checked on 11 Dec 2026 by strings, not by a rebuild). m6 was built on 11 Dec against the
+installed kernel's build tree (WSL `/home/a6l/camera-iq-20261211/out/qcom-camss.ko`, 0 warnings with W=1, same
+version magic, no unresolved symbol) and has NOT run on a phone.
+
+Not proven without a phone: that black level subtraction runs before the rolloff block (taken from the register
+order 0x6B8 / 0x6BC and from the ABF and BPC having their own black level fields; if it did not, the correction would
+lift the blacks in the corners); table bank switching while streaming on this VFE; the rolloff clock override bit.
 
 Design notes, register map sources and test evidence: `firmware/extracted/hw-isp-20261006/README.md` (not in git).
 Review of 11 Dec 2026 (picture quality against stock, then defects): `docs/review-20261211/camera-isp.md`.
-No lens shading (rolloff) block is programmed yet.

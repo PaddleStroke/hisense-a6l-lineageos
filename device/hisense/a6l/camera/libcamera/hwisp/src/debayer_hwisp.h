@@ -26,6 +26,7 @@
 #include "libcamera/internal/software_isp/debayer_params.h"
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
+#include "a6l_lsc.h"
 #include "a6l_lut_session.h"
 #include "debayer.h"
 
@@ -53,6 +54,13 @@ public:
 	 * values says nothing about the hardware after another camera streamed: force a full write at the next apply.
 	 */
 	void invalidate() { first_ = true; nr_ = -1; bpc_ = -1; }
+	/* A6L 0120: only the noise filter cache (a stream restart without configure()) */
+	void invalidateNoise() { nr_ = -1; bpc_ = -1; }
+	/* A6L 0120: capability bits of the kernel driver (camss 0005), 0 on older modules */
+	uint32_t caps() const { return caps_; }
+	/* A6L 0122: lens shading mesh (camss 0006) */
+	bool hasLsc() const;
+	bool applyLsc(const a6l_lsc::Control &mesh);
 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
 	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
@@ -64,6 +72,7 @@ private:
 	int fd_ = -1;
 	bool hasLut_ = false;
 	bool hasNr_ = false;
+	uint32_t caps_ = 0;
 	int nr_ = -1;
 	int bpc_ = -1;
 	bool first_ = true;
@@ -88,6 +97,7 @@ public:
 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
 	void setAfWindow(const Rectangle &window) override { stats_->setAfWindow(window); }	/* A6L camera-iq 0109 */
 	void setA6lFrameQuality(unsigned int level) override { frameQuality_ = level; }	/* A6L camera-iq 0116 */
+	int start() override;	/* A6L 0120 */
 	void stop() override;
 	/* A6L camera-iq 0115: this camera's tuning file (its LUT before its first parameters in this process) */
 	void setA6lTuning(const std::string &tuningFile);
@@ -97,6 +107,11 @@ public:
 private:
 	Size patternSize(PixelFormat inputFormat) override;
 	void applyParams(const DebayerParams &params);
+	void beginNoiseSession();	/* A6L 0120 */
+	/* A6L 0122 */
+	void loadA6lStockTables(const std::string &tuningFile);
+	void configureLsc();
+	void updateLsc(float gain);
 
 	struct HwState {
 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
@@ -157,6 +172,24 @@ private:
 	int noiseQ4_ = -1;		/* fine-band luma noise estimate (EMA over frames), 1/16 code */
 	int nrSession_ = -1;		/* ABF control value latched by the kernel at this stream start */
 	int nrTarget_ = -1;		/* ABF strength wanted for the current gain */
+	/* A6L 0120 */
+	bool abfTrue_ = false;		/* kernel with camss 0005: the control is the wanted strength, no workaround */
+	int ownNr_ = -1;		/* this camera's last strength, written before its next STREAMON (0005 kernels) */
+	/* A6L 0122: lens shading (stock meshes from <tuning>_stock.yaml) */
+	a6l_lsc::Tables lscTables_;
+	bool lscStockGain_ = false;	/* stock's low-light control went by sensor gain: use its points */
+	float lscStockStart_ = 0.0f;
+	float lscStockEnd_ = 0.0f;
+	int lscStrength_ = 100;		/* persist.vendor.a6l.hwisp.lsc, percent */
+	float lscLlStart_ = 8.0f;	/* persist.vendor.a6l.hwisp.lsc.llstart / 100 */
+	float lscLlEnd_ = 12.0f;	/* persist.vendor.a6l.hwisp.lsc.llend / 100 */
+	bool lscAe_ = true;		/* persist.vendor.a6l.hwisp.lsc.ae */
+	bool lscLive_ = true;		/* kernel a6l_isp_lsc >= 2: meshes may change while streaming */
+	bool lscOn_ = false;		/* a correcting mesh is in the control for this stream */
+	int lscLevel_ = a6l_lsc::kLevels;	/* weight of the normal mesh wanted for the current gain */
+	int lscSent_ = -1;		/* weight of the mesh in the control */
+	float lscStatsGain_ = 1.0f;	/* frame-mean gain of the mesh in the control (1 = none / not compensated) */
+	unsigned int lscFailures_ = 0;
 	int lastNoiseLog_ = -1;
 	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */
 	unsigned int nrFailures_ = 0;

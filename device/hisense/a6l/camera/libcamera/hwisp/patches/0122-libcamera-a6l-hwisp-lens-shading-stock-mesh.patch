@@ -1,0 +1,393 @@
+--- a/src/libcamera/software_isp/a6l_lsc.h
++++ b/src/libcamera/software_isp/a6l_lsc.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L 0122: lens shading correction through the VFE mesh rolloff block (kernel camss 0006, control
++ * "ISP Lens Shading Mesh"). The arithmetic only, without libcamera types, so that hwisp/tests can run it on the host.
++ *
++ * The meshes are the stock tuning's (17 x 13 gains per colour channel over the full sensor area, channel order R,
++ * Gr, Gb, B), read at run time from <tuning>_stock.yaml, which tools/extract_stock_tuning.py generates from the
++ * stock libraries. They are not part of the libcamera build or of the repository.
++ *
++ * What the stock camera does with them (Qualcomm mm-camera2, isp2/hw/rolloff/mesh_rolloff44/mesh_rolloff44.c):
++ *  - Its per-frame colour-shading adapter ("tintless") starts from the TL84 mesh alone (3186-3200); the A, D65 and
++ *    Horizon meshes of these three cameras are all 1.0 and unused. So there is one mesh per light level here and
++ *    nothing to interpolate by illuminant. The adapter itself is not reproduced.
++ *  - Low light: weight of the normal mesh from isp_sub_module_util_get_aec_ratio_lowlight()
++ *    (isp_sub_module_util.c:975-1013): 1 below the start point, 0 above the end point, linear in between; the
++ *    result is normal x weight + low-light x (1 - weight) (mesh_rolloff44.c:1875-1913, 3664-3680).
++ *    Stock measures that on its lux index; this port has none and uses the sensor gain instead.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <stdint.h>
++
++namespace a6l_lsc {
++
++constexpr unsigned int kWidth = 17;
++constexpr unsigned int kHeight = 13;
++constexpr unsigned int kPoints = kWidth * kHeight;	/* 221 */
++constexpr unsigned int kEntries = 4 * kPoints;		/* R, Gr, Gb, B */
++constexpr uint16_t kUnity = 4096;			/* the kernel control is Q12 */
++constexpr uint16_t kMax = 32767;
++constexpr int kLevels = 8;				/* steps of the normal / low-light weight */
++
++using Mesh = std::array<float, kEntries>;
++using Control = std::array<uint16_t, kEntries>;
++
++struct Tables {
++	bool valid = false;		/* normal mesh present */
++	bool hasLowLight = false;
++	Mesh normal{};
++	Mesh lowLight{};
++};
++
++/* Weight of the normal-light mesh for a sensor gain, in steps of 1 / kLevels (kLevels = normal light) */
++inline int normalLevel(float gain, float start, float end)
++{
++	if (!(start > 0.0f) || !(end > start) || gain <= start)
++		return kLevels;
++	if (gain >= end)
++		return 0;
++	return std::clamp(static_cast<int>(std::lround((1.0f - (gain - start) / (end - start)) * kLevels)), 0, kLevels);
++}
++
++/*
++ * The mesh for the kernel control. level: weight of the normal mesh (0 .. kLevels); strength: 0 .. 100 percent of
++ * the correction (the gain above 1.0 is scaled, 0 gives all 1.0 = block off at the next stream start).
++ */
++inline void controlMesh(const Tables &t, int level, int strength, Control &out)
++{
++	const float wn = t.hasLowLight ? std::clamp(level, 0, kLevels) / static_cast<float>(kLevels) : 1.0f;
++	const float s = std::clamp(strength, 0, 100) / 100.0f;
++
++	for (unsigned int i = 0; i < kEntries; i++) {
++		float g = 1.0f;
++		if (t.valid) {
++			g = t.normal[i] * wn + (t.hasLowLight ? t.lowLight[i] * (1.0f - wn) : 0.0f);
++			g = 1.0f + (std::max(g, 1.0f) - 1.0f) * s;
++		}
++		out[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(g * kUnity), kUnity, kMax));
++	}
++}
++
++/*
++ * How much brighter the correction makes the mean of an evenly lit frame: before, a point of the frame has the
++ * brightness 1 / n (n = the full correction gain there, the normal mesh); after, a / n (a = the applied gain).
++ * Green channels. The exposure control divides its statistics by this to keep exposing the centre as before.
++ */
++inline float frameGain(const Tables &t, const Control &applied)
++{
++	if (!t.valid)
++		return 1.0f;
++	double before = 0.0, after = 0.0;
++	for (unsigned int c = 1; c <= 2; c++) {
++		for (unsigned int i = 0; i < kPoints; i++) {
++			const double n = std::max(t.normal[c * kPoints + i], 1.0f);
++			before += 1.0 / n;
++			after += (applied[c * kPoints + i] / static_cast<double>(kUnity)) / n;
++		}
++	}
++	return before > 0.0 ? static_cast<float>(after / before) : 1.0f;
++}
++
++inline bool isUnity(const Control &m)
++{
++	return std::all_of(m.begin(), m.end(), [](uint16_t v) { return v == kUnity; });
++}
++
++} /* namespace a6l_lsc */
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -51,6 +51,9 @@
+ /* camss 0005 (A6L 0120): read-only bit mask of what the kernel driver does; absent on modules up to m4 */
+ constexpr uint32_t kCidIspCaps = kCidIspBase + 6;
+ constexpr uint32_t kCapAbfStrength = 0x1;	/* noise control = wanted strength, table and blend follow it live */
++/* camss 0006 (A6L 0122): lens shading mesh, u16[884] = R, Gr, Gb, B x 17 x 13, Q12 */
++constexpr uint32_t kCapLsc = 0x2;
++constexpr uint32_t kCidIspLsc = kCidIspBase + 7;
+ /*
+  * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
+  * session now starts from this fixed strength (the module's own boot default) instead of what the previous session
+@@ -495,6 +498,33 @@
+ 	return true;
+ }
+ 
++/* A6L 0122 */
++bool A6lVfeIspControls::hasLsc() const
++{
++	return fd_ >= 0 && (caps_ & kCapLsc);
++}
++
++bool A6lVfeIspControls::applyLsc(const a6l_lsc::Control &mesh)
++{
++	if (!hasLsc())
++		return false;
++
++	a6l_lsc::Control copy = mesh;
++	struct v4l2_ext_control c = {};
++	c.id = kCidIspLsc;
++	c.size = sizeof(copy);
++	c.p_u16 = copy.data();
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = 1;
++	cs.controls = &c;
++	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
++		LOG(Debayer, Error) << "A6L_HWISP: lens shading mesh control failed: " << strerror(errno);
++		return false;
++	}
++	return true;
++}
++
+ bool A6lVfeIspControls::readLut(std::array<uint16_t, 512> &lut, int &mode) const
+ {
+ 	if (fd_ < 0 || !hasLut_)
+@@ -635,8 +665,70 @@
+ 
+ DebayerHwIsp::~DebayerHwIsp() = default;
+ 
++/*
++ * A6L 0122: the stock tuning tables of this camera, <tuning>_stock.yaml beside <tuning>_hwisp.yaml (generated by
++ * hwisp/tools/extract_stock_tuning.py; not part of the build). Without the file there is no lens shading correction.
++ */
++void DebayerHwIsp::loadA6lStockTables(const std::string &tuningFile)
++{
++	static const char *const channels[4] = { "r", "gr", "gb", "b" };
++
++	lscTables_ = a6l_lsc::Tables();
++	std::string path = tuningFile;
++	const std::string suffix = "_hwisp.yaml";
++	if (path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0)
++		path.replace(path.size() - suffix.size(), suffix.size(), "_stock.yaml");
++	else
++		path.clear();
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_STOCK"); env && env[0])
++		path = env;
++	File file(path);
++	if (path.empty() || !file.open(File::OpenModeFlag::ReadOnly)) {
++		LOG(Debayer, Info) << "A6L_HWISP: 0122 no stock tuning tables ('" << path << "'): no lens shading correction";
++		return;
++	}
++	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++	if (!data || !data->contains("lsc") || !(*data)["lsc"].contains("meshes")) {
++		LOG(Debayer, Warning) << "A6L_HWISP: 0122 '" << path << "' has no lsc meshes";
++		return;
++	}
++	const ValueNode &lsc = (*data)["lsc"];
++	if (lsc["width"].get<unsigned int>().value_or(0) != a6l_lsc::kWidth ||
++	    lsc["height"].get<unsigned int>().value_or(0) != a6l_lsc::kHeight) {
++		LOG(Debayer, Warning) << "A6L_HWISP: 0122 '" << path << "': mesh is not 17 x 13";
++		return;
++	}
++	auto read = [&](const char *name, a6l_lsc::Mesh &mesh) {
++		if (!lsc["meshes"].contains(name))
++			return false;
++		for (unsigned int c = 0; c < 4; c++) {
++			const auto v = lsc["meshes"][name][channels[c]].get<std::vector<double>>();
++			if (!v || v->size() != a6l_lsc::kPoints)
++				return false;
++			for (unsigned int i = 0; i < a6l_lsc::kPoints; i++) {
++				if (!((*v)[i] >= 0.5 && (*v)[i] <= 16.0))
++					return false;
++				mesh[c * a6l_lsc::kPoints + i] = static_cast<float>((*v)[i]);
++			}
++		}
++		return true;
++	};
++	lscTables_.valid = lsc["enable"].get<int>().value_or(1) != 0 && read("normal_tl84", lscTables_.normal);
++	lscTables_.hasLowLight = lscTables_.valid && read("lowlight_tl84", lscTables_.lowLight);
++	/* stock low-light points apply only when stock itself went by the sensor gain */
++	lscStockGain_ = lsc["lowlight"]["control_enable"].get<int>().value_or(0) != 0 &&
++			lsc["lowlight"]["control_gain"].get<int>().value_or(0) != 0;
++	lscStockStart_ = lsc["lowlight"]["gain_start"].get<float>().value_or(0.0f);
++	lscStockEnd_ = lsc["lowlight"]["gain_end"].get<float>().value_or(0.0f);
++	LOG(Debayer, Info) << "A6L_HWISP: 0122 stock tables " << path << ": lens shading mesh "
++			   << (lscTables_.valid ? "normal" : "missing") << (lscTables_.hasLowLight ? " + low light" : "")
++			   << ", stock low-light control " << (lscStockGain_ ? "sensor gain" : "lux index (not available here)");
++}
++
+ void DebayerHwIsp::setA6lTuning(const std::string &tuningFile)
+ {
++	loadA6lStockTables(tuningFile);
++
+ 	/* A6L camera-iq 0115: the Adjust tone of the tuning file, with the IPA's defaults and clamps (adjust.cpp) */
+ 	tone_ = a6l_tone::TuningTone();
+ 	File file(tuningFile);
+@@ -918,6 +1010,7 @@
+ 		}
+ 	}
+ 	beginNoiseSession();
++	configureLsc();
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
+ 			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
+ 			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF "
+@@ -1184,9 +1277,14 @@
+ 		Matrix<float, 3, 3> inv = st->ccm.inverse(&ok);
+ 		if (!ok)
+ 			inv = Matrix<float, 3, 3>::identity();
+-		RGB<float> invGains({ 1.0f / std::max(st->gains.r(), 1e-3f),
+-				      1.0f / std::max(st->gains.g(), 1e-3f),
+-				      1.0f / std::max(st->gains.b(), 1e-3f) });
++		/*
++		 * A6L 0122: the lens shading correction brightens the frame mean; the exposure targets of the tuning files
++		 * were set without it (their "missing-LSC" factor), so the statistics are scaled back by that mean gain.
++		 */
++		const float lscInv = 1.0f / std::max(lscStatsGain_, 1.0f);
++		RGB<float> invGains({ lscInv / std::max(st->gains.r(), 1e-3f),
++				      lscInv / std::max(st->gains.g(), 1e-3f),
++				      lscInv / std::max(st->gains.b(), 1e-3f) });
+ 		stats_->setYuvInverse(lin, inv, invGains, st->black8);
+ 	}
+ 	stats_->processFrame(frame, 0, const_cast<MappedFrameBuffer &>(in));
+@@ -1415,12 +1513,92 @@
+ 		}
+ 	}
+ 
++	updateLsc(params.analogueGain);
++
+ 	bench_.finishFrame();
+ 	outputBufferReady.emit(output);
+ 	inputBufferReady.emit(input);
+ }
+ 
+ /*
++ * A6L 0122: lens shading. Switches: persist.vendor.a6l.hwisp.lsc (percent of the correction, 0 = off, default 100),
++ * .lsc.llstart / .lsc.llend (sensor gain x 100 between which the low-light mesh takes over; start 0 = never;
++ * defaults 800 / 1200, or stock's own points where stock went by gain), .lsc.ae (1 = keep the exposure of the
++ * centre as it was without the correction). The kernel switch a6l_isp_lsc is honoured when it can be read.
++ * Called from configure(): the mesh must be in the control before STREAMON.
++ */
++void DebayerHwIsp::configureLsc()
++{
++	lscStrength_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LSC", "persist.vendor.a6l.hwisp.lsc", 100), 0, 100);
++	int start = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LLSTART", "persist.vendor.a6l.hwisp.lsc.llstart", -1);
++	int end = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LLEND", "persist.vendor.a6l.hwisp.lsc.llend", -1);
++	if (start < 0)
++		start = lscStockGain_ ? static_cast<int>(std::lround(lscStockStart_ * 100.0f)) : 800;
++	if (end < 0)
++		end = lscStockGain_ ? static_cast<int>(std::lround(lscStockEnd_ * 100.0f)) : std::max(1200, start * 3 / 2);
++	lscLlStart_ = start / 100.0f;
++	lscLlEnd_ = std::max(end, start + 1) / 100.0f;
++	lscAe_ = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_AE", "persist.vendor.a6l.hwisp.lsc.ae", 1) != 0;
++
++	int kernel = 2;
++	if (FILE *f = fopen("/sys/module/qcom_camss/parameters/a6l_isp_lsc", "re")) {
++		char v[16] = {};
++		if (fgets(v, sizeof(v), f))
++			kernel = atoi(v);
++		fclose(f);
++	}
++	lscLive_ = kernel >= 2;
++	lscOn_ = false;
++	lscStatsGain_ = 1.0f;
++	lscFailures_ = 0;
++	if (!controls_ || !controls_->hasLsc()) {
++		LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading: kernel without camss 0006, off";
++		return;
++	}
++	/* always written: the controls are shared, the last camera's mesh must not stay */
++	const bool want = lscTables_.valid && lscStrength_ > 0 && kernel > 0;
++	a6l_lsc::Control mesh;
++	a6l_lsc::controlMesh(want ? lscTables_ : a6l_lsc::Tables(), lscLevel_, lscStrength_, mesh);
++	if (!controls_->applyLsc(mesh)) {
++		lscFailures_ = 3;
++		return;
++	}
++	lscSent_ = lscLevel_;
++	lscOn_ = want && !a6l_lsc::isUnity(mesh);
++	if (lscOn_ && lscAe_)
++		lscStatsGain_ = a6l_lsc::frameGain(lscTables_, mesh);
++	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading " << (lscOn_ ? "on" : "off") << ", strength " << lscStrength_
++			   << "%, kernel switch " << kernel << ", normal-mesh weight " << lscLevel_ << "/" << a6l_lsc::kLevels
++			   << ", low light from gain " << lscLlStart_ << " to " << lscLlEnd_
++			   << (lscTables_.hasLowLight ? "" : " (no low-light mesh)")
++			   << ", exposure statistics / " << lscStatsGain_;
++}
++
++/* A6L 0122: per frame, after the noise filters: follow the gain with the normal / low-light weight */
++void DebayerHwIsp::updateLsc(float gain)
++{
++	if (!lscOn_ || !lscTables_.hasLowLight || lscFailures_ >= 3)
++		return;
++	const int level = lscLlStart_ > 0.0f ? a6l_lsc::normalLevel(gain, lscLlStart_, lscLlEnd_) : a6l_lsc::kLevels;
++	lscLevel_ = level;	/* the next stream starts from it */
++	if (!lscLive_ || level == lscSent_)
++		return;
++	a6l_lsc::Control mesh;
++	a6l_lsc::controlMesh(lscTables_, level, lscStrength_, mesh);
++	if (!controls_->applyLsc(mesh)) {
++		if (++lscFailures_ >= 3)
++			LOG(Debayer, Error) << "A6L_HWISP: lens shading control failed 3 times, stopped writing it";
++		return;
++	}
++	lscFailures_ = 0;
++	lscSent_ = level;
++	if (lscAe_)
++		lscStatsGain_ = a6l_lsc::frameGain(lscTables_, mesh);
++	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading normal-mesh weight " << level << "/" << a6l_lsc::kLevels
++			   << " (gain " << gain << "), exposure statistics / " << lscStatsGain_;
++}
++
++/*
+  * A6L 0120: the per-session noise filter state, from configure() and again from start(): a restart without
+  * configure() (HAL flush) used to leave nrSession_ at -1, which switched the 0112 fix off for that session (L1).
+  */
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -26,6 +26,7 @@
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include "a6l_lsc.h"
+ #include "a6l_lut_session.h"
+ #include "debayer.h"
+ 
+@@ -57,6 +58,9 @@
+ 	void invalidateNoise() { nr_ = -1; bpc_ = -1; }
+ 	/* A6L 0120: capability bits of the kernel driver (camss 0005), 0 on older modules */
+ 	uint32_t caps() const { return caps_; }
++	/* A6L 0122: lens shading mesh (camss 0006) */
++	bool hasLsc() const;
++	bool applyLsc(const a6l_lsc::Control &mesh);
+ 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
+ 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
+ 	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
+@@ -104,6 +108,10 @@
+ 	Size patternSize(PixelFormat inputFormat) override;
+ 	void applyParams(const DebayerParams &params);
+ 	void beginNoiseSession();	/* A6L 0120 */
++	/* A6L 0122 */
++	void loadA6lStockTables(const std::string &tuningFile);
++	void configureLsc();
++	void updateLsc(float gain);
+ 
+ 	struct HwState {
+ 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
+@@ -167,6 +175,21 @@
+ 	/* A6L 0120 */
+ 	bool abfTrue_ = false;		/* kernel with camss 0005: the control is the wanted strength, no workaround */
+ 	int ownNr_ = -1;		/* this camera's last strength, written before its next STREAMON (0005 kernels) */
++	/* A6L 0122: lens shading (stock meshes from <tuning>_stock.yaml) */
++	a6l_lsc::Tables lscTables_;
++	bool lscStockGain_ = false;	/* stock's low-light control went by sensor gain: use its points */
++	float lscStockStart_ = 0.0f;
++	float lscStockEnd_ = 0.0f;
++	int lscStrength_ = 100;		/* persist.vendor.a6l.hwisp.lsc, percent */
++	float lscLlStart_ = 8.0f;	/* persist.vendor.a6l.hwisp.lsc.llstart / 100 */
++	float lscLlEnd_ = 12.0f;	/* persist.vendor.a6l.hwisp.lsc.llend / 100 */
++	bool lscAe_ = true;		/* persist.vendor.a6l.hwisp.lsc.ae */
++	bool lscLive_ = true;		/* kernel a6l_isp_lsc >= 2: meshes may change while streaming */
++	bool lscOn_ = false;		/* a correcting mesh is in the control for this stream */
++	int lscLevel_ = a6l_lsc::kLevels;	/* weight of the normal mesh wanted for the current gain */
++	int lscSent_ = -1;		/* weight of the mesh in the control */
++	float lscStatsGain_ = 1.0f;	/* frame-mean gain of the mesh in the control (1 = none / not compensated) */
++	unsigned int lscFailures_ = 0;
+ 	int lastNoiseLog_ = -1;
+ 	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */
+ 	unsigned int nrFailures_ = 0;

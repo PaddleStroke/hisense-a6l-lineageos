@@ -1,0 +1,87 @@
+--- a/src/android/a6l_dataspace.h
++++ b/src/android/a6l_dataspace.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L 0121: colour tag (Android dataspace) of the NV12 streams the HAL hands to a video encoder.
++ *
++ * The VFE pixel path produces full-range BT.601 YCbCr (kernel camss-vfe-4-8-isp.c isp48_write_ce(): Y = 0.299 R +
++ * 0.587 G + 0.114 B with offset 0, chroma centred on 128, encoder colour transform = identity with clamp 0..255), and
++ * the HAL only copies or scales it. A stream of format IMPLEMENTATION_DEFINED gets its dataspace from the consumer:
++ * a video encoder surface asks for limited-range BT.709 (or BT.601), and the HAL left that value alone, so every
++ * recording carried a tag that did not describe its samples (crushed blacks, clipped highlights, about +16 %
++ * contrast on playback: 11 Dec review, A1 "Video range tag").
++ *
++ * The tag is changed, not the data: one VFE output feeds preview, JPEG and video in the same session, and JPEG
++ * needs full-range BT.601 (JFIF). For IMPLEMENTATION_DEFINED streams the HAL is allowed to override the dataspace
++ * (camera3_stream_t::data_space is read back after configure_streams and reported as the stream's override).
++ *
++ * Header only, so that the host test (hwisp/tests/test_dataspace.cpp) compiles it without the HAL.
++ */
++
++#pragma once
++
++#include <stdint.h>
++
++namespace a6l_dataspace {
++
++/* system/graphics-base-v1.0.h: HAL_DATASPACE_V0_JFIF = STANDARD_BT601_625 | TRANSFER_SMPTE_170M | RANGE_FULL */
++constexpr int32_t kJfif = 146931712;
++/* camera3.h CAMERA3_STREAM_OUTPUT, graphics-base: HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, gralloc.h usage bit */
++constexpr int kStreamOutput = 0;
++constexpr int kFormatImplementationDefined = 0x22;
++constexpr uint32_t kUsageVideoEncoder = 0x00010000;
++
++/*
++ * mode (persist.vendor.a6l.camds): 0 = leave the consumer's dataspace (as before), 1 = video encoder streams
++ * (default), 2 = every IMPLEMENTATION_DEFINED NV12 output stream (also the preview surface).
++ * hwIsp: the VFE hardware ISP path is in use (persist.vendor.a6l.hwisp != 0); the software fallback is left alone.
++ * Returns the dataspace to store in the stream.
++ */
++inline int32_t streamDataspace(int mode, bool hwIsp, int streamType, int halFormat, bool nv12, uint32_t usage,
++			       int32_t current)
++{
++	if (mode <= 0 || !hwIsp || streamType != kStreamOutput || halFormat != kFormatImplementationDefined || !nv12)
++		return current;
++	if (mode == 1 && !(usage & kUsageVideoEncoder))
++		return current;
++	return kJfif;
++}
++
++} /* namespace a6l_dataspace */
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -10,6 +10,8 @@
+ #include "a6l_covering_source.h"
+ #include "libcamera/internal/a6l_stage_profile.h"
+ #include "libcamera/internal/a6l_fps_range.h"
++#include "libcamera/internal/a6l_hwisp.h"
++#include "a6l_dataspace.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -699,6 +701,24 @@
+ 		stream->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE;
+ 
+ 		/*
++		 * A6L 0121: the VFE output is full-range BT.601; tell the video encoder so (a6l_dataspace.h). The usage
++		 * bits are still the consumer's here. persist.vendor.a6l.camds: 0 off, 1 encoder streams, 2 all.
++		 */
++		{
++			const int32_t before = static_cast<int32_t>(stream->data_space);
++			const int32_t after = a6l_dataspace::streamDataspace(
++				a6l_flash::knob("persist.vendor.a6l.camds", 1),
++				a6lHwIspEnabled(), stream->stream_type,
++				stream->format, format == formats::NV12, stream->usage, before);
++			if (after != before) {
++				LOG(HAL, Info) << "A6L_DATASPACE: stream #" << i << " " << utils::hex(static_cast<uint32_t>(before))
++					       << " -> " << utils::hex(static_cast<uint32_t>(after))
++					       << " (full-range BT.601, usage " << utils::hex(stream->usage) << ")";
++				stream->data_space = static_cast<android_dataspace_t>(after);
++			}
++		}
++
++		/*
+ 		 * If a CameraStream with the same size and format as the
+ 		 * current stream has already been requested, associate the two.
+ 		 */

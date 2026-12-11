@@ -1,4 +1,4 @@
-d69025c159df473a0933e949e141236d832b71c9359148d9df8289c563697d65 *./README.md
+d080a89411bd455e4857b169b2f6d11d64472d4d19623a3fce9f048efa9f8031 *./README.md
 599aec2f57ae83636a7d159c0331ef7da046043bce2ff313b75481a2dbc507e5 *./patches/0030-a6l-simple-ipa-adjust-tuning-defaults.patch
 d10381408eb730137009b6e3a807c3d1e6079d9865259bc71ec3b6cc45fa06a9 *./patches/0031-a6l-simple-ipa-agc-tuning-target-highlight.patch
 bb6ac6ef154af22552fb22f5ba93a820e23843c5d264cb41b1e23b13ebfe2fff *./patches/0032-a6l-simple-ipa-adjust-black-point-drc.patch
@@ -28,6 +28,15 @@ e11d3e943ae238217acf35f9dd633e66634c38062a3bd898c16547ccb0c4299e *./patches/0115
 89373ab43e4a3c443f6432d83c70039d7214f5929d8d858c91217d4a9e7f0476 *./patches/0117-libcamera-a6l-hwisp-no-input-dmabuf-sync.patch
 c86403e039b74813ea3163a2c6844216c2a5bf1538a3dc73dd8f019a1c703ec0 *./patches/0118-libcamera-a6l-hal-keep-settings-light-preview.patch
 a9187b5b57dc04a78a73bb4945b6422d172e4260550db6e98dd01f9448078dd3 *./patches/0119-libcamera-a6l-hal-torch-flash.patch
+76024eb4de05b792fa56d438f71a477a6bd3ac5920d546f4b5c284266c866b78 *./patches/0120-libcamera-a6l-hwisp-abf-session-strength.patch
+e2f19683987b6c1ffa081cbdea3c05d12e996611661027e8c0db9cdf6ef99357 *./patches/0121-libcamera-a6l-hal-video-dataspace-full-range-bt601.patch
+750ac525e23ae5c2aa632b4ebfaf8313656b31a9a7cbe2ba7cff7d67a032dc11 *./patches/0122-libcamera-a6l-hwisp-lens-shading-stock-mesh.patch
 05355372a9abdcd0a08c571e42e83a5b95207a0cba4c54ecf617d86708a6c1c2 *./src/R14-TREE-SHA256SUMS
-e275ab4b5518d192ff8d56679dd437db34e5ec14124c68fdbb3c20c49564e028 *./src/debayer_hwisp.cpp
-b0712903ca916c82a80d272e80bda3d140b5e3c072545c1536bd114ba2538629 *./src/debayer_hwisp.h
+707b21b6d648f77b0da594825a3bb3efc6ce20fabe0818e97bd4fea69db6c203 *./src/a6l_lsc.h
+9866a1b2efff0686db15eab4dc7548bdd13a6651927fb517ed91ba88382d5fb8 *./src/debayer_hwisp.cpp
+8594b05165eed46accc46a522fd36cdd3ad3163b9706ada8931040b28ca3c2b2 *./src/debayer_hwisp.h
+e565a605b8fe689dd6fe311d07d57dd1e5c920a5e563e27a71bcb7e9e074f909 *./tests/run-tests.sh
+f71c1284b7b558f01af07f8a11cee8ec40bffd60232034b835ab8a40e8b4bf11 *./tests/test_dataspace.cpp
+5a35541c967c2566f7d5ffe7224dbf3a96603c0b9082c1aabaa4874f02f97f84 *./tests/test_extract.py
+9973d1f8b16505e7f982fcd17c55c52822600814ed0476f983531b552ce36aaf *./tests/test_lsc.cpp
+068db4bfbd313c0ca267384ae352810cebb711c723a05670f189a4700b0761e7 *./tools/extract_stock_tuning.py

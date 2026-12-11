@@ -19,8 +19,10 @@
 
 #include <linux/bits.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
+#include <linux/workqueue.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-subdev.h>
 
@@ -28,6 +30,7 @@
 #include "camss-vfe.h"
 #include "camss-vfe-4-8-isp.h"
 #include "camss-vfe-4-8-isp-gamma.h"
+#include "camss-vfe-4-8-isp-lsc.h"
 
 static int a6l_isp_dbg = 1;
 module_param(a6l_isp_dbg, int, 0644);
@@ -69,9 +72,28 @@ static uint a6l_isp_nr_def = 96;
 module_param(a6l_isp_nr_def, uint, 0444);
 MODULE_PARM_DESC(a6l_isp_nr_def, "A6L ISP: initial ABF strength control (0..255, 96 ~ the noise profile of 2.8x gain) until userspace sets it");
 
+/*
+ * Patch 0005 (11 Dec review, K1): the ABF noise table used to be built once per stream from whatever strength the
+ * previous camera session left in the control, and the blend register went the wrong way. Now the table follows the
+ * control while streaming: it is loaded into the bank the hardware does not read and the bank bit is switched, as
+ * abf48 does on stock. 0 keeps one table per stream, built for a6l_isp_nr_def (never for a value left behind).
+ */
+static int a6l_isp_abf_live = 1;
+module_param(a6l_isp_abf_live, int, 0644);
+MODULE_PARM_DESC(a6l_isp_abf_live, "A6L ISP: 1 = the ABF noise table follows the strength control while streaming (other bank, then bank switch; default), 0 = one table per stream built for a6l_isp_nr_def");
+
 static uint a6l_isp_bpc_def = 64;
 module_param(a6l_isp_bpc_def, uint, 0444);
 MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255, 64 = the 1x reference thresholds) until userspace sets it");
+
+/*
+ * Patch 0006: lens shading correction in the mesh rolloff block (mesh_rolloff44, after BLS, before the demosaic).
+ * Userspace sets the "ISP Lens Shading Mesh" control (the stock tuning's 17 x 13 mesh); with an all-1.0 mesh, or
+ * with this switch at 0, the block stays off.
+ */
+static int a6l_isp_lsc = 2;
+module_param(a6l_isp_lsc, int, 0644);
+MODULE_PARM_DESC(a6l_isp_lsc, "A6L ISP: lens shading correction: 0 = off, 1 = the mesh set before the stream starts, 2 = also follow mesh changes while streaming (inactive table bank + bank bit)");
 
 /* Module enable registers (bit layout repeated in the CGC override registers 0x2c/0x30/0x34/0x38) */
 #define ISP48_MODULE_LENS_EN		0x040
@@ -79,6 +101,7 @@ MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255
 #define ISP48_LENS_EN_CHROMA_UPSAMPLE	BIT(3)
 #define ISP48_LENS_EN_BPC		BIT(6)
 #define ISP48_LENS_EN_ABF		BIT(7)
+#define ISP48_LENS_EN_ROLLOFF		BIT(8)	/* isp_pipeline_reg.h ISP_ModuleEn: rolloff */
 #define ISP48_LENS_CGC_OVERRIDE		0x02c
 #define ISP48_LENS_EN_DEMOSAIC		BIT(10)
 #define ISP48_LENS_EN_BLS		BIT(11)
@@ -175,7 +198,25 @@ MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255
 #define ISP48_ABF_NOISE_PRSV_RB		0x648
 #define ISP48_DMI_ABF_STD_BANK0		0x0c
 #define ISP48_LENS_CGC_ABF		BIT(7)
+
+/*
+ * mesh_rolloff44 (include47/mesh_rolloff_reg.h: 0x6BC, 11 words; clock override 0x2C bit 8). Table banks:
+ * isp_pipeline_reg.h (isp48) ROLLOFF_RAM_L_GR_R_BANK0 0xE, L_GB_B_BANK0 0xF, L_GR_R_BANK1 0x12, L_GB_B_BANK1 0x13.
+ */
+#define ISP48_ROLLOFF_CFG		0x6bc
+#define ISP48_LENS_CGC_ROLLOFF		BIT(8)
+#define ISP48_DMI_ROLLOFF_GR_R_BANK0	0x0e
+#define ISP48_DMI_ROLLOFF_GB_B_BANK0	0x0f
+#define ISP48_DMI_ROLLOFF_GR_R_BANK1	0x12
+#define ISP48_DMI_ROLLOFF_GB_B_BANK1	0x13
 #define ISP48_ABF_STRENGTH_REF		80	/* filter_strength 0.3125 (9uQ8) of the reference chromatix */
+#define ISP48_ABF_PRESERVE_OFF		256	/* 9uQ8 1.0: all the noise is left in, i.e. nothing is filtered */
+/*
+ * A table bank may be rewritten only when the hardware no longer reads it. The bank bit takes effect at the frame
+ * start after the REG_UPDATE, so a second switch inside the same frame would rewrite the bank still in use (review
+ * K3). Two frames at the lowest frame rate libcamera uses (15 fps) are 134 ms.
+ */
+#define ISP48_BANK_GUARD_MS		200
 #define ISP48_ABF_NR_REF		192	/* control value of the reference 8x-gain noise profile */
 
 /*
@@ -215,6 +256,7 @@ enum { ISP48_BAYER_RGRGRG, ISP48_BAYER_GRGRGR, ISP48_BAYER_BGBGBG, ISP48_BAYER_G
 #define ISP48_APPLY_DGAIN	BIT(4)
 #define ISP48_APPLY_NR		BIT(5)
 #define ISP48_APPLY_BPC		BIT(6)
+#define ISP48_APPLY_LSC		BIT(7)
 
 bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern)
 {
@@ -441,10 +483,23 @@ static void isp48_abf_lut(u32 *lut, unsigned int nr)
 	}
 }
 
-/* Blend strength (0x644/0x648 lo, slope 0, shift 10): the reference 0.3125 at the session's LUT strength */
+/*
+ * 0x644/0x648 [8:0] are abf48's noise-PRESERVE weights (ISP_ABF34_NoisePrsvCfg lo_grgb / lo_rb, 9uQ8 =
+ * 256 x chromatix filter_strength_lo, "how much noise is left in the result"): a SMALLER value filters more.
+ * Table built for the current strength: the reference 0.3125. Table built for another strength (a switch is pending,
+ * or a6l_isp_abf_live=0): scaled so that a higher strength still filters more. Strength 0: nothing is filtered.
+ */
+static u32 isp48_abf_preserve(unsigned int nr, unsigned int nr_lut)
+{
+	if (!nr || !nr_lut)
+		return ISP48_ABF_PRESERVE_OFF;
+	return clamp_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * nr_lut, nr), 16, ISP48_ABF_PRESERVE_OFF);
+}
+
+/* slope 0, shift 10: the same weight below and above the anchors */
 static void isp48_abf_strength(struct vfe_device *vfe, const struct vfe48_isp *isp)
 {
-	u32 s = isp->nr_session ? min_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * isp->nr, isp->nr_session), 256) : 0;
+	u32 s = isp48_abf_preserve(isp->nr, isp->nr_lut);
 
 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, (10 << 24) | s);
 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, (10 << 24) | s);
@@ -454,13 +509,85 @@ static void isp48_abf_load_lut(struct vfe_device *vfe, struct vfe48_isp *isp, un
 {
 	u32 lut[A6L_ISP_ABF_LUT_ENTRIES];
 
-	isp48_abf_lut(lut, isp->nr_session);
+	isp48_abf_lut(lut, isp->nr_lut);
 	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
 	wmb();
 	isp48_dmi_write32(vfe, ISP48_DMI_ABF_STD_BANK0 + bank, lut, ARRAY_SIZE(lut));
 	wmb();
 	isp_clr(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
 	isp->abf_bank = bank;
+	isp->abf_bank_jiffies = jiffies;
+}
+
+static bool isp48_bank_guard_ok(unsigned long last)
+{
+	return time_after_eq(jiffies, last + msecs_to_jiffies(ISP48_BANK_GUARD_MS));
+}
+
+/* Runs isp48_bank_work() when the guard time of a bank switched at "last" is over */
+static void isp48_bank_defer(struct vfe48_isp *isp, unsigned long last)
+{
+	unsigned long due = last + msecs_to_jiffies(ISP48_BANK_GUARD_MS) + 1;
+
+	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : 1);
+}
+
+/*
+ * Patch 0006: resample the mesh onto the hardware grid of this frame size, load both tables into "bank", then
+ * the 11 config words with the bank bit (mesh_rolloff44_store_hw_update: clock override, GR_R table, GB_B table,
+ * config). Called with output_lock held; the scratch buffers live in the state structure.
+ */
+static void isp48_lsc_load(struct vfe_device *vfe, struct vfe48_isp *isp, unsigned int bank)
+{
+	const unsigned int points = (isp->lsc_grid.nx + 1) * (isp->lsc_grid.ny + 1);
+	u32 cfg[ISP48_LSC_CFG_WORDS];
+	unsigned int c, i;
+
+	for (c = 0; c < ISP48_LSC_CHANNELS; c++)
+		isp48_lsc_resample(&isp->lsc_mesh[c * ISP48_LSC_POINTS], isp->lsc_w, isp->lsc_h, &isp->lsc_grid,
+				   isp->lsc_ext, isp->lsc_hw[c]);
+	isp48_lsc_cfg(&isp->lsc_grid, bank, cfg);
+
+	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ROLLOFF);
+	wmb();
+	isp48_lsc_pack(isp->lsc_hw[0], isp->lsc_hw[1], points, isp->lsc_tbl);	/* R | Gr << 13 */
+	isp48_dmi_write32(vfe, bank ? ISP48_DMI_ROLLOFF_GR_R_BANK1 : ISP48_DMI_ROLLOFF_GR_R_BANK0, isp->lsc_tbl,
+			  ISP48_LSC_POINTS);
+	isp48_lsc_pack(isp->lsc_hw[3], isp->lsc_hw[2], points, isp->lsc_tbl);	/* B | Gb << 13 */
+	isp48_dmi_write32(vfe, bank ? ISP48_DMI_ROLLOFF_GB_B_BANK1 : ISP48_DMI_ROLLOFF_GB_B_BANK0, isp->lsc_tbl,
+			  ISP48_LSC_POINTS);
+	wmb();
+	isp_clr(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ROLLOFF);
+	for (i = 0; i < ISP48_LSC_CFG_WORDS; i++)
+		isp_w(vfe, ISP48_ROLLOFF_CFG + 4 * i, cfg[i]);
+	isp->lsc_bank = bank;
+	isp->lsc_bank_jiffies = jiffies;
+	isp->lsc_dirty = false;
+}
+
+/* A new mesh while streaming: the other bank, at most once per guard time (as isp48_abf_follow) */
+static bool isp48_lsc_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
+{
+	if (!isp->lsc_on || a6l_isp_lsc < 2 || !isp->lsc_dirty)
+		return false;
+	if (!isp48_bank_guard_ok(isp->lsc_bank_jiffies)) {
+		isp48_bank_defer(isp, isp->lsc_bank_jiffies);
+		return false;
+	}
+	isp48_lsc_load(vfe, isp, !isp->lsc_bank);
+	return true;
+}
+
+static void isp48_lsc_store(struct vfe48_isp *isp, const u16 *mesh)
+{
+	unsigned int i;
+
+	memcpy(isp->lsc_mesh, mesh, sizeof(isp->lsc_mesh));
+	isp->lsc_unity = true;
+	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
+		if (isp->lsc_mesh[i] != ISP48_LSC_UNITY)
+			isp->lsc_unity = false;
+	isp->lsc_dirty = true;
 }
 
 /* Full ABF programming at stream start (bank 0), w x h = CAMIF frame (radial centre) */
@@ -528,26 +655,62 @@ static void isp48_write_bpc(struct vfe_device *vfe, const struct vfe48_isp *isp)
 	isp_w(vfe, ISP48_BPC_CFG6, 64 | (32 << 8) | (off << 16));	/* Fmax 1.0 (Q6), Fmin 32 */
 }
 
+/*
+ * Patch 0005: bring the ABF noise table to the current strength. Stream start: bank 0. Streaming: the other bank,
+ * then the bank bit, at most once per guard time; a change that comes earlier is done by isp48_bank_work().
+ * Returns true when registers were written.
+ */
+static bool isp48_abf_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
+{
+	if (!isp->abf_on || !a6l_isp_abf_live || !isp->nr || isp->nr == isp->nr_lut)
+		return false;
+	if (!isp48_bank_guard_ok(isp->abf_bank_jiffies)) {
+		isp48_bank_defer(isp, isp->abf_bank_jiffies);
+		return false;
+	}
+	isp->nr_lut = isp->nr;
+	isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
+	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
+	isp48_abf_strength(vfe, isp);
+	return true;
+}
+
 static void isp48_apply_nf(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
 {
-	if (isp->nr_session && (what & ISP48_APPLY_NR)) {
-		if (live && a6l_isp_live_lut && isp->nr && isp->nr != isp->nr_session) {
-			/* new noise LUT into the inactive bank, then select it (abf48 bank toggle) */
-			isp->nr_session = isp->nr;
-			isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
-			isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
-		}
+	if (isp->abf_on && (what & ISP48_APPLY_NR)) {
+		if (live)
+			isp48_abf_follow(vfe, isp);
 		isp48_abf_strength(vfe, isp);
 	}
-	if (isp->nr_session && (what & ISP48_APPLY_BLS))
+	if (isp->abf_on && (what & ISP48_APPLY_BLS))
 		isp_w(vfe, ISP48_ABF_BPC_CFG1, 4 | (4 << 4) | (min_t(u32, isp->black, 4095) << 8));
 	if (isp->bpc_session && (what & (ISP48_APPLY_BPC | ISP48_APPLY_WB | ISP48_APPLY_BLS)))
 		isp48_write_bpc(vfe, isp);
 }
 
+/* A table change that had to wait for the guard time (process context) */
+static void isp48_bank_work(struct work_struct *work)
+{
+	struct vfe48_isp *isp = container_of(to_delayed_work(work), struct vfe48_isp, bank_work);
+	struct vfe_device *vfe = container_of(isp, struct vfe_device, a6l_isp);
+	unsigned long flags;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (isp->live && vfe->power_count > 0) {
+		bool abf = isp48_abf_follow(vfe, isp);
+		bool lsc = isp48_lsc_follow(vfe, isp);
+
+		if (abf || lsc)
+			vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
 static void isp48_apply(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
 {
 	isp48_apply_nf(vfe, isp, what, live);
+	if (live && (what & ISP48_APPLY_LSC))
+		isp48_lsc_follow(vfe, isp);
 	if (what & ISP48_APPLY_BLS)
 		isp48_write_bls(vfe, isp);
 	if (what & (ISP48_APPLY_DGAIN | ISP48_APPLY_BLS))
@@ -580,20 +743,27 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 		return;
 
 	isp->pattern = pattern;
-	isp->nr_session = 0;
+	isp->abf_on = false;
+	isp->nr_lut = 0;
 	isp->bpc_session = false;
+	isp->lsc_on = false;
 	isp48_write_demux(vfe, isp, pattern);
 	isp48_write_demosaic(vfe, isp);
 	isp48_write_ce(vfe);
 	isp48_apply(vfe, isp, ISP48_APPLY_BLS | ISP48_APPLY_CCM | ISP48_APPLY_GAMMA, false);
 
 	lens = readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN);
-	lens &= ~(ISP48_LENS_EN_CHROMA_UPSAMPLE | ISP48_LENS_EN_ABF | ISP48_LENS_EN_BPC);
+	lens &= ~(ISP48_LENS_EN_CHROMA_UPSAMPLE | ISP48_LENS_EN_ABF | ISP48_LENS_EN_BPC | ISP48_LENS_EN_ROLLOFF);
 	lens |= ISP48_LENS_EN_DEMUX | ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC;
 
-	/* Round 6: noise filters with the strengths current at stream start */
-	if ((a6l_isp_nf & 1) && isp->nr) {
-		isp->nr_session = isp->nr;
+	/*
+	 * Round 6: noise filters. Patch 0005: the ABF is on in every stream (a strength of 0 at stream start no longer
+	 * leaves the whole session without it); with strength 0 its preserve weight is 1.0, and the table is built for
+	 * the default strength until the control says otherwise.
+	 */
+	if (a6l_isp_nf & 1) {
+		isp->abf_on = true;
+		isp->nr_lut = a6l_isp_abf_live && isp->nr ? isp->nr : clamp_t(uint, a6l_isp_nr_def, 1, 255);
 		isp48_write_abf(vfe, isp, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height);
 		lens |= ISP48_LENS_EN_ABF;
 	}
@@ -601,6 +771,15 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 		isp->bpc_session = true;
 		isp48_write_bpc(vfe, isp);
 		lens |= ISP48_LENS_EN_BPC;
+	}
+	/* Patch 0006: lens shading, tables in bank 0 */
+	if (a6l_isp_lsc > 0 && !isp->lsc_unity &&
+	    isp48_lsc_grid(line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height, &isp->lsc_grid)) {
+		isp->lsc_w = line->fmt[MSM_VFE_PAD_SINK].width;
+		isp->lsc_h = line->fmt[MSM_VFE_PAD_SINK].height;
+		isp48_lsc_load(vfe, isp, 0);
+		isp->lsc_on = true;
+		lens |= ISP48_LENS_EN_ROLLOFF;
 	}
 	isp_w(vfe, ISP48_MODULE_LENS_EN, lens);
 	isp_w(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_CE |
@@ -615,14 +794,21 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 
 	if (a6l_isp_dbg)
 		dev_info(vfe->camss->dev,
-			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u\n",
+			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
 			 vfe->id, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height,
 			 pattern, readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN),
 			 readl_relaxed(vfe->base + ISP48_MODULE_COLOR_EN), readl_relaxed(vfe->base + 0x04c),
 			 readl_relaxed(vfe->base + 0x050), readl_relaxed(vfe->base + ISP48_BLS_CFG),
 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG0),
 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG1),
-			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->nr_session, isp->bpc_session ? isp->bpc : 0);
+			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->abf_on ? isp->nr : 0,
+			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut,
+			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff,
+			 isp->lsc_on ? "on" : isp->lsc_unity ? "off (no mesh)" : "off",
+			 isp->lsc_on ? isp->lsc_grid.nx : 0, isp->lsc_on ? isp->lsc_grid.ny : 0,
+			 isp->lsc_on ? isp->lsc_grid.sgh : 0, isp->lsc_on ? isp->lsc_grid.sgv : 0,
+			 isp->lsc_on ? 1U << isp->lsc_grid.level : 0,
+			 isp->lsc_on ? readl_relaxed(vfe->base + ISP48_ROLLOFF_CFG) : 0);
 }
 
 /* Called from vfe_set_module_cfg(vfe, 0) (output_lock held) */
@@ -632,10 +818,12 @@ void vfe48_isp_disable(struct vfe_device *vfe)
 	if (a6l_isp_dbg >= 2 && vfe->a6l_isp.bpc_session)
 		dev_info(vfe->camss->dev, "A6L_ISP vfe%u BPC corrected (last frame): hot %u cold %u\n", vfe->id,
 			 readl_relaxed(vfe->base + ISP48_BPC_STATS) & 0xffff, readl_relaxed(vfe->base + ISP48_BPC_STATS) >> 16);
-	vfe->a6l_isp.nr_session = 0;
+	vfe->a6l_isp.abf_on = false;
+	vfe->a6l_isp.nr_lut = 0;
 	vfe->a6l_isp.bpc_session = false;
+	vfe->a6l_isp.lsc_on = false;
 	isp_clr(vfe, ISP48_MODULE_LENS_EN, ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC | ISP48_LENS_EN_ABF |
-		ISP48_LENS_EN_BPC);
+		ISP48_LENS_EN_BPC | ISP48_LENS_EN_ROLLOFF);
 	isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_GAMMA | ISP48_COLOR_EN_CE);
 	isp_clr(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
 	if (a6l_isp_dbg >= 2)
@@ -651,6 +839,10 @@ void vfe48_isp_power(struct vfe_device *vfe, bool on)
 {
 	unsigned long flags;
 	bool was;
+
+	/* 0005: no table change may run after the clocks are off (the work itself checks "live" under the lock) */
+	if (!on && vfe->a6l_isp.hdl_ready)
+		cancel_delayed_work_sync(&vfe->a6l_isp.bank_work);
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	was = vfe->a6l_isp.live;
@@ -712,6 +904,9 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		isp->bpc = ctrl->val;
 		what = ISP48_APPLY_BPC;
 		break;
+	case A6L_CID_ISP_LSC_MESH:
+		what = ISP48_APPLY_LSC;		/* stored below, under the lock: the bank work reads it */
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -719,6 +914,8 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	/* Not streaming: the value is used at the next stream start */
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	live = isp->live && vfe->power_count > 0;
+	if (ctrl->id == A6L_CID_ISP_LSC_MESH)
+		isp48_lsc_store(isp, ctrl->p_new.p_u16);
 	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
 		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
 		deferred = true;
@@ -776,11 +973,21 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->live = false;
 	isp->nr = min_t(uint, a6l_isp_nr_def, 255);
 	isp->bpc = min_t(uint, a6l_isp_bpc_def, 255);
-	isp->nr_session = 0;
+	isp->abf_on = false;
+	isp->nr_lut = 0;
 	isp->bpc_session = false;
 	isp->abf_bank = 0;
+	isp->abf_bank_jiffies = jiffies;
+	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
+		isp->lsc_mesh[i] = ISP48_LSC_UNITY;
+	isp->lsc_unity = true;
+	isp->lsc_on = false;
+	isp->lsc_dirty = false;
+	isp->lsc_bank = 0;
+	isp->lsc_bank_jiffies = jiffies;
+	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
 
-	v4l2_ctrl_handler_init(hdl, 20);
+	v4l2_ctrl_handler_init(hdl, 25);
 
 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
 	cfg.name = "ISP Black Level";
@@ -832,7 +1039,7 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	/* DEMUX digital gain, Q10 (1024 = 1.0, max 31.99) */
 	v4l2_ctrl_new_std(hdl, &vfe48_isp_ctrl_ops, V4L2_CID_DIGITAL_GAIN, 1024, 32767, 1, 1024);
 
-	/* Round 6: noise filter strengths (0 = off); the LUT strength is fixed per stream, the blend follows live */
+	/* Round 6: noise filter strengths (0 = off). Patch 0005: the ABF table and blend follow the control live */
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.ops = &vfe48_isp_ctrl_ops;
 	cfg.type = V4L2_CTRL_TYPE_INTEGER;
@@ -846,6 +1053,37 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	cfg.id = A6L_CID_ISP_BPC;
 	cfg.name = "ISP Bad Pixel Correction";
 	cfg.def = isp->bpc;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	/*
+	 * Patch 0006: lens shading mesh, the stock tuning's layout: R, Gr, Gb, B, each 17 x 13 gains row-major over
+	 * the full sensor area, Q12 (4096 = 1.0, the default: block off).
+	 */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.id = A6L_CID_ISP_LSC_MESH;
+	cfg.name = "ISP Lens Shading Mesh";
+	cfg.type = V4L2_CTRL_TYPE_U16;
+	cfg.min = ISP48_LSC_UNITY;
+	cfg.max = ISP48_LSC_MAX;
+	cfg.step = 1;
+	cfg.def = ISP48_LSC_UNITY;
+	cfg.dims[0] = A6L_ISP_LSC_MESH_ENTRIES;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	/*
+	 * Patch 0005: what this driver version does, for userspace (libcamera DebayerHwIsp) to adapt: with
+	 * A6L_ISP_CAP_ABF_STRENGTH the noise control is the wanted strength at any time (no carry-over, no inverted
+	 * blend), so the 0112 workaround must not be applied.
+	 */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.type = V4L2_CTRL_TYPE_BITMASK;
+	cfg.flags = V4L2_CTRL_FLAG_READ_ONLY;
+	cfg.id = A6L_CID_ISP_CAPS;
+	cfg.name = "ISP Capabilities";
+	cfg.max = A6L_ISP_CAPS;
+	cfg.def = A6L_ISP_CAPS;
 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 
 	if (hdl->error) {
@@ -863,6 +1101,7 @@ void vfe48_isp_free_ctrls(struct vfe_device *vfe)
 {
 	if (!vfe->a6l_isp.hdl_ready)
 		return;
+	cancel_delayed_work_sync(&vfe->a6l_isp.bank_work);
 	v4l2_ctrl_handler_free(&vfe->a6l_isp.hdl);
 	vfe->a6l_isp.hdl_ready = false;
 }
