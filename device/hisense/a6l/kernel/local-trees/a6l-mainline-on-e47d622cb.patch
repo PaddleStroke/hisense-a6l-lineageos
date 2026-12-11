@@ -1,0 +1,2162 @@
+diff --git a/drivers/base/dd.c b/drivers/base/dd.c
+index 60c005223..9c036c672 100644
+--- a/drivers/base/dd.c
++++ b/drivers/base/dd.c
+@@ -17,6 +17,8 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/of.h>
++#include <linux/a6l_probe.h>
+ #include <linux/device.h>
+ #include <linux/delay.h>
+ #include <linux/dma-map-ops.h>
+@@ -618,6 +620,60 @@ static void device_remove(struct device *dev)
+ 		dev->driver->remove(dev);
+ }
+ 
++/* Temporary diagnostic only: all call sites are sleepable probe paths.
++ * No register access or power-policy change; bound total added delay to 16s.
++ */
++static bool a6l_storage_trace;
++static atomic_t a6l_storage_checkpoints = ATOMIC_INIT(0);
++
++static int __init a6l_storage_trace_setup(char *value)
++{
++	return kstrtobool(value, &a6l_storage_trace);
++}
++early_param("a6l_storage_trace", a6l_storage_trace_setup);
++
++void a6l_storage_checkpoint(struct device *dev, const char *stage)
++{
++	int index;
++
++	if (!a6l_storage_trace || !of_machine_is_compatible("hisense,hlte730t") ||
++	    strcmp(dev_name(dev), "c0c4000.mmc"))
++		return;
++	index = atomic_inc_return(&a6l_storage_checkpoints);
++	if (index > 96)
++		return;
++	dev_info(dev, "A6L_STORAGE_CHECKPOINT %d %s pause_ms=0\n", index, stage);
++	/* V29: known-good setup no longer needs per-checkpoint delays. */
++}
++EXPORT_SYMBOL_GPL(a6l_storage_checkpoint);
++
++/* Diagnostic printk only: no sleeps, allocations or hardware accesses. */
++static atomic_t a6l_storage_events = ATOMIC_INIT(0);
++
++void a6l_storage_event(struct device *dev, const char *stage, unsigned int value)
++{
++	int index;
++
++	if (!a6l_storage_trace || !of_machine_is_compatible("hisense,hlte730t") ||
++	    strcmp(dev_name(dev), "c0c4000.mmc"))
++		return;
++	index = atomic_inc_return(&a6l_storage_events);
++	if (index > 256)
++		return;
++	dev_info(dev, "A6L_STORAGE_EVENT %d %s value=%08x\n", index, stage, value);
++}
++EXPORT_SYMBOL_GPL(a6l_storage_event);
++
++/* Temporary RAM-only diagnostic; the opted-in request remains pending. */
++bool a6l_storage_hold_cmd0(struct device *dev)
++{
++	return a6l_storage_trace &&
++	       of_machine_is_compatible("hisense,hlte730t") &&
++	       !strcmp(dev_name(dev), "c0c4000.mmc");
++}
++EXPORT_SYMBOL_GPL(a6l_storage_hold_cmd0);
++
++
+ static int call_driver_probe(struct device *dev, const struct device_driver *drv)
+ {
+ 	int ret = 0;
+@@ -665,6 +721,7 @@ static int really_probe(struct device *dev, const struct device_driver *drv)
+ 		return -EPROBE_DEFER;
+ 	}
+ 
++	a6l_storage_checkpoint(dev, "check_suppliers");
+ 	link_ret = device_links_check_suppliers(dev);
+ 	if (link_ret == -EPROBE_DEFER)
+ 		return link_ret;
+@@ -681,11 +738,13 @@ static int really_probe(struct device *dev, const struct device_driver *drv)
+ 	device_set_driver(dev, drv);
+ 
+ 	/* If using pinctrl, bind pins now before probing */
++	a6l_storage_checkpoint(dev, "pinctrl_bind");
+ 	ret = pinctrl_bind_pins(dev);
+ 	if (ret)
+ 		goto pinctrl_bind_failed;
+ 
+ 	if (dev->bus->dma_configure) {
++		a6l_storage_checkpoint(dev, "dma_configure");
+ 		ret = dev->bus->dma_configure(dev);
+ 		if (ret)
+ 			goto pinctrl_bind_failed;
+@@ -698,11 +757,13 @@ static int really_probe(struct device *dev, const struct device_driver *drv)
+ 	}
+ 
+ 	if (dev->pm_domain && dev->pm_domain->activate) {
++		a6l_storage_checkpoint(dev, "power_domain_activate");
+ 		ret = dev->pm_domain->activate(dev);
+ 		if (ret)
+ 			goto probe_failed;
+ 	}
+ 
++	a6l_storage_checkpoint(dev, "call_driver_probe");
+ 	ret = call_driver_probe(dev, drv);
+ 	if (ret) {
+ 		/*
+@@ -782,6 +843,8 @@ static int really_probe_debug(struct device *dev, const struct device_driver *dr
+ 	ktime_t calltime, rettime;
+ 	int ret;
+ 
++	printk(KERN_DEBUG "A6L probe begin %s driver %s\n",
++	       dev_name(dev), drv->name);
+ 	calltime = ktime_get();
+ 	ret = really_probe(dev, drv);
+ 	rettime = ktime_get();
+@@ -857,10 +920,13 @@ static int __driver_probe_device(const struct device_driver *drv, struct device
+ 	dev_dbg(dev, "bus: '%s': %s: matched device with driver %s\n",
+ 		drv->bus->name, __func__, drv->name);
+ 
++	a6l_storage_checkpoint(dev, "runtime_get_suppliers");
+ 	pm_runtime_get_suppliers(dev);
++	a6l_storage_checkpoint(dev, "runtime_get_parent");
+ 	if (dev->parent)
+ 		pm_runtime_get_sync(dev->parent);
+ 
++	a6l_storage_checkpoint(dev, "runtime_barrier");
+ 	pm_runtime_barrier(dev);
+ 	if (initcall_debug)
+ 		ret = really_probe_debug(dev, drv);
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+index 29e80e5f9..3878c13c4 100644
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -13,6 +13,7 @@
+ #include <linux/completion.h>
+ #include <linux/device.h>
+ #include <linux/delay.h>
++#include <linux/a6l_probe.h>
+ #include <linux/pagemap.h>
+ #include <linux/err.h>
+ #include <linux/leds.h>
+@@ -218,6 +219,8 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ 	int err;
+ 
+ 	/* Assumes host controller has been runtime resumed by mmc_claim_host */
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_retune");
+ 	err = mmc_retune(host);
+ 	if (err) {
+ 		mrq->cmd->error = err;
+@@ -253,11 +256,15 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ 		reinit_completion(&mrq->cmd_completion);
+ 	}
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_trace_request");
+ 	trace_mmc_request_start(host, mrq);
+ 
+ 	if (host->cqe_on)
+ 		host->cqe_ops->cqe_off(host);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_host_request");
+ 	host->ops->request(host, mrq);
+ }
+ 
+@@ -350,6 +357,8 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ 
+ 	WARN_ON(!host->claimed);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_prepare_request");
+ 	err = mmc_mrq_prep(host, mrq);
+ 	if (err)
+ 		return err;
+@@ -357,7 +366,11 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ 	if (host->uhs2_sd_tran)
+ 		mmc_uhs2_prepare_cmd(host, mrq);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_led_trigger");
+ 	led_trigger_event(host->led, LED_FULL);
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_dispatch_request");
+ 	__mmc_start_request(host, mrq);
+ 
+ 	return 0;
+@@ -385,11 +398,15 @@ static int __mmc_start_req(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	int err;
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_ongoing_transfer");
+ 	mmc_wait_ongoing_tfr_cmd(host);
+ 
+ 	init_completion(&mrq->completion);
+ 	mrq->done = mmc_wait_done;
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_mmc_start_request");
+ 	err = mmc_start_request(host, mrq);
+ 	if (err) {
+ 		mrq->cmd->error = err;
+@@ -613,10 +630,16 @@ EXPORT_SYMBOL(mmc_is_req_done);
+  */
+ void mmc_wait_for_req(struct mmc_host *host, struct mmc_request *mrq)
+ {
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_start_request");
+ 	__mmc_start_req(host, mrq);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_completion");
+ 	if (!mrq->cap_cmd_during_tfr)
+ 		mmc_wait_for_req_done(host, mrq);
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_completion_returned");
+ }
+ EXPORT_SYMBOL(mmc_wait_for_req);
+ 
+@@ -642,8 +665,12 @@ int mmc_wait_for_cmd(struct mmc_host *host, struct mmc_command *cmd, int retries
+ 	mrq.cmd = cmd;
+ 	cmd->data = NULL;
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_request");
+ 	mmc_wait_for_req(host, &mrq);
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_request_returned");
+ 	return cmd->error;
+ }
+ 
+@@ -1340,13 +1367,16 @@ void mmc_power_up(struct mmc_host *host, u32 ocr)
+ 	if (host->ios.power_mode == MMC_POWER_ON)
+ 		return;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "power_sequence_pre");
+ 	mmc_pwrseq_pre_power_on(host);
+ 
+ 	host->ios.vdd = fls(ocr) - 1;
+ 	host->ios.power_mode = MMC_POWER_UP;
+ 	/* Set initial state and call mmc_set_ios */
++	a6l_storage_checkpoint(mmc_dev(host), "power_initial_ios");
+ 	mmc_set_initial_state(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "power_initial_signal_voltage");
+ 	mmc_set_initial_signal_voltage(host);
+ 
+ 	/*
+@@ -1355,11 +1385,13 @@ void mmc_power_up(struct mmc_host *host, u32 ocr)
+ 	 */
+ 	mmc_delay(host->ios.power_delay_ms);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "power_sequence_post");
+ 	mmc_pwrseq_post_power_on(host);
+ 
+ 	host->ios.clock = host->f_init;
+ 
+ 	host->ios.power_mode = MMC_POWER_ON;
++	a6l_storage_checkpoint(mmc_dev(host), "power_clock_on_ios");
+ 	mmc_set_ios(host);
+ 
+ 	/*
+@@ -2048,10 +2080,13 @@ EXPORT_SYMBOL(mmc_set_blocklen);
+ 
+ static void mmc_hw_reset_for_init(struct mmc_host *host)
+ {
++	a6l_storage_checkpoint(mmc_dev(host), "scan_reset_sequence");
+ 	mmc_pwrseq_reset(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_reset_capabilities");
+ 	if (!(host->caps & MMC_CAP_HW_RESET) || !host->ops->card_hw_reset)
+ 		return;
++	a6l_storage_checkpoint(mmc_dev(host), "scan_reset_card");
+ 	host->ops->card_hw_reset(host);
+ }
+ 
+@@ -2103,12 +2138,14 @@ static int mmc_rescan_try_freq(struct mmc_host *host, unsigned freq)
+ 	pr_debug("%s: %s: trying to init card at %u Hz\n",
+ 		mmc_hostname(host), __func__, host->f_init);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_power_up");
+ 	mmc_power_up(host, host->ocr_avail);
+ 
+ 	/*
+ 	 * Some eMMCs (with VCCQ always on) may not be reset after power up, so
+ 	 * do a hardware reset if possible.
+ 	 */
++	a6l_storage_checkpoint(mmc_dev(host), "scan_hardware_reset");
+ 	mmc_hw_reset_for_init(host);
+ 
+ 	/*
+@@ -2117,11 +2154,14 @@ static int mmc_rescan_try_freq(struct mmc_host *host, unsigned freq)
+ 	 * should be ignored by SD/eMMC cards.
+ 	 * Skip it if we already know that we do not support SDIO commands
+ 	 */
++	a6l_storage_checkpoint(mmc_dev(host), "scan_sdio_reset");
+ 	if (!(host->caps2 & MMC_CAP2_NO_SDIO))
+ 		sdio_reset(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_go_idle");
+ 	mmc_go_idle(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_interface_condition");
+ 	if (!(host->caps2 & MMC_CAP2_NO_SD)) {
+ 		if (mmc_send_if_cond_pcie(host, host->ocr_avail))
+ 			goto out;
+@@ -2130,14 +2170,17 @@ static int mmc_rescan_try_freq(struct mmc_host *host, unsigned freq)
+ 	}
+ 
+ 	/* Order's important: probe SDIO, then SD, then MMC */
++	a6l_storage_checkpoint(mmc_dev(host), "scan_attach_sdio");
+ 	if (!(host->caps2 & MMC_CAP2_NO_SDIO))
+ 		if (!mmc_attach_sdio(host))
+ 			return 0;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_attach_sd");
+ 	if (!(host->caps2 & MMC_CAP2_NO_SD))
+ 		if (!mmc_attach_sd(host))
+ 			return 0;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_attach_mmc");
+ 	if (!(host->caps2 & MMC_CAP2_NO_MMC))
+ 		if (!mmc_attach_mmc(host))
+ 			return 0;
+@@ -2255,6 +2298,7 @@ void mmc_rescan(struct work_struct *work)
+ 		container_of(work, struct mmc_host, detect.work);
+ 	int i;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_entry");
+ 	if (host->rescan_disable)
+ 		return;
+ 
+@@ -2280,7 +2324,9 @@ void mmc_rescan(struct work_struct *work)
+ 	if (host->bus_ops != NULL)
+ 		goto out;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "scan_claim_host");
+ 	mmc_claim_host(host);
++	a6l_storage_checkpoint(mmc_dev(host), "scan_claimed_check_presence");
+ 	if (mmc_card_is_removable(host) && host->ops->get_cd &&
+ 			host->ops->get_cd(host) == 0) {
+ 		mmc_power_off(host);
+@@ -2301,6 +2347,7 @@ void mmc_rescan(struct work_struct *work)
+ 	 * while initializing the legacy SD interface. Therefore, let's start
+ 	 * with UHS-II for now.
+ 	 */
++	a6l_storage_checkpoint(mmc_dev(host), "scan_uhs2_check");
+ 	if (!mmc_attach_sd_uhs2(host)) {
+ 		mmc_release_host(host);
+ 		goto out;
+@@ -2313,6 +2360,7 @@ void mmc_rescan(struct work_struct *work)
+ 				continue;
+ 			freq = host->f_max;
+ 		}
++		a6l_storage_checkpoint(mmc_dev(host), "scan_try_frequency");
+ 		if (!mmc_rescan_try_freq(host, max(freq, host->f_min)))
+ 			break;
+ 		if (freqs[i] <= host->f_min)
+@@ -2345,12 +2393,17 @@ void mmc_start_host(struct mmc_host *host)
+ 	host->rescan_disable = 0;
+ 
+ 	if (power_up) {
++		a6l_storage_checkpoint(mmc_dev(host), "mmc_claim_before_power");
+ 		mmc_claim_host(host);
++		a6l_storage_checkpoint(mmc_dev(host), "mmc_initial_power_up");
+ 		mmc_power_up(host, host->ocr_avail);
++		a6l_storage_checkpoint(mmc_dev(host), "mmc_initial_power_returned");
+ 		mmc_release_host(host);
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_card_detect_irq");
+ 	mmc_gpiod_request_cd_irq(host);
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_schedule_scan");
+ 	_mmc_detect_change(host, 0, false);
+ }
+ 
+diff --git a/drivers/mmc/core/host.c b/drivers/mmc/core/host.c
+index b7ce3137d..80ecc6bf4 100644
+--- a/drivers/mmc/core/host.c
++++ b/drivers/mmc/core/host.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/device.h>
++#include <linux/a6l_probe.h>
+ #include <linux/err.h>
+ #include <linux/idr.h>
+ #include <linux/of.h>
+@@ -650,19 +651,25 @@ int mmc_add_host(struct mmc_host *host)
+ {
+ 	int err;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_validate_caps");
+ 	err = mmc_validate_host_caps(host);
+ 	if (err)
+ 		return err;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_device_add");
+ 	err = device_add(&host->class_dev);
+ 	if (err)
+ 		return err;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_led_trigger");
+ 	led_trigger_register_simple(dev_name(&host->class_dev), &host->led);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_debugfs");
+ 	mmc_add_host_debugfs(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_start");
+ 	mmc_start_host(host);
++	a6l_storage_checkpoint(mmc_dev(host), "mmc_add_return");
+ 	return 0;
+ }
+ 
+diff --git a/drivers/mmc/core/mmc_ops.c b/drivers/mmc/core/mmc_ops.c
+index a952cc826..139d91118 100644
+--- a/drivers/mmc/core/mmc_ops.c
++++ b/drivers/mmc/core/mmc_ops.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/slab.h>
++#include <linux/a6l_probe.h>
+ #include <linux/export.h>
+ #include <linux/types.h>
+ #include <linux/scatterlist.h>
+@@ -153,7 +154,9 @@ int __mmc_go_idle(struct mmc_host *host)
+ 	cmd.arg = 0;
+ 	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_NONE | MMC_CMD_BC;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_command");
+ 	err = mmc_wait_for_cmd(host, &cmd, 0);
++	a6l_storage_checkpoint(mmc_dev(host), "cmd0_wait_command_returned");
+ 	mmc_delay(1);
+ 
+ 	return err;
+@@ -173,19 +176,23 @@ int mmc_go_idle(struct mmc_host *host)
+ 	 * won't even know about.
+ 	 */
+ 	if (!mmc_host_is_spi(host)) {
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_chipselect_high");
+ 		mmc_set_chip_select(host, MMC_CS_HIGH);
+ 		mmc_delay(1);
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "cmd0_submit");
+ 	err = __mmc_go_idle(host);
+ 
+ 	if (!mmc_host_is_spi(host)) {
++		a6l_storage_checkpoint(mmc_dev(host), "cmd0_chipselect_restore");
+ 		mmc_set_chip_select(host, MMC_CS_DONTCARE);
+ 		mmc_delay(1);
+ 	}
+ 
+ 	host->use_spi_crc = 0;
+ 
++	a6l_storage_checkpoint(mmc_dev(host), "cmd0_go_idle_return");
+ 	return err;
+ }
+ 
+diff --git a/drivers/mmc/host/sdhci-msm.c b/drivers/mmc/host/sdhci-msm.c
+index 0882ce74e..3fa46044d 100644
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/a6l_probe.h>
+ #include <linux/delay.h>
+ #include <linux/mmc/mmc.h>
+ #include <linux/pm_runtime.h>
+@@ -2356,14 +2357,41 @@ static int __sdhci_msm_check_write(struct sdhci_host *host, u16 val, int reg)
+ 	return req_type;
+ }
+ 
+-/* This function may sleep*/
++/* Temporary first-CMD0 ordering experiment for the opted-in spare A6L.
++ * Keep Qualcomm's normal side effects. wmb() is dsb(st) on this ARM64 build,
++ * matching the store barrier observed before the stock command write.
++ */
++static bool a6l_cmd0_ordered_used;
++static bool a6l_accessor_state_logged;
+ static void sdhci_msm_writew(struct sdhci_host *host, u16 val, int reg)
+ {
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
++	bool diagnostic = a6l_storage_hold_cmd0(mmc_dev(host->mmc));
++	bool ordered = diagnostic && !a6l_cmd0_ordered_used &&
++		reg == SDHCI_COMMAND && SDHCI_GET_CMD(val) == MMC_GO_IDLE_STATE;
+ 	u32 req_type = 0;
+ 
++	/* Transfer setup precedes the staged command by several USB flushes. */
++	if (diagnostic && !a6l_accessor_state_logged &&
++	    reg == SDHCI_TRANSFER_MODE) {
++		a6l_accessor_state_logged = true;
++		dev_info(mmc_dev(host->mmc), "A6L_MSM_ACCESSOR_V31 use_cdr=%u transfer=%04x next_cmd0=stock_store_barrier\n",
++			 msm_host->use_cdr, val);
++	}
++	if (ordered) {
++		a6l_cmd0_ordered_used = true;
++		dev_info(mmc_dev(host->mmc), "A6L_MSM_CMD0_CHECK_BEGIN use_cdr=%u transfer=%04x word=%04x\n",
++			 msm_host->use_cdr, msm_host->transfer_mode, val);
++	}
+ 	req_type = __sdhci_msm_check_write(host, val, reg);
++	if (ordered) {
++		dev_info(mmc_dev(host->mmc), "A6L_MSM_CMD0_BARRIER_BEGIN req_type=%u\n", req_type);
++		wmb();
++	}
+ 	writew_relaxed(val, host->ioaddr + reg);
+-
++	if (ordered)
++		dev_info(mmc_dev(host->mmc), "A6L_MSM_CMD0_STORE_RETURNED\n");
+ 	if (req_type)
+ 		sdhci_msm_check_power_status(host, req_type);
+ }
+@@ -2492,12 +2520,59 @@ static int sdhci_msm_start_signal_voltage_switch(struct mmc_host *mmc,
+ #define SDHCI_MSM_DUMP(f, x...) \
+ 	pr_err("%s: " DRIVER_NAME ": " f, mmc_hostname(host->mmc), ## x)
+ 
++/* Read-only subset of registers already used by the SDCC5 driver.
++ * Do not read newer DLL config3/user-control registers on older hardware.
++ * Called with the SDHCI lock held; no clock/regulator API that may sleep.
++ */
++static void a6l_msm_state_snapshot(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
++	const struct sdhci_msm_offset *o = msm_host->offset;
++	struct device *dev = mmc_dev(host->mmc);
++	u32 value;
++
++	if (!msm_host->mci_removed) {
++		dev_info(dev, "A6L_MSM_STATE_V32 refused_non_v5\n");
++		return;
++	}
++	dev_info(dev, "A6L_MSM_STATE_V32 software clk_rate=%lu curr_pwr=%x curr_io=%x vqmmc_enabled=%u use_cdr=%u tuning=%u calibration=%u caps0=%08x transfer=%04x pwr_irq=%d\n",
++		 msm_host->clk_rate, msm_host->curr_pwr_state,
++		 msm_host->curr_io_level, msm_host->vqmmc_enabled,
++		 msm_host->use_cdr, msm_host->tuning_done,
++		 msm_host->calibration_done, msm_host->caps_0,
++		 msm_host->transfer_mode, msm_host->pwr_irq);
++	/* Print each address before its read to retain partial fault evidence. */
++#define A6L_STATE_READ(label, offset) do { \
++	dev_info(dev, "A6L_MSM_STATE_V32 read_begin %s offset=%03x\n", label, (unsigned int)(offset)); \
++	value = readl_relaxed(host->ioaddr + (offset)); \
++	dev_info(dev, "A6L_MSM_STATE_V32 %s=%08x\n", label, value); \
++} while (0)
++	A6L_STATE_READ("core_version", o->core_mci_version);
++	A6L_STATE_READ("vendor_spec", o->core_vendor_spec);
++	A6L_STATE_READ("vendor_func2", o->core_vendor_spec_func2);
++	A6L_STATE_READ("vendor_caps", o->core_vendor_spec_capabilities0);
++	A6L_STATE_READ("pwr_status", o->core_pwrctl_status);
++	A6L_STATE_READ("pwr_mask", o->core_pwrctl_mask);
++	A6L_STATE_READ("pwr_control", o->core_pwrctl_ctl);
++	A6L_STATE_READ("dll_config", o->core_dll_config);
++	A6L_STATE_READ("dll_status", o->core_dll_status);
++	A6L_STATE_READ("dll_config2", o->core_dll_config_2);
++#undef A6L_STATE_READ
++	dev_info(dev, "A6L_MSM_STATE_V32 snapshot_done\n");
++}
++
+ static void sdhci_msm_dump_vendor_regs(struct sdhci_host *host)
+ {
+ 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+ 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
+ 	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
+ 
++	if (a6l_storage_hold_cmd0(mmc_dev(host->mmc))) {
++		a6l_msm_state_snapshot(host);
++		return;
++	}
++
+ 	SDHCI_MSM_DUMP("----------- VENDOR REGISTER DUMP -----------\n");
+ 
+ 	SDHCI_MSM_DUMP(
+@@ -2655,16 +2730,27 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	const struct sdhci_msm_variant_info *var_info;
+ 	struct device_node *node = pdev->dev.of_node;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "platform_init_map");
+ 	host = sdhci_pltfm_init(pdev, &sdhci_msm_pdata, sizeof(*msm_host));
+ 	if (IS_ERR(host))
+ 		return PTR_ERR(host);
+ 
++	/* Diagnostic V22: isolate the optional LED path identified by V21.
++	 * Leave all storage power, clock and transfer settings unchanged.
++	 */
++	if (of_machine_is_compatible("hisense,hlte730t") &&
++	    !strcmp(dev_name(&pdev->dev), "c0c4000.mmc")) {
++		host->quirks |= SDHCI_QUIRK_NO_LED;
++		dev_info(&pdev->dev, "A6L_STORAGE_V22 optional activity LED disabled\n");
++	}
++
+ 	host->sdma_boundary = 0;
+ 	pltfm_host = sdhci_priv(host);
+ 	msm_host = sdhci_pltfm_priv(pltfm_host);
+ 	msm_host->mmc = host->mmc;
+ 	msm_host->pdev = pdev;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "parse_mmc_dt");
+ 	ret = mmc_of_parse(host->mmc);
+ 	if (ret)
+ 		return ret;
+@@ -2687,11 +2773,13 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 
+ 	msm_host->saved_tuning_phase = INVALID_TUNING_PHASE;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "gcc_reset");
+ 	ret = sdhci_msm_gcc_reset(&pdev->dev, host);
+ 	if (ret)
+ 		return ret;
+ 
+ 	/* Setup SDCC bus voter clock. */
++	a6l_storage_checkpoint(&pdev->dev, "bus_clock_get_enable");
+ 	msm_host->bus_clk = devm_clk_get(&pdev->dev, "bus");
+ 	if (!IS_ERR(msm_host->bus_clk)) {
+ 		/* Vote for max. clk rate for max. performance */
+@@ -2704,6 +2792,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* Setup main peripheral bus clock */
++	a6l_storage_checkpoint(&pdev->dev, "get_iface_core_clocks");
+ 	clk = devm_clk_get(&pdev->dev, "iface");
+ 	if (IS_ERR(clk)) {
+ 		ret = PTR_ERR(clk);
+@@ -2722,15 +2811,18 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	msm_host->bulk_clks[0].clk = clk;
+ 
+ 	 /* Check for optional interconnect paths */
++	a6l_storage_checkpoint(&pdev->dev, "opp_interconnect_paths");
+ 	ret = dev_pm_opp_of_find_icc_paths(&pdev->dev, NULL);
+ 	if (ret)
+ 		goto bus_clk_disable;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "opp_set_clock");
+ 	ret = devm_pm_opp_set_clkname(&pdev->dev, "core");
+ 	if (ret)
+ 		goto bus_clk_disable;
+ 
+ 	/* OPP table is optional */
++	a6l_storage_checkpoint(&pdev->dev, "opp_add_table");
+ 	ret = devm_pm_opp_of_add_table(&pdev->dev);
+ 	if (ret && ret != -ENODEV) {
+ 		dev_err(&pdev->dev, "Invalid OPP table in Device tree\n");
+@@ -2738,6 +2830,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* Vote for maximum clock rate for maximum performance */
++	a6l_storage_checkpoint(&pdev->dev, "opp_boost_clock");
+ 	ret = dev_pm_opp_set_rate(&pdev->dev, INT_MAX);
+ 	if (ret)
+ 		dev_warn(&pdev->dev, "core clock boost failed\n");
+@@ -2752,6 +2845,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 		clk = NULL;
+ 	msm_host->bulk_clks[3].clk = clk;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "enable_bulk_clocks");
+ 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(msm_host->bulk_clks),
+ 				      msm_host->bulk_clks);
+ 	if (ret)
+@@ -2761,6 +2855,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	 * xo clock is needed for FLL feature of cm_dll.
+ 	 * In case if xo clock is not mentioned in DT, warn and proceed.
+ 	 */
++	a6l_storage_checkpoint(&pdev->dev, "get_xo_map_core");
+ 	msm_host->xo_clk = devm_clk_get(&pdev->dev, "xo");
+ 	if (IS_ERR(msm_host->xo_clk)) {
+ 		ret = PTR_ERR(msm_host->xo_clk);
+@@ -2776,6 +2871,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* Reset the vendor spec register to power on reset state */
++	a6l_storage_checkpoint(&pdev->dev, "write_vendor_power_on_reset");
+ 	writel_relaxed(CORE_VENDOR_SPEC_POR_VAL,
+ 			host->ioaddr + msm_offset->core_vendor_spec);
+ 
+@@ -2790,6 +2886,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 				msm_offset->core_hc_mode);
+ 	}
+ 
++	a6l_storage_checkpoint(&pdev->dev, "read_host_core_versions");
+ 	host_version = readw_relaxed((host->ioaddr + SDHCI_HOST_VERSION));
+ 	dev_dbg(&pdev->dev, "Host Version: 0x%x Vendor Version 0x%x\n",
+ 		host_version, ((host_version & SDHCI_VENDOR_VER_MASK) >>
+@@ -2830,6 +2927,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	if (core_major == 1 && core_minor >= 0x71)
+ 		msm_host->uses_tassadar_dll = true;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "register_regulators");
+ 	ret = sdhci_msm_register_vreg(msm_host);
+ 	if (ret)
+ 		goto clk_disable;
+@@ -2841,6 +2939,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	 * acknowledged. Otherwise power irq interrupt handler would be
+ 	 * fired prematurely.
+ 	 */
++	a6l_storage_checkpoint(&pdev->dev, "handle_pending_power_irq");
+ 	sdhci_msm_handle_pwr_irq(host, 0);
+ 
+ 	/*
+@@ -2850,6 +2949,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	mb();
+ 
+ 	/* Setup IRQ for handling power/voltage tasks with PMIC */
++	a6l_storage_checkpoint(&pdev->dev, "get_power_irq");
+ 	msm_host->pwr_irq = platform_get_irq_byname(pdev, "pwr_irq");
+ 	if (msm_host->pwr_irq < 0) {
+ 		ret = msm_host->pwr_irq;
+@@ -2858,9 +2958,11 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 
+ 	sdhci_msm_init_pwr_irq_wait(msm_host);
+ 	/* Enable pwr irq interrupts */
++	a6l_storage_checkpoint(&pdev->dev, "enable_power_irq_mask");
+ 	msm_host_writel(msm_host, INT_MASK, host,
+ 		msm_offset->core_pwrctl_mask);
+ 
++	a6l_storage_checkpoint(&pdev->dev, "request_power_irq");
+ 	ret = devm_request_threaded_irq(&pdev->dev, msm_host->pwr_irq, NULL,
+ 					sdhci_msm_pwr_irq, IRQF_ONESHOT,
+ 					dev_name(&pdev->dev), host);
+@@ -2877,6 +2979,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	/* Set the timeout value to max possible */
+ 	host->max_timeout_count = 0xF;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "runtime_pm_setup");
+ 	pm_runtime_get_noresume(&pdev->dev);
+ 	pm_runtime_set_active(&pdev->dev);
+ 	pm_runtime_enable(&pdev->dev);
+@@ -2887,6 +2990,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	host->mmc_host_ops.start_signal_voltage_switch =
+ 		sdhci_msm_start_signal_voltage_switch;
+ 	host->mmc_host_ops.execute_tuning = sdhci_msm_execute_tuning;
++	a6l_storage_checkpoint(&pdev->dev, "add_mmc_host");
+ 	if (of_property_read_bool(node, "supports-cqe"))
+ 		ret = sdhci_msm_cqe_add_host(host, pdev);
+ 	else
+@@ -2894,6 +2998,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto pm_runtime_disable;
+ 
++	a6l_storage_checkpoint(&pdev->dev, "host_added_autosuspend");
+ 	pm_runtime_put_autosuspend(&pdev->dev);
+ 
+ 	return 0;
+diff --git a/drivers/mmc/host/sdhci.c b/drivers/mmc/host/sdhci.c
+index efb4c7742..636bc9f7d 100644
+--- a/drivers/mmc/host/sdhci.c
++++ b/drivers/mmc/host/sdhci.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
++#include <linux/a6l_probe.h>
+ #include <linux/dmaengine.h>
+ #include <linux/ktime.h>
+ #include <linux/highmem.h>
+@@ -1650,12 +1651,236 @@ static void sdhci_finish_data(struct sdhci_host *host)
+ 	__sdhci_finish_data(host, false);
+ }
+ 
++/* Temporary A6L RAM diagnostic, not a production SDHCI workaround.
++ * One outstanding CMD0 retains its normal MMC request/PM lifetime. The RAM
++ * probe never unbinds the host or unloads its module. No card/block writes,
++ * invented completions, or voltage changes are performed here.
++ */
++static struct sdhci_host *a6l_cmd0_host;
++static struct mmc_command *a6l_cmd0_cmd;
++static u32 a6l_cmd0_signal;
++static u16 a6l_cmd0_word;
++static unsigned int a6l_cmd0_step, a6l_cmd0_polls;
++static bool a6l_cmd0_used;
++
++static void a6l_cmd0_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(a6l_cmd0_delayed, a6l_cmd0_work);
++
++/* Called only while the original request is pending and host->lock is held.
++ * These are standard SDHCI registers, not guessed vendor offsets. Reading
++ * INT_STATUS does not acknowledge it; INT_ENABLE is deliberately unchanged.
++ */
++static u32 a6l_cmd0_snapshot(struct sdhci_host *host, const char *stage)
++{
++	u32 status = sdhci_readl(host, SDHCI_INT_STATUS);
++
++	dev_info(mmc_dev(host->mmc),
++		 "A6L_CMD0_SNAPSHOT %s status=%08x present=%08x signal=%08x enable=%08x clock=%04x power=%02x command=%04x argument=%08x\n",
++		 stage, status, sdhci_readl(host, SDHCI_PRESENT_STATE),
++		 sdhci_readl(host, SDHCI_SIGNAL_ENABLE),
++		 sdhci_readl(host, SDHCI_INT_ENABLE),
++		 sdhci_readw(host, SDHCI_CLOCK_CONTROL),
++		 sdhci_readb(host, SDHCI_POWER_CONTROL),
++		 sdhci_readw(host, SDHCI_COMMAND),
++		 sdhci_readl(host, SDHCI_ARGUMENT));
++	return status;
++}
++
++/* Regulator queries may sleep: execute once before taking host->lock.
++ * Values are framework reports, not a physical voltage measurement.
++ */
++static void a6l_supply_snapshot(struct device *dev, struct regulator *supply,
++				const char *name)
++{
++	int enabled, voltage;
++
++	if (IS_ERR_OR_NULL(supply)) {
++		dev_info(dev, "A6L_SUPPLY_V32 %s unavailable\n", name);
++		return;
++	}
++	enabled = regulator_is_enabled(supply);
++	voltage = regulator_get_voltage(supply);
++	dev_info(dev, "A6L_SUPPLY_V32 %s enabled=%d voltage_uv=%d\n",
++		 name, enabled, voltage);
++}
++
++static void a6l_cmd0_work(struct work_struct *work)
++{
++	struct sdhci_host *host = a6l_cmd0_host;
++	struct device *dev = mmc_dev(host->mmc);
++	unsigned long irqflags;
++	u32 status, present;
++	bool again = false;
++	const char *result = NULL;
++
++	if (a6l_cmd0_step == 0 && READ_ONCE(host->cmd) == a6l_cmd0_cmd &&
++	    !READ_ONCE(host->runtime_suspended) &&
++	    !(READ_ONCE(host->flags) & SDHCI_DEVICE_DEAD)) {
++		a6l_supply_snapshot(dev, host->mmc->supply.vmmc, "vmmc");
++		a6l_supply_snapshot(dev, host->mmc->supply.vqmmc, "vqmmc");
++	}
++
++	spin_lock_irqsave(&host->lock, irqflags);
++	dev_info(dev, "A6L_CMD0_CALLBACK step=%u runtime_suspended=%u pm_status=%d pm_usage=%d request_same=%u\n",
++		 a6l_cmd0_step, host->runtime_suspended,
++		 READ_ONCE(dev->power.runtime_status),
++		 atomic_read(&dev->power.usage_count),
++		 host->cmd == a6l_cmd0_cmd);
++	/* No dereference of the saved command if the normal path released it. */
++	if (host->cmd != a6l_cmd0_cmd || host->runtime_suspended ||
++	    host->flags & SDHCI_DEVICE_DEAD) {
++		result = "hold_lifetime_or_power_changed";
++		goto out;
++	}
++	switch (a6l_cmd0_step) {
++	case 0:
++		dev_info(dev, "A6L_STATE_V32_BEGIN flags=%08x hostctl=%02x hostctl2=%04x transfer=%04x block_size=%04x block_count=%04x caps=%08x\n",
++			 host->flags, sdhci_readb(host, SDHCI_HOST_CONTROL),
++			 sdhci_readw(host, SDHCI_HOST_CONTROL2),
++			 sdhci_readw(host, SDHCI_TRANSFER_MODE),
++			 sdhci_readw(host, SDHCI_BLOCK_SIZE),
++			 sdhci_readw(host, SDHCI_BLOCK_COUNT),
++			 sdhci_readl(host, SDHCI_CAPABILITIES));
++		if (host->ops->dump_vendor_regs)
++			host->ops->dump_vendor_regs(host);
++		dev_info(dev, "A6L_STATE_V32_END next=existing_baseline\n");
++		a6l_cmd0_signal = sdhci_readl(host, SDHCI_SIGNAL_ENABLE);
++		status = a6l_cmd0_snapshot(host, "baseline");
++		dev_info(dev, "A6L_CMD0_SOFTWARE clock=%u actual=%u ios_clock=%u vdd=%u width=%u timing=%u power_mode=%u irq=%d quirks=%08x quirks2=%08x\n",
++			 host->clock, host->mmc->actual_clock,
++			 host->mmc->ios.clock, host->mmc->ios.vdd,
++			 host->mmc->ios.bus_width, host->mmc->ios.timing,
++			 host->mmc->ios.power_mode, host->irq,
++			 host->quirks, host->quirks2);
++		if (status == ~0U || a6l_cmd0_signal == ~0U ||
++		    status & (SDHCI_INT_CMD_MASK | SDHCI_INT_ERROR) ||
++		    !(a6l_cmd0_signal & SDHCI_INT_RESPONSE)) {
++			result = "hold_invalid_or_stale_baseline";
++			break;
++		}
++		dev_info(dev, "A6L_CMD0_MASK_BEGIN\n");
++		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
++		if (sdhci_readl(host, SDHCI_SIGNAL_ENABLE) != 0) {
++			result = "hold_mask_readback_failed";
++			break;
++		}
++		dev_info(dev, "A6L_CMD0_MASKED next=preissue_check delay_ms=4000\n");
++		a6l_cmd0_step = 1;
++		again = true;
++		break;
++	case 1:
++		status = a6l_cmd0_snapshot(host, "before_issue");
++		present = sdhci_readl(host, SDHCI_PRESENT_STATE);
++		if (status == ~0U || present == ~0U ||
++		    status & (SDHCI_INT_CMD_MASK | SDHCI_INT_ERROR) ||
++		    present & SDHCI_CMD_INHIBIT ||
++		    sdhci_readl(host, SDHCI_SIGNAL_ENABLE) != 0) {
++			result = "hold_preissue_state_changed";
++			break;
++		}
++		dev_info(dev, "A6L_CMD0_PREISSUE_CHECKED next=command_write delay_ms=4000\n");
++		a6l_cmd0_step = 2;
++		again = true;
++		break;
++	case 2:
++		/* V32: deliberately no new controller reads between the delivered
++		 * pre-issue snapshot and this isolated command-register write.
++		 * The pending-request/power software guard above still applies.
++		 */
++		dev_info(dev, "A6L_CMD0_ISSUE_BEGIN word=%04x signal=0\n", a6l_cmd0_word);
++		sdhci_writew(host, a6l_cmd0_word, SDHCI_COMMAND);
++		dev_info(dev, "A6L_CMD0_ISSUE_RETURNED next=status delay_ms=4000\n");
++		a6l_cmd0_step = 3;
++		again = true;
++		break;
++	case 3:
++		status = a6l_cmd0_snapshot(host, "after_issue");
++		present = sdhci_readl(host, SDHCI_PRESENT_STATE);
++		if (status == ~0U || present == ~0U) {
++			result = "hold_unreadable_registers";
++		} else if (status & ((SDHCI_INT_CMD_MASK & ~SDHCI_INT_RESPONSE) |
++				    SDHCI_INT_ERROR)) {
++			result = "hold_command_error";
++		} else if ((status & SDHCI_INT_RESPONSE) &&
++			   !(present & SDHCI_CMD_INHIBIT)) {
++			dev_info(dev, "A6L_CMD0_POLLED_SUCCESS next=unmask delay_ms=4000\n");
++			a6l_cmd0_step = 4;
++			again = true;
++		} else if (++a6l_cmd0_polls < 2) {
++			dev_info(dev, "A6L_CMD0_PENDING retry_status_only delay_ms=4000\n");
++			again = true;
++		} else {
++			result = "hold_no_completion";
++		}
++		break;
++	case 4:
++		status = a6l_cmd0_snapshot(host, "before_unmask");
++		if (status == ~0U || !(status & SDHCI_INT_RESPONSE) ||
++		    status & ((SDHCI_INT_CMD_MASK & ~SDHCI_INT_RESPONSE) |
++			      SDHCI_INT_ERROR) ||
++		    sdhci_readl(host, SDHCI_SIGNAL_ENABLE) != 0) {
++			result = "hold_completion_changed";
++			break;
++		}
++		dev_info(dev, "A6L_CMD0_UNMASK_BEGIN signal=%08x\n", a6l_cmd0_signal);
++		/* No status acknowledgement or synthetic completion: let the usual
++		 * IRQ handler consume the latched success and continue discovery.
++		 */
++		sdhci_writel(host, a6l_cmd0_signal, SDHCI_SIGNAL_ENABLE);
++		dev_info(dev, "A6L_CMD0_UNMASK_RETURNED\n");
++		result = "released_to_normal_irq";
++		break;
++	default:
++		result = "hold_invalid_stage";
++	}
++out:
++	spin_unlock_irqrestore(&host->lock, irqflags);
++	/* After unmasking, the request can finish immediately. No further
++	 * command dereferences or controller reads are allowed here.
++	 */
++	if (result)
++		dev_info(dev, "A6L_CMD0_STAGE_FINISHED outcome=%s\n", result);
++	if (again)
++		schedule_delayed_work(&a6l_cmd0_delayed, msecs_to_jiffies(4000));
++}
++
++static bool a6l_cmd0_stage(struct sdhci_host *host, struct mmc_command *cmd,
++			  u16 command)
++{
++	/* Called under host->lock; one fixed, opted-in physical host only. */
++	if (cmd->opcode != MMC_GO_IDLE_STATE || a6l_cmd0_used ||
++	    !a6l_storage_hold_cmd0(mmc_dev(host->mmc)))
++		return false;
++	a6l_cmd0_used = true;
++	a6l_cmd0_host = host;
++	a6l_cmd0_cmd = cmd;
++	a6l_cmd0_word = command;
++	sdhci_del_timer(host, cmd->mrq);
++	dev_info(mmc_dev(host->mmc), "A6L_CMD0_STAGED_V32 next=baseline delay_ms=4000\n");
++	schedule_delayed_work(&a6l_cmd0_delayed, msecs_to_jiffies(4000));
++	return true;
++}
++
++static atomic_t a6l_follow_events = ATOMIC_INIT(0);
++static void a6l_follow_command(struct sdhci_host *host, const char *stage,
++			       struct mmc_command *cmd)
++{
++	if (a6l_storage_hold_cmd0(mmc_dev(host->mmc)) &&
++	    atomic_inc_return(&a6l_follow_events) <= 128)
++		dev_info(mmc_dev(host->mmc),
++			 "A6L_FOLLOW_COMMAND %s op=%u arg=%08x flags=%08x error=%d response0=%08x\n",
++			 stage, cmd->opcode, cmd->arg, cmd->flags,
++			 cmd->error, cmd->resp[0]);
++}
++
+ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
+ {
+ 	int flags;
+-	u32 mask;
++	u32 mask, a6l_present;
+ 	unsigned long timeout;
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "send_entry", cmd->opcode);
+ 	WARN_ON(host->cmd);
+ 
+ 	/* Initially, a command has no error */
+@@ -1674,7 +1899,12 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
+ 	if (cmd->mrq->data && (cmd == cmd->mrq->data->stop))
+ 		mask &= ~SDHCI_DATA_INHIBIT;
+ 
+-	if (sdhci_readl(host, SDHCI_PRESENT_STATE) & mask)
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "present_read_begin", mask);
++	a6l_present = sdhci_readl(host, SDHCI_PRESENT_STATE);
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "present_read_end", a6l_present);
++	if (a6l_present & mask)
+ 		return false;
+ 
+ 	host->cmd = cmd;
+@@ -1692,10 +1922,16 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
+ 			sdhci_prepare_data(host, cmd);
+ 	}
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "argument_write", cmd->arg);
+ 	sdhci_writel(host, cmd->arg, SDHCI_ARGUMENT);
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "transfer_mode", cmd->flags);
+ 	sdhci_set_transfer_mode(host, cmd);
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "transfer_mode_done", cmd->flags);
+ 	if ((cmd->flags & MMC_RSP_136) && (cmd->flags & MMC_RSP_BUSY)) {
+ 		WARN_ONCE(1, "Unsupported response type!\n");
+ 		/*
+@@ -1731,13 +1967,23 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
+ 		timeout += DIV_ROUND_UP(cmd->busy_timeout, 1000) * HZ + HZ;
+ 	else
+ 		timeout += 10 * HZ;
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "timer_arm", 0);
+ 	sdhci_mod_timer(host, cmd->mrq, timeout);
+ 
+ 	if (host->use_external_dma)
+ 		sdhci_external_dma_pre_transfer(host, cmd);
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "command_write", SDHCI_MAKE_CMD(cmd->opcode, flags));
++	if (a6l_cmd0_stage(host, cmd, SDHCI_MAKE_CMD(cmd->opcode, flags)))
++		return true;
++	a6l_follow_command(host, "issue", cmd);
++
+ 	sdhci_writew(host, SDHCI_MAKE_CMD(cmd->opcode, flags), SDHCI_COMMAND);
+ 
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(host->mmc), "command_write_returned", 0);
+ 	return true;
+ }
+ 
+@@ -1829,6 +2075,8 @@ static void sdhci_finish_command(struct sdhci_host *host)
+ 		}
+ 	}
+ 
++	a6l_follow_command(host, "command_complete", cmd);
++
+ 	if (cmd->mrq->cap_cmd_during_tfr && cmd == cmd->mrq->cmd)
+ 		mmc_command_done(host->mmc, cmd->mrq);
+ 
+@@ -2216,20 +2464,32 @@ void sdhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
+ 	bool present;
+ 
+ 	/* Firstly check card presence */
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(mmc), "cmd0_sdhci_get_cd");
+ 	present = mmc->ops->get_cd(mmc);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_checkpoint(mmc_dev(mmc), "cmd0_sdhci_lock");
+ 	spin_lock_irqsave(&host->lock, flags);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(mmc), "request_locked", host->runtime_suspended);
+ 	sdhci_led_activate(host);
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(mmc), "request_led_done", present);
+ 	if (sdhci_present_error(host, mrq->cmd, present))
+ 		goto out_finish;
+ 
+ 	cmd = sdhci_manual_cmd23(host, mrq) ? mrq->sbc : mrq->cmd;
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(mmc), "request_send", cmd->opcode);
+ 	if (!sdhci_send_command_retry(host, cmd, flags))
+ 		goto out_finish;
+ 
++	if (mrq->cmd->opcode == MMC_GO_IDLE_STATE)
++		a6l_storage_event(mmc_dev(mmc), "request_send_returned", cmd->error);
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 
+ 	return;
+@@ -3562,14 +3822,17 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
+ 	int max_loops = 16;
+ 	int i;
+ 
++	a6l_storage_event(mmc_dev(host->mmc), "irq_entry", irq);
+ 	spin_lock(&host->lock);
+ 
++	a6l_storage_event(mmc_dev(host->mmc), "irq_locked", host->runtime_suspended);
+ 	if (host->runtime_suspended) {
+ 		spin_unlock(&host->lock);
+ 		return IRQ_NONE;
+ 	}
+ 
+ 	intmask = sdhci_readl(host, SDHCI_INT_STATUS);
++	a6l_storage_event(mmc_dev(host->mmc), "irq_status", intmask);
+ 	if (!intmask || intmask == 0xffffffff) {
+ 		result = IRQ_NONE;
+ 		goto out;
+@@ -3587,6 +3850,7 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
+ 		/* Clear selected interrupts. */
+ 		mask = intmask & (SDHCI_INT_CMD_MASK | SDHCI_INT_DATA_MASK |
+ 				  SDHCI_INT_BUS_POWER);
++		a6l_storage_event(mmc_dev(host->mmc), "irq_ack", mask);
+ 		sdhci_writel(host, mask, SDHCI_INT_STATUS);
+ 
+ 		if (intmask & (SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE)) {
+@@ -3619,9 +3883,11 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
+ 			result = IRQ_WAKE_THREAD;
+ 		}
+ 
++		a6l_storage_event(mmc_dev(host->mmc), "irq_command_begin", intmask);
+ 		if (intmask & SDHCI_INT_CMD_MASK)
+ 			sdhci_cmd_irq(host, intmask & SDHCI_INT_CMD_MASK, &intmask);
+ 
++		a6l_storage_event(mmc_dev(host->mmc), "irq_command_end", intmask);
+ 		if (intmask & SDHCI_INT_DATA_MASK)
+ 			sdhci_data_irq(host, intmask & SDHCI_INT_DATA_MASK);
+ 
+@@ -3672,6 +3938,7 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
+ 	if (host->deferred_cmd)
+ 		result = IRQ_WAKE_THREAD;
+ 
++	a6l_storage_event(mmc_dev(host->mmc), "irq_unlock", result);
+ 	spin_unlock(&host->lock);
+ 
+ 	/* Process mrqs ready for immediate completion */
+@@ -4153,8 +4420,10 @@ void __sdhci_read_caps(struct sdhci_host *host, const u16 *ver,
+ 	if (debug_quirks2)
+ 		host->quirks2 = debug_quirks2;
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_caps_reset_all");
+ 	sdhci_reset_for_all(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_caps_reset_returned");
+ 	if (host->v4_mode)
+ 		sdhci_do_enable_v4_mode(host);
+ 
+@@ -4163,9 +4432,11 @@ void __sdhci_read_caps(struct sdhci_host *host, const u16 *ver,
+ 	device_property_read_u64(mmc_dev(host->mmc),
+ 				 "sdhci-caps", &dt_caps);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_caps_read_version");
+ 	v = ver ? *ver : sdhci_readw(host, SDHCI_HOST_VERSION);
+ 	host->version = (v & SDHCI_SPEC_VER_MASK) >> SDHCI_SPEC_VER_SHIFT;
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_caps_read_registers");
+ 	if (caps) {
+ 		host->caps = *caps;
+ 	} else {
+@@ -4309,6 +4580,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	 * the host can take the appropriate action if regulators are not
+ 	 * available.
+ 	 */
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_setup_supplies");
+ 	if (!mmc->supply.vqmmc) {
+ 		ret = mmc_regulator_get_supply(mmc);
+ 		if (ret)
+@@ -4323,8 +4595,10 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	    sdhci_readl(host, SDHCI_CAPABILITIES),
+ 	    sdhci_readl(host, SDHCI_CAPABILITIES_1));
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_read_caps");
+ 	sdhci_read_caps(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_caps_read_dma_setup");
+ 	override_timeout_clk = host->timeout_clk;
+ 
+ 	if (host->version > SDHCI_SPEC_420) {
+@@ -4373,6 +4647,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 			host->flags &= ~(SDHCI_USE_SDMA | SDHCI_USE_ADMA);
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_dma_mask");
+ 	if (host->flags & (SDHCI_USE_SDMA | SDHCI_USE_ADMA)) {
+ 		if (host->ops->set_dma_mask)
+ 			ret = host->ops->set_dma_mask(host);
+@@ -4412,6 +4687,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 		 * Use zalloc to zero the reserved high 32-bits of 128-bit
+ 		 * descriptors so that they never need to be written.
+ 		 */
++		a6l_storage_checkpoint(mmc_dev(host->mmc), "core_alloc_adma");
+ 		buf = dma_alloc_coherent(mmc_dev(mmc),
+ 					 host->align_buffer_sz + host->adma_table_sz,
+ 					 &dma, GFP_KERNEL);
+@@ -4445,6 +4721,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 		mmc_dev(mmc)->dma_mask = &host->dma_mask;
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_clock_limits");
+ 	if (host->version >= SDHCI_SPEC_300)
+ 		host->max_clk = FIELD_GET(SDHCI_CLOCK_V3_BASE_MASK, host->caps);
+ 	else
+@@ -4577,6 +4854,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	    mmc_gpio_get_cd(mmc) < 0)
+ 		mmc->caps |= MMC_CAP_NEEDS_POLL;
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_vqmmc_constraints");
+ 	if (!IS_ERR(mmc->supply.vqmmc)) {
+ 		if (enable_vqmmc) {
+ 			ret = regulator_enable(mmc->supply.vqmmc);
+@@ -4684,6 +4962,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	 * register is set. The actual current value is 4 times the register
+ 	 * value.
+ 	 */
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_current_capabilities");
+ 	max_current_caps = sdhci_readl(host, SDHCI_MAX_CURRENT);
+ 	if (!max_current_caps && !IS_ERR(mmc->supply.vmmc)) {
+ 		int curr = regulator_get_current_limit(mmc->supply.vmmc);
+@@ -4760,6 +5039,7 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	if (mmc->caps2 & MMC_CAP2_HSX00_1_2V)
+ 		host->flags |= SDHCI_SIGNALING_120;
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_request_limits");
+ 	spin_lock_init(&host->lock);
+ 
+ 	/*
+@@ -4837,10 +5117,12 @@ int sdhci_setup_host(struct sdhci_host *host)
+ 	 */
+ 	mmc->max_blk_count = (host->quirks & SDHCI_QUIRK_NO_MULTIBLOCK) ? 1 : 65535;
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_bounce_buffer");
+ 	if (mmc->max_segs == 1)
+ 		/* This may alter mmc->*_blk_* parameters */
+ 		sdhci_allocate_bounce_buffer(host);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_setup_complete");
+ 	return 0;
+ 
+ unreg:
+@@ -4890,6 +5172,7 @@ int __sdhci_add_host(struct sdhci_host *host)
+ 		mmc->cqe_ops = NULL;
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_create_workqueue");
+ 	host->complete_wq = alloc_workqueue("sdhci", flags, 0);
+ 	if (!host->complete_wq)
+ 		return -ENOMEM;
+@@ -4901,8 +5184,10 @@ int __sdhci_add_host(struct sdhci_host *host)
+ 
+ 	init_waitqueue_head(&host->buf_ready_int);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_initialize_controller");
+ 	sdhci_init(host, 0);
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_request_controller_irq");
+ 	ret = request_threaded_irq(host->irq, sdhci_irq, host->thread_irq_fn,
+ 				   IRQF_SHARED,	mmc_hostname(mmc), host);
+ 	if (ret) {
+@@ -4911,6 +5196,7 @@ int __sdhci_add_host(struct sdhci_host *host)
+ 		goto unwq;
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_register_led");
+ 	ret = sdhci_led_register(host);
+ 	if (ret) {
+ 		pr_err("%s: Failed to register LED device: %d\n",
+@@ -4918,6 +5204,7 @@ int __sdhci_add_host(struct sdhci_host *host)
+ 		goto unirq;
+ 	}
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_register_mmc_host");
+ 	ret = mmc_add_host(mmc);
+ 	if (ret)
+ 		goto unled;
+@@ -4929,6 +5216,7 @@ int __sdhci_add_host(struct sdhci_host *host)
+ 		(host->flags & SDHCI_USE_64_BIT_DMA) ? "ADMA 64-bit" : "ADMA" :
+ 		(host->flags & SDHCI_USE_SDMA) ? "DMA" : "PIO");
+ 
++	a6l_storage_checkpoint(mmc_dev(host->mmc), "core_enable_detection");
+ 	sdhci_enable_card_detection(host);
+ 
+ 	return 0;
+diff --git a/drivers/pinctrl/qcom/pinctrl-msm.c b/drivers/pinctrl/qcom/pinctrl-msm.c
+index fd0add4e7..bb5497071 100644
+--- a/drivers/pinctrl/qcom/pinctrl-msm.c
++++ b/drivers/pinctrl/qcom/pinctrl-msm.c
+@@ -7,6 +7,7 @@
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/gpio/driver.h>
++#include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/log2.h>
+@@ -39,6 +40,13 @@
+ #define MAX_NR_TILES 4
+ #define PS_HOLD_OFFSET 0x820
+ 
++/* Local diagnostic: logging only on the exact A6L board. */
++#define a6l_pinctrl_trace(dev, fmt, ...) do { \
++	if (initcall_debug && of_machine_is_compatible("hisense,hlte730t")) \
++		dev_info(dev, "A6L pinctrl " fmt "\n", ##__VA_ARGS__); \
++} while (0)
++
++
+ /**
+  * struct msm_pinctrl - state for a pinctrl-msm device
+  * @dev:            device handle.
+@@ -608,7 +616,9 @@ static int msm_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
+ 
+ 	g = &pctrl->soc->groups[offset];
+ 
++	a6l_pinctrl_trace(pctrl->dev, "gpio %u ctl begin", offset);
+ 	val = msm_readl_ctl(pctrl, g);
++	a6l_pinctrl_trace(pctrl->dev, "gpio %u ctl done %08x", offset, val);
+ 
+ 	return val & BIT(g->oe_bit) ? GPIO_LINE_DIRECTION_OUT :
+ 				      GPIO_LINE_DIRECTION_IN;
+@@ -1548,6 +1558,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 	int ret;
+ 	int i;
+ 
++	a6l_pinctrl_trace(&pdev->dev, "probe entry");
+ 	pctrl = devm_kzalloc(&pdev->dev, sizeof(*pctrl), GFP_KERNEL);
+ 	if (!pctrl)
+ 		return -ENOMEM;
+@@ -1561,6 +1572,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 
+ 	raw_spin_lock_init(&pctrl->lock);
+ 
++	a6l_pinctrl_trace(&pdev->dev, "map registers");
+ 	if (soc_data->tiles) {
+ 		for (i = 0; i < soc_data->ntiles; i++) {
+ 			res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+@@ -1577,12 +1589,15 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 		pctrl->phys_base[0] = res->start;
+ 	}
+ 
++	a6l_pinctrl_trace(&pdev->dev, "maps done; setup reset handlers");
+ 	msm_pinctrl_setup_pm_reset(pctrl);
+ 
++	a6l_pinctrl_trace(&pdev->dev, "reset handlers done; get IRQ");
+ 	pctrl->irq = platform_get_irq(pdev, 0);
+ 	if (pctrl->irq < 0)
+ 		return pctrl->irq;
+ 
++	a6l_pinctrl_trace(&pdev->dev, "IRQ done; register pinctrl");
+ 	pctrl->desc.owner = THIS_MODULE;
+ 	pctrl->desc.pctlops = &msm_pinctrl_ops;
+ 	pctrl->desc.pmxops = &msm_pinmux_ops;
+@@ -1597,6 +1612,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "Couldn't register pinctrl driver\n");
+ 
++	a6l_pinctrl_trace(&pdev->dev, "pinctrl registered; add functions");
+ 	for (i = 0; i < soc_data->nfunctions; i++) {
+ 		func = &soc_data->functions[i];
+ 
+@@ -1605,15 +1621,18 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 			return ret;
+ 	}
+ 
++	a6l_pinctrl_trace(&pdev->dev, "functions added; enable pinctrl");
+ 	ret = pinctrl_enable(pctrl->pctrl);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "Couldn't enable pinctrl driver\n");
+ 
++	a6l_pinctrl_trace(&pdev->dev, "pinctrl enabled; register GPIOs");
+ 	ret = msm_gpio_init(pctrl);
+ 	if (ret)
+ 		return ret;
+ 
++	a6l_pinctrl_trace(&pdev->dev, "GPIOs registered; probe done");
+ 	platform_set_drvdata(pdev, pctrl);
+ 
+ 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 842c4169e..ad5cffb6e 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -11,6 +11,7 @@
+ #include <linux/kernel.h>
+ #include <linux/io.h>
+ #include <linux/platform_device.h>
++#include <linux/of.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_domain.h>
+@@ -3681,6 +3682,12 @@ EXPORT_SYMBOL_GPL(of_genpd_parse_idle_states);
+  * genpds. This function makes use @np to find the genpds that belongs to the
+  * provider. For each genpd we try a power-off.
+  */
++/* Local bring-up only: retain firmware power state until consumers exist. */
++static bool a6l_keep_boot_domains(void)
++{
++	return pd_ignore_unused && of_machine_is_compatible("hisense,hlte730t");
++}
++
+ void of_genpd_sync_state(struct device_node *np)
+ {
+ 	struct generic_pm_domain *genpd;
+@@ -3688,6 +3695,12 @@ void of_genpd_sync_state(struct device_node *np)
+ 	if (!np)
+ 		return;
+ 
++	if (a6l_keep_boot_domains()) {
++		pr_info("A6L genpd preserving boot domains for %pOF\n", np);
++		return;
++	}
++
++
+ 	mutex_lock(&gpd_list_lock);
+ 	list_for_each_entry(genpd, &gpd_list, gpd_list_node) {
+ 		if (genpd->provider == of_fwnode_handle(np)) {
+@@ -3710,6 +3723,11 @@ static void genpd_provider_sync_state(struct device *dev)
+ {
+ 	struct generic_pm_domain *genpd = container_of(dev, struct generic_pm_domain, dev);
+ 
++	if (a6l_keep_boot_domains()) {
++		pr_info("A6L genpd preserving boot provider %s\n", dev_name(dev));
++		return;
++	}
++
+ 	switch (genpd->sync_state) {
+ 	case GENPD_SYNC_STATE_OFF:
+ 		break;
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index bba7b21a4..780c7bcb9 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -98,3 +98,6 @@ obj-$(CONFIG_SERIAL_MCTRL_GPIO)	+= serial_mctrl_gpio.o
+ 
+ obj-$(CONFIG_KGDB_SERIAL_CONSOLE) += kgdboc.o
+ obj-$(CONFIG_SERIAL_NUVOTON_MA35D1) += ma35d1_serial.o
++
++# Local A6L diagnostic only; requires exact board/reservation checks.
++obj-$(CONFIG_SERIAL_EARLYCON) += a6l_earlycon.o
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 1082e9c9a..e689adb19 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -8,6 +8,10 @@
+  *	    Sebastian Andrzej Siewior <bigeasy@linutronix.de>
+  */
+ 
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/of.h>
++#include <linux/atomic.h>
+ #include <linux/kernel.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
+@@ -139,6 +143,18 @@ int dwc3_gadget_set_link_state(struct dwc3 *dwc, enum dwc3_link_state state)
+ 	return -ETIMEDOUT;
+ }
+ 
++/* Temporary bounded A6L diagnostic; no change to event handling. */
++static bool a6l_usb_trace;
++static bool a6l_usb_trace_active;
++static atomic_t a6l_irq_trace_count = ATOMIC_INIT(0);
++static atomic_t a6l_thread_trace_count = ATOMIC_INIT(0);
++static atomic_t a6l_event_trace_count = ATOMIC_INIT(0);
++static int __init a6l_usb_trace_setup(char *value)
++{
++	return kstrtobool(value, &a6l_usb_trace);
++}
++early_param("a6l_usb_trace", a6l_usb_trace_setup);
++
+ static void dwc3_ep0_reset_state(struct dwc3 *dwc)
+ {
+ 	unsigned int	dir;
+@@ -4567,10 +4583,16 @@ static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
+ 
+ 	while (left > 0) {
+ 		union dwc3_event event;
++		bool trace = a6l_usb_trace_active &&
++			atomic_inc_return(&a6l_event_trace_count) <= 16;
+ 
+ 		event.raw = *(u32 *) (evt->cache + evt->lpos);
+-
++		if (trace)
++			dev_info(dwc->dev, "A6L_USB_EVENT_BEGIN raw=%08x pos=%u left=%d\n",
++				 event.raw, evt->lpos, left);
+ 		dwc3_process_event_entry(dwc, &event);
++		if (trace)
++			dev_info(dwc->dev, "A6L_USB_EVENT_END raw=%08x\n", event.raw);
+ 
+ 		/*
+ 		 * FIXME we wrap around correctly to the next entry as
+@@ -4613,12 +4635,18 @@ static irqreturn_t dwc3_thread_interrupt(int irq, void *_evt)
+ 	struct dwc3 *dwc = evt->dwc;
+ 	unsigned long flags;
+ 	irqreturn_t ret = IRQ_NONE;
++	bool trace = a6l_usb_trace_active &&
++		atomic_inc_return(&a6l_thread_trace_count) <= 8;
+ 
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_THREAD_BEGIN irq=%d\n", irq);
+ 	local_bh_disable();
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 	ret = dwc3_process_event_buf(evt);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 	local_bh_enable();
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_THREAD_END ret=%d\n", ret);
+ 
+ 	return ret;
+ }
+@@ -4628,7 +4656,11 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
+ 	struct dwc3 *dwc = evt->dwc;
+ 	u32 amount;
+ 	u32 count;
++	bool trace = a6l_usb_trace_active && atomic_read(&a6l_irq_trace_count) <= 8;
+ 
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_EVENT_CHECK suspended=%d flags=%x\n",
++			 pm_runtime_suspended(dwc->dev), evt->flags);
+ 	if (pm_runtime_suspended(dwc->dev)) {
+ 		dwc->pending_events = true;
+ 		/*
+@@ -4650,7 +4682,12 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
+ 	if (evt->flags & DWC3_EVENT_PENDING)
+ 		return IRQ_HANDLED;
+ 
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_EVENT_COUNT_READ_BEGIN\n");
+ 	count = dwc3_readl(dwc, DWC3_GEVNTCOUNT(0));
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_EVENT_COUNT_READ_END raw=%08x len=%u pos=%u\n",
++			 count, evt->length, evt->lpos);
+ 	count &= DWC3_GEVNTCOUNT_MASK;
+ 	if (!count)
+ 		return IRQ_NONE;
+@@ -4668,12 +4705,16 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
+ 	dwc3_writel(dwc, DWC3_GEVNTSIZ(0),
+ 		    DWC3_GEVNTSIZ_INTMASK | DWC3_GEVNTSIZ_SIZE(evt->length));
+ 
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_EVENT_COPY_BEGIN count=%u\n", count);
+ 	amount = min(count, evt->length - evt->lpos);
+ 	memcpy(evt->cache + evt->lpos, evt->buf + evt->lpos, amount);
+ 
+ 	if (amount < count)
+ 		memcpy(evt->cache, evt->buf, count - amount);
+ 
++	if (trace)
++		dev_info(dwc->dev, "A6L_USB_EVENT_COPY_END\n");
+ 	dwc3_writel(dwc, DWC3_GEVNTCOUNT(0), count);
+ 
+ 	return IRQ_WAKE_THREAD;
+@@ -4682,8 +4723,17 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
+ static irqreturn_t dwc3_interrupt(int irq, void *_evt)
+ {
+ 	struct dwc3_event_buffer	*evt = _evt;
+-
+-	return dwc3_check_event_buf(evt);
++	irqreturn_t ret;
++	bool trace = a6l_usb_trace_active &&
++		atomic_inc_return(&a6l_irq_trace_count) <= 8;
++
++	if (trace)
++		dev_info(evt->dwc->dev, "A6L_USB_IRQ_BEGIN irq=%d\n", irq);
++	ret = dwc3_check_event_buf(evt);
++	if (trace)
++		dev_info(evt->dwc->dev, "A6L_USB_IRQ_END ret=%d count=%u pos=%u\n",
++			 ret, evt->count, evt->lpos);
++	return ret;
+ }
+ 
+ static int dwc3_gadget_get_irq(struct dwc3 *dwc)
+@@ -4730,6 +4780,10 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 	int irq;
+ 	struct device *dev;
+ 
++	a6l_usb_trace_active = a6l_usb_trace &&
++		of_machine_is_compatible("hisense,hlte730t");
++	if (a6l_usb_trace_active)
++		dev_info(dwc->dev, "A6L_USB_EVENT_TRACE armed: first 8 IRQs/threads and 16 events\n");
+ 	irq = dwc3_gadget_get_irq(dwc);
+ 	if (irq < 0) {
+ 		ret = irq;
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index f6da12b55..79836febf 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -17,6 +17,9 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/workqueue.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/of.h>
+ 
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
+@@ -24,6 +27,14 @@
+ 
+ #include "trace.h"
+ 
++/* Temporary A6L RAM diagnostic, opt-in and board gated. */
++static bool a6l_manual_usb;
++static int __init a6l_manual_usb_setup(char *value)
++{
++	return kstrtobool(value, &a6l_manual_usb);
++}
++early_param("a6l_manual_usb", a6l_manual_usb_setup);
++
+ static DEFINE_IDA(gadget_id_numbers);
+ 
+ static const struct bus_type gadget_bus_type;
+@@ -60,6 +71,7 @@ struct usb_udc {
+ 	bool				vbus;
+ 	bool				started;
+ 	bool				allow_connect;
++	bool				a6l_hold_connect;
+ 	struct work_struct		vbus_work;
+ 	struct mutex			connect_lock;
+ };
+@@ -714,6 +726,11 @@ static int usb_gadget_connect_locked(struct usb_gadget *gadget)
+ 		goto out;
+ 	}
+ 
++	if (gadget->udc->a6l_hold_connect) {
++		dev_info(&gadget->udc->dev, "A6L_USB_CONNECT_HELD: driver bound, pullup not called\n");
++		goto out;
++	}
++
+ 	if (gadget->connected)
+ 		goto out;
+ 
+@@ -1659,6 +1676,11 @@ static int gadget_bind_driver(struct device *dev)
+ 
+ 	usb_gadget_udc_set_speed(udc, driver->max_speed);
+ 
++	udc->a6l_hold_connect = a6l_manual_usb &&
++		of_machine_is_compatible("hisense,hlte730t");
++	if (udc->a6l_hold_connect)
++		dev_info(&udc->dev, "A6L_USB_MANUAL_CONNECT armed\n");
++
+ 	ret = driver->bind(udc->gadget, driver);
+ 	if (ret)
+ 		goto err_bind;
+@@ -1815,9 +1837,20 @@ static ssize_t soft_connect_store(struct device *dev,
+ 
+ 	if (sysfs_streq(buf, "connect")) {
+ 		mutex_lock(&udc->connect_lock);
+-		usb_gadget_udc_start_locked(udc);
+-		usb_gadget_connect_locked(udc->gadget);
+-		mutex_unlock(&udc->connect_lock);
++		if (udc->a6l_hold_connect) {
++			dev_info(&udc->dev, "A6L_USB_CONNECT_RELEASE_BEGIN\n");
++			/* Binding already started the driver and installed its IRQ. */
++			udc->a6l_hold_connect = false;
++			ret = usb_gadget_connect_locked(udc->gadget);
++			dev_info(&udc->dev, "A6L_USB_CONNECT_RELEASE_END result=%zd\n", ret);
++			mutex_unlock(&udc->connect_lock);
++			if (ret)
++				goto out;
++		} else {
++			usb_gadget_udc_start_locked(udc);
++			usb_gadget_connect_locked(udc->gadget);
++			mutex_unlock(&udc->connect_lock);
++		}
+ 	} else if (sysfs_streq(buf, "disconnect")) {
+ 		mutex_lock(&udc->connect_lock);
+ 		usb_gadget_disconnect_locked(udc->gadget);
+diff --git a/init/main.c b/init/main.c
+index e363232b4..70b51336d 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -26,6 +26,7 @@
+ #include <linux/delay.h>
+ #include <linux/ioport.h>
+ #include <linux/init.h>
++#include <linux/of.h>
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+ #include <linux/acpi.h>
+@@ -1435,6 +1436,13 @@ static void __init do_initcalls(void)
+  *
+  * Now we can finally start doing some real work..
+  */
++
++/* A6L diagnostic: preserve operations and expose the late-init boundary. */
++#define a6l_init_trace(fmt, ...) do { \
++	if (initcall_debug && of_machine_is_compatible("hisense,hlte730t")) \
++		pr_info("A6L init " fmt "\n", ##__VA_ARGS__); \
++} while (0)
++
+ static void __init do_basic_setup(void)
+ {
+ 	cpuset_init_smp();
+@@ -1442,7 +1450,9 @@ static void __init do_basic_setup(void)
+ 	driver_init();
+ 	init_irq_proc();
+ 	do_ctors();
++	a6l_init_trace("initcalls begin");
+ 	do_initcalls();
++	a6l_init_trace("initcalls done");
+ }
+ 
+ static void __init do_pre_smp_initcalls(void)
+@@ -1466,6 +1476,7 @@ static int run_init_process(const char *init_filename)
+ 	pr_debug("  with environment:\n");
+ 	for (p = envp_init; *p; p++)
+ 		pr_debug("    %s\n", *p);
++	a6l_init_trace("exec %s", init_filename);
+ 	return kernel_execve(init_filename, argv_init, envp_init);
+ }
+ 
+@@ -1545,17 +1556,25 @@ static int __ref kernel_init(void *unused)
+ 	 */
+ 	wait_for_completion(&kthreadd_done);
+ 
++	a6l_init_trace("kernel_init_freeable begin");
+ 	kernel_init_freeable();
++	a6l_init_trace("kernel_init_freeable done");
+ 	/* need to finish all async __init code before freeing the memory */
++	a6l_init_trace("async_synchronize_full begin");
+ 	async_synchronize_full();
++	a6l_init_trace("async_synchronize_full done");
+ 
+ 	system_state = SYSTEM_FREEING_INITMEM;
+ 	kprobe_free_init_mem();
+ 	ftrace_free_init_mem();
+ 	kgdb_free_init_mem();
+ 	exit_boot_config();
++	a6l_init_trace("free_initmem begin");
+ 	free_initmem();
++	a6l_init_trace("free_initmem done");
++	a6l_init_trace("mark_readonly begin");
+ 	mark_readonly();
++	a6l_init_trace("mark_readonly done");
+ 
+ 	/*
+ 	 * Kernel mappings are now finalized - update the userspace page-table
+@@ -1568,7 +1587,9 @@ static int __ref kernel_init(void *unused)
+ 
+ 	rcu_end_inkernel_boot();
+ 
++	a6l_init_trace("sysctl_args begin");
+ 	do_sysctl_args();
++	a6l_init_trace("sysctl_args done");
+ 
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+@@ -1657,17 +1678,25 @@ static noinline void __init kernel_init_freeable(void)
+ 
+ 	do_basic_setup();
+ 
++	a6l_init_trace("kunit begin");
+ 	kunit_run_all_tests();
++	a6l_init_trace("kunit done");
+ 
++	a6l_init_trace("wait_for_initramfs begin");
+ 	wait_for_initramfs();
++	a6l_init_trace("wait_for_initramfs done");
++	a6l_init_trace("console_on_rootfs begin");
+ 	console_on_rootfs();
++	a6l_init_trace("console_on_rootfs done");
+ 
+ 	/*
+ 	 * check if there is an early userspace init.  If yes, let it do all
+ 	 * the work
+ 	 */
+ 	int ramdisk_command_access;
++	a6l_init_trace("rdinit access begin");
+ 	ramdisk_command_access = init_eaccess(ramdisk_execute_command);
++	a6l_init_trace("rdinit access result=%d", ramdisk_command_access);
+ 	if (ramdisk_command_access != 0) {
+ 		if (ramdisk_execute_command_set)
+ 			pr_warn("check access for rdinit=%s failed: %i, ignoring\n",
+@@ -1685,5 +1714,7 @@ static noinline void __init kernel_init_freeable(void)
+ 	 * and default modules
+ 	 */
+ 
++	a6l_init_trace("integrity_load_keys begin");
+ 	integrity_load_keys();
++	a6l_init_trace("integrity_load_keys done");
+ }
+diff --git a/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-probe.dts b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-probe.dts
+new file mode 100755
+index 000000000..13fe84d69
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-probe.dts
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hisense HLTE730T minimal bring-up prototype.
++ * Wiring: verified L1632.6.01.04 DTBs with stock DTBO entry 0 applied.
++ * No display, charging, modem or calibration driver is enabled here.
++ */
++
++/dts-v1/;
++
++#include "sdm660.dtsi"
++#include "pm660.dtsi"
++#include "pm660l.dtsi"
++
++/ {
++	model = "Hisense A6L (HLTE730T) bring-up prototype";
++	compatible = "hisense,hlte730t", "qcom,sdm660";
++	chassis-type = "handset";
++
++	aliases {
++		serial0 = &blsp1_uart2;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++		/* Temporary: retain bootloader power state during bring-up. */
++		bootargs = "earlycon=msm_serial_dm,0xc170000 console=ttyMSM0,115200n8 loglevel=8 clk_ignore_unused pd_ignore_unused regulator_ignore_unused";
++	};
++
++	reserved-memory {
++		/* Preserve the A6L boot display and Hisense diagnostic regions. */
++		splash_mem: framebuffer@9d400000 {
++			reg = <0 0x9d400000 0 0x23ff000>;
++			no-map;
++		};
++
++		dfps_mem: memory@9f7ff000 {
++			reg = <0 0x9f7ff000 0 0x1000>;
++			no-map;
++		};
++
++		bootlog_mem: memory@b0000000 {
++			reg = <0 0xb0000000 0 0x80000>;
++			no-map;
++		};
++
++		subsys_trap_mem: memory@b0080000 {
++			reg = <0 0xb0080000 0 0x100000>;
++			no-map;
++		};
++
++		recorder_mem: memory@b0180000 {
++			reg = <0 0xb0180000 0 0x400000>;
++			no-map;
++		};
++	};
++};
++
++/* Inherited split regions together cover stock removed_regions@85800000. */
++&tz_mem {
++	reg = <0 0x86200000 0 0x2d00000>;
++};
++
++&blsp1_uart2 {
++	status = "okay";
++};
++
++&tlmm {
++	/* GPIO 8 direction read stops physical bring-up. Reserve the SPI3
++	 * group, matching other SDM660 board descriptions.
++	 */
++	gpio-reserved-ranges = <8 4>;
++};
++
++&adsp_pil {
++	status = "disabled";
++};
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
++
++&remoteproc_mss {
++	status = "disabled";
++};
++
++&rpm_requests {
++	regulators-0 {
++		compatible = "qcom,rpm-pm660l-regulators";
++
++		vreg_l1b: l1 {
++			regulator-name = "pm660l_l1";
++			regulator-min-microvolt = <800000>;
++			regulator-max-microvolt = <925000>;
++		};
++
++		vreg_l4b: l4 {
++			regulator-name = "pm660l_l4";
++			/* Keep the stock 2.95 V cap. Mainline's 8 mV steps
++			 * provide 2.944 V below it; exact 2.950 V cannot register.
++			 */
++			regulator-min-microvolt = <2944000>;
++			regulator-max-microvolt = <2950000>;
++		};
++
++		vreg_l7b: l7 {
++			regulator-name = "pm660l_l7";
++			regulator-min-microvolt = <2700000>;
++			regulator-max-microvolt = <3125000>;
++		};
++	};
++
++	regulators-1 {
++		compatible = "qcom,rpm-pm660-regulators";
++
++		vreg_l8a: l8 {
++			regulator-name = "pm660_l8";
++			/* Stock eMMC I/O consumer requests a fixed 1.8 V. */
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++		};
++
++		vreg_l10a: l10 {
++			regulator-name = "pm660_l10";
++			regulator-min-microvolt = <1780000>;
++			regulator-max-microvolt = <1950000>;
++		};
++	};
++};
++
++&sdhc_1 {
++	vmmc-supply = <&vreg_l4b>;
++	vqmmc-supply = <&vreg_l8a>;
++	/* Begin without HS200/HS400 tuning, CQE or inline encryption. */
++	max-frequency = <50000000>;
++	status = "okay";
++};
++
++&qusb2phy0 {
++	vdd-supply = <&vreg_l1b>;
++	vdda-pll-supply = <&vreg_l10a>;
++	vdda-phy-dpdm-supply = <&vreg_l7b>;
++	status = "okay";
++};
++
++&usb3 {
++	qcom,select-utmi-as-pipe-clk;
++	status = "okay";
++};
++
++&usb3_dwc3 {
++	/* Stock overlay 0 selects USB2 and disables the SuperSpeed PHY. */
++	maximum-speed = "high-speed";
++	phys = <&qusb2phy0>;
++	phy-names = "usb2-phy";
++	dr_mode = "peripheral";
++};
+diff --git a/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-recovery.dts b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-recovery.dts
+new file mode 100755
+index 000000000..771f1d227
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-recovery.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Recovery-only wrapper for the measured stock ABL's DTB/DTBO selection. */
++
++#include "sdm660-hisense-a6l-probe.dts"
++
++/ {
++	/* Same SoC/generic-board selection metadata as both captured base DTBs. */
++	qcom,msm-id = <317 0>;
++	qcom,board-id = <0 0>;
++
++	a6l_recovery_chosen: chosen {
++		/* ABL appends the Android header command line here. */
++		/delete-property/ bootargs;
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-storage.dts b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-storage.dts
+new file mode 100755
+index 000000000..28ace24d0
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-storage.dts
+@@ -0,0 +1,6 @@
++// First storage enumeration test: retain the physically verified V17 USB setup.
++#include "sdm660-hisense-a6l-usb-load.dts"
++
++&sdhc_1 {
++	status = "okay";
++};
+diff --git a/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-load.dts b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-load.dts
+new file mode 100755
+index 000000000..69ab985a2
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-load.dts
+@@ -0,0 +1,7 @@
++// Match the stock A6L pm660_l10 proxy-consumer load and SDM660 USB reset fix.
++#include "sdm660-hisense-a6l-usb-only.dts"
++
++&vreg_l10a {
++	regulator-allow-set-load;
++	regulator-system-load = <14000>;
++};
+diff --git a/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-only.dts b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-only.dts
+new file mode 100755
+index 000000000..26dfec98d
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm660-hisense-a6l-usb-only.dts
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Diagnostic isolation: keep the V11 USB fix, but do not probe eMMC. */
++#include "sdm660-hisense-a6l-recovery.dts"
++
++&sdhc_1 {
++	status = "disabled";
++};
+diff --git a/drivers/tty/serial/a6l_earlycon.c b/drivers/tty/serial/a6l_earlycon.c
+new file mode 100755
+index 000000000..6e5859823
+--- /dev/null
++++ b/drivers/tty/serial/a6l_earlycon.c
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Diagnostic only: text in the captured boot LCD's reserved RAM buffer.
++ * No display-controller, PMIC, storage, or e-ink register accesses.
++ * Mapping lifecycle follows drivers/firmware/efi/earlycon.c.
++ */
++#include <linux/console.h>
++#include <linux/font.h>
++#include <linux/io.h>
++#include <linux/libfdt.h>
++#include <linux/of_fdt.h>
++#include <linux/serial_core.h>
++#include <asm/early_ioremap.h>
++
++#define A6L_FB_BASE 0x9d400000UL
++#define A6L_FB_RESERVED 0x23ff000UL
++#define A6L_FB_WIDTH 1080U
++#define A6L_FB_HEIGHT 2340U
++/* Assumed XBL layout, shared by other SDM660 boot framebuffers. */
++#define A6L_FB_STRIDE (A6L_FB_WIDTH * 4U)
++#define A6L_FB_BYTES (A6L_FB_STRIDE * A6L_FB_HEIGHT)
++#define CELL_W 16U
++#define CELL_H 32U
++
++static struct console *a6l_console;
++static void *a6l_fb;
++static unsigned int a6l_x, a6l_y;
++static bool a6l_paging_ready;
++
++static __ref void *a6l_map_line(unsigned int y)
++{
++	if (y >= A6L_FB_HEIGHT)
++		return NULL;
++	if (a6l_fb)
++		return a6l_fb + y * A6L_FB_STRIDE;
++	if (a6l_paging_ready)
++		return NULL;
++	return early_memremap_prot(A6L_FB_BASE + y * A6L_FB_STRIDE,
++			A6L_FB_STRIDE, pgprot_val(pgprot_writecombine(PAGE_KERNEL)));
++}
++
++static __ref void a6l_unmap_line(void *line)
++{
++	if (!a6l_fb)
++		early_memunmap(line, A6L_FB_STRIDE);
++}
++
++static void a6l_write(struct console *con, const char *text, unsigned int count)
++{
++	/* Circular text rows avoid scrolling/copying the entire 10 MB screen. */
++	while (count) {
++		unsigned int n = 0, h, i, bit;
++		unsigned int room = (A6L_FB_WIDTH - a6l_x) / CELL_W;
++
++		while (n < count && n < room && text[n] != '\n')
++			n++;
++		for (h = 0; h < CELL_H; h++) {
++			u32 *line = a6l_map_line(a6l_y + h);
++
++			if (!line)
++				return;
++			if (!a6l_x)
++				memset32(line, 0xff000000, A6L_FB_WIDTH);
++			for (i = 0; i < n; i++) {
++				unsigned char c = text[i];
++				u8 row;
++
++				if (c < 32 || c > 126)
++					c = ' ';
++				row = font_vga_8x16.data[c * 16 + h / 2];
++				for (bit = 0; bit < 8; bit++) {
++					u32 pixel = row & BIT(7 - bit) ? 0xffffffff : 0xff000000;
++					unsigned int x = a6l_x + i * CELL_W + bit * 2;
++
++					line[x] = pixel;
++					line[x + 1] = pixel;
++				}
++			}
++			wmb();
++			a6l_unmap_line(line);
++		}
++		text += n;
++		count -= n;
++		a6l_x += n * CELL_W;
++		if (count && *text == '\n') {
++			text++;
++			count--;
++			a6l_x = A6L_FB_WIDTH;
++		}
++		if (a6l_x + CELL_W > A6L_FB_WIDTH) {
++			a6l_x = 0;
++			a6l_y += CELL_H;
++			if (a6l_y + CELL_H > A6L_FB_HEIGHT)
++				a6l_y = 0;
++		}
++	}
++}
++
++static int __init a6l_remap(void)
++{
++	a6l_paging_ready = true;
++	if (!a6l_console || !console_is_registered(a6l_console))
++		return 0;
++	a6l_fb = memremap(A6L_FB_BASE, A6L_FB_BYTES, MEMREMAP_WC);
++	return a6l_fb ? 0 : -ENOMEM;
++}
++early_initcall(a6l_remap);
++
++static int __init a6l_earlycon_setup(struct earlycon_device *dev, const char *opt)
++{
++	const fdt32_t *reg;
++	int node, len;
++
++	if (!initial_boot_params ||
++	    !of_flat_dt_is_compatible(of_get_flat_dt_root(), "hisense,hlte730t"))
++		return -ENODEV;
++	node = fdt_path_offset(initial_boot_params,
++		"/reserved-memory/framebuffer@9d400000");
++	if (node < 0)
++		return -ENODEV;
++	reg = fdt_getprop(initial_boot_params, node, "reg", &len);
++	if (!reg || len != 16 || fdt32_to_cpu(reg[0]) ||
++	    fdt32_to_cpu(reg[1]) != A6L_FB_BASE || fdt32_to_cpu(reg[2]) ||
++	    fdt32_to_cpu(reg[3]) != A6L_FB_RESERVED ||
++	    !fdt_getprop(initial_boot_params, node, "no-map", NULL))
++		return -EINVAL;
++	BUILD_BUG_ON(A6L_FB_BYTES > A6L_FB_RESERVED);
++	dev->con->write = a6l_write;
++	a6l_console = dev->con;
++	a6l_write(dev->con, "A6L EARLY KERNEL CONSOLE\n", 25);
++	return 0;
++}
++EARLYCON_DECLARE(a6lfb, a6l_earlycon_setup);
+diff --git a/include/linux/a6l_probe.h b/include/linux/a6l_probe.h
+new file mode 100644
+index 000000000..0183d941b
+--- /dev/null
++++ b/include/linux/a6l_probe.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_A6L_PROBE_H
++#define _LINUX_A6L_PROBE_H
++struct device;
++void a6l_storage_checkpoint(struct device *dev, const char *stage);
++void a6l_storage_event(struct device *dev, const char *stage, unsigned int value);
++bool a6l_storage_hold_cmd0(struct device *dev);
++#endif
