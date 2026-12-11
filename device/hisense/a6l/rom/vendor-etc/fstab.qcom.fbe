@@ -1,12 +1,18 @@
-# ===== RELEASE fstab (release-prep, 27 Sep 2026; docs/release-prep-20260927.md section 4) =====
-# Selected with A6L_FSTAB=fbe (tools/rom-v2-pipeline.sh copies it over fstab.qcom in the tree AND Prepare-RomV2Boot.py puts
-# the same file into the boot ramdisk). NOT used by r1-r3. Differences from fstab.qcom:
-#  * /data: file-based encryption v2 (fscrypt policy v2, AES-256-XTS contents / AES-256-CTS filenames, software AES on the
-#    ARMv8 CE: CONFIG_FS_ENCRYPTION=y is REQUIRED in the kernel (V67 has it OFF -> kernel rebuild = new Image).
-#  * NO metadata encryption yet: vold's metadata encryption needs dm-default-key (Android Common Kernel only, not in
-#    mainline 7.2). Phase-2 line kept commented below.
-#  * /persist mounted with context=u:object_r:a6l_persist_file:s0 (stock xattrs are stock-policy types).
-#  * NEVER switch an existing unencrypted /data to this fstab without a wipe: fs_mgr/vold cannot encrypt in place.
+# ===== RELEASE fstab: /data with file-based encryption (11 Dec 2026; first prepared 27 Sep 2026) =====
+# Selected with A6L_FSTAB=fbe: tools/rom-v2-pipeline.sh copies it over fstab.qcom in the tree, so it becomes
+# /vendor/etc/fstab.qcom, the file second-stage init and vold read. tools/release/build-release.sh sets A6L_FSTAB=fbe
+# for every release from rel5 on; debug builds keep the plain fstab.qcom.
+# THE ONLY DIFFERENCE from fstab.qcom is the fileencryption= flag on /data (rom/tests/test-rom-static.sh checks this).
+#  * fscrypt policy v2, AES-256-XTS contents / AES-256-CTS filenames, software AES on the ARMv8 crypto extensions.
+#    Needs CONFIG_FS_ENCRYPTION=y in the kernel (the pipeline checks the config of the kernel it stages).
+#  * No metadata encryption: vold needs dm-default-key for it, which mainline Linux does not have. The commented
+#    line below is what it would be.
+#  * Keys: KeyMint and Gatekeeper are the software ones (no TEE on this port), so the protection of the credential-
+#    encrypted storage is only as strong as the lock-screen PIN or password itself.
+#  * The boot image keeps the plain fstab in its ramdisk: first-stage init only mounts the first_stage_mount lines
+#    (system, vendor) from it, never /data.
+#  * NEVER put this fstab on a phone whose /data was created unencrypted without wiping it (--wipe-data): nothing
+#    encrypts in place; init would fail to set the policy and restart into recovery asking for a wipe.
 # A6L LineageOS 24 rom-v1 (agent flash, 24 Sep 2026). Non-A/B, fixed GPT, no super, no AVB (vbmeta flags=2, unlocked).
 # First stage (boot ramdisk /fstab.qcom = this file) mounts system (switch_root) and vendor. mount_all mounts the rest.
 # eMMC: sdhci-msm (module, loaded by first stage from /lib/modules/modules.load), device soc@0/c0c4000.mmc
@@ -28,18 +34,18 @@
 # batches instead by Android's idle maintenance (StorageManagerService -> vold fstrim = FITRIM ioctl on the writable
 # fstab mounts; it does not need the mount option; runs when idle + charging, or `adb shell sm idle-maint run`).
 /dev/block/by-name/metadata /metadata          ext4    noatime,nosuid,nodev                                      wait,check,formattable
-# /data: plain ext4, NOT encrypted in rom-v1 (FBE = later). The installer zeroes the first MiB of userdata, so fs_mgr
-# sees a wiped partition and formats it on the first boot ('formattable'). (Stock FDE footer: see docs/flash-20260924.md, restore.)
+# /data: ext4 with file-based encryption (see the header). The installer or --wipe-data zeroes the first MiB of userdata,
+# so fs_mgr sees a wiped partition and formats it on the first boot ('formattable', with the encrypt feature).
 /dev/block/by-name/userdata /data              ext4    noatime,nosuid,nodev,noauto_da_alloc  wait,check,formattable,reservedsize=128M,fileencryption=aes-256-xts:aes-256-cts:v2
-# phase 2 (needs dm-default-key in the kernel + metadata ext4 already formatted):
-#/dev/block/by-name/userdata /data             ext4    noatime,nosuid,nodev,noauto_da_alloc  wait,check,formattable,reservedsize=128M,fileencryption=aes-256-xts:aes-256-cts:v2,metadata_encryption=aes-256-xts,keydirectory=/metadata/vold/metadata_encryption
+# with metadata encryption (needs dm-default-key in the kernel):
+#/dev/block/by-name/userdata /data              ext4    noatime,nosuid,nodev,noauto_da_alloc  wait,check,formattable,reservedsize=128M,fileencryption=aes-256-xts:aes-256-cts:v2,metadata_encryption=aes-256-xts,keydirectory=/metadata/vold/metadata_encryption
 # Stock calibration/persist data: READ-ONLY (WLAN MAC wlan_mac.bin, sensors sns.reg, BT/cal). 'noload' = never replay a journal.
 # /cache (stock GPT "cache", ext4 from stock): REQUIRED for OTA updates from Settings (20 Nov 2026 review). On a non-A/B
 # device RecoverySystem.installPackage/uncrypt write /cache/recovery/{uncrypt_file,block.map} and recovery reads the same
 # partition; without this mount /cache is a read-only directory of the system image and every install request fails.
 # nofail: a missing or damaged cache partition must never stop the boot. No `discard` (see r6e above).
 /dev/block/by-name/cache    /cache             ext4    noatime,nosuid,nodev                                      wait,check,formattable,nofail
-/dev/block/by-name/persist  /mnt/vendor/persist ext4   ro,nosuid,nodev,noexec,noload,context=u:object_r:a6l_persist_file:s0                             wait,nofail
+/dev/block/by-name/persist  /mnt/vendor/persist ext4   ro,nosuid,nodev,noexec,noload                             wait,nofail
 # Stock modem/DSP/BT firmware partitions (vfat/ext4, read-only, informational; the ROM ships its firmware in /vendor/firmware)
 /dev/block/by-name/modem    /mnt/vendor/firmware_mnt vfat ro,shortname=lower,uid=0,gid=1000,dmask=227,fmask=337    wait,nofail
 /dev/block/by-name/dsp      /mnt/vendor/dsp     ext4   ro,nosuid,nodev,noload                                    wait,nofail

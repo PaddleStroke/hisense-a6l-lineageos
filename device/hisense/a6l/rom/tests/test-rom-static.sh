@@ -270,6 +270,9 @@ exp "fastcharge: sepolicy genfs for the qcom_smbx parameters" "$(grep -c '^genfs
 exp "fastcharge: guard may write sysfs_udc + the parameters" "$(grep -c -E '^allow a6l_chg_guard (sysfs_udc|sysfs_a6l_chg_param):file' $D/sepolicy/vendor/a6l_fastcharge.te)" 2
 # ---- r6e (1 Oct 2026, docs/rom-r6e-20261001.md): no online discard, radio binaries executable, live kernel log, IO-stall detector
 exp "R6E-1 fstab.qcom: no discard mount option" "$(tr -d '\r' < $D/vendor-etc/fstab.qcom | grep -v '^ *#' | grep -c discard)" 0
+exp "FBE-1 fstab.qcom.fbe = fstab.qcom + the fileencryption flag on /data, nothing else" "$(diff <(tr -d '\r' < $D/vendor-etc/fstab.qcom | grep -v '^ *#') <(tr -d '\r' < $D/vendor-etc/fstab.qcom.fbe | grep -v '^ *#' | sed 's/,fileencryption=aes-256-xts:aes-256-cts:v2$//') | wc -l)/$(tr -d '\r' < $D/vendor-etc/fstab.qcom.fbe | grep -c '^/dev/block/by-name/userdata .*,fileencryption=aes-256-xts:aes-256-cts:v2$')" 0/1
+exp "FBE-2 recovery fstab carries the same flag; no metadata encryption anywhere" "$(tr -d '\r' < $D/release/recovery/recovery.fstab | grep -c '^/dev/block/by-name/userdata .*,fileencryption=aes-256-xts:aes-256-cts:v2$')/$(cat $D/vendor-etc/fstab.qcom.fbe $D/release/recovery/recovery.fstab | grep -v '^ *#' | grep -c metadata_encryption)" 1/0
+exp "FBE-3 the release build selects the encrypted fstab" "$(grep -c '^  export A6L_FSTAB=fbe$' $D/../../../../tools/release/build-release.sh)" 1
 exp "R6E-1 fstab.qcom.fbe: no discard mount option" "$(tr -d '\r' < $D/vendor-etc/fstab.qcom.fbe | grep -v '^ *#' | grep -c discard)" 0
 exp "R6E-1 metadata/data still formattable + check" "$(tr -d '\r' < $D/vendor-etc/fstab.qcom | grep -E '^/dev/block/by-name/(metadata|userdata) ' | grep -c 'wait,check,formattable')" 2
 CF=$(tr -d '\r' < $D/config.fs)

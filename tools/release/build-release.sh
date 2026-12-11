@@ -104,7 +104,11 @@ release_env() {
   # recovery switch (10 Dec 2026, rom/release/release.mk): in the image unless A6L_RECOVERY_SWITCH=0. Needed on the spare
   # as long as the Lineage recovery is unproven; whether the main phone gets it is the owner's decision.
   export A6L_RECOVERY_SWITCH=$SWITCH
-  unset A6L_DEBUG_ADBKEY A6L_FSTAB A6L_KERNEL_IMAGE A6L_MSM_PAYLOAD A6L_MSM_SHA256 A6L_AUDIO_SET A6L_BUILD_TARGETS
+  # /data encryption (11 Dec 2026, owner's decision): releases use vendor-etc/fstab.qcom.fbe. The boot image stays the
+  # pinned one (its ramdisk fstab is only read for system and vendor). A phone with an unencrypted /data needs
+  # --wipe-data for the step onto such a release; the update tool refuses the keep-data path ("encryption differs").
+  export A6L_FSTAB=fbe
+  unset A6L_DEBUG_ADBKEY A6L_KERNEL_IMAGE A6L_MSM_PAYLOAD A6L_MSM_SHA256 A6L_AUDIO_SET A6L_BUILD_TARGETS
 }
 
 # ---- phase: check (no writes) ---------------------------------------------------------------------------------------
@@ -128,6 +132,12 @@ phase_check() {
     die "rom/release/release.mk has no raw.githubusercontent.com updater URI"
   [ -f "$R/device/hisense/a6l/rom/release/recovery/recovery.fstab" ] && grep -q '^/dev/block/by-name/cache ' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom" ||
     die "recovery.fstab or the ROM /cache mount missing"
+  diff <(grep -v '^ *#' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom" | tr -d '\r') \
+       <(grep -v '^ *#' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom.fbe" | tr -d '\r' | sed 's/,fileencryption=aes-256-xts:aes-256-cts:v2$//') > /dev/null ||
+    die "fstab.qcom.fbe must be fstab.qcom plus the fileencryption flag on /data, nothing else"
+  grep -q '^/dev/block/by-name/userdata .*,fileencryption=aes-256-xts:aes-256-cts:v2$' "$R/device/hisense/a6l/rom/vendor-etc/fstab.qcom.fbe" &&
+    grep -q '^/dev/block/by-name/userdata .*,fileencryption=aes-256-xts:aes-256-cts:v2$' "$R/device/hisense/a6l/rom/release/recovery/recovery.fstab" ||
+    die "the release fstab or the recovery fstab lacks the fileencryption flag on /data"
   [ -s "$R/updater/a6l.json" ] || die "updater/a6l.json missing"
   if [ $SWITCH = 1 ]; then
     sha_is "$R/firmware/extracted/recovery-v75usb-candidate-20260925/recovery-diagnostic-unsigned.img" $DIAG_SLOT_SHA ||
