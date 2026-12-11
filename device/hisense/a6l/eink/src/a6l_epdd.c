@@ -35,6 +35,14 @@
  *   --chain 0|1 (eink-round4, default 0, rc 1): reply right after the waveform; keep the rails up over idle frames for the
  *                  tail time and start a frame that arrives meanwhile without rails-off/on and lead scans
  *                  --save-mode --mode-file
+ *   S1 (11 Dec 2026, docs/review-20261211/eink.md 5.1; see "S1" above generate()):
+ *   --stream 0|1 (default 1; the streamed scan-out also needs --overlap-gen 1, the rc default): scan frames out while
+ *                  later ones are generated, hold the rails --rail-hold-ms after an update, real-time priority for the
+ *                  scan-out, a missed vblank inside a waveform = failed update. 0 = everything as before S1.
+ *                  Live: socket command "stream 0|1|default" (kept in A6L_TRACE_DIR/stream.conf, which overrides --stream)
+ *   --stream-head N (3): least number of frames that must exist before the scan-out starts
+ *   --underrun-max N (3): more idle frames than this inserted into one waveform = failed update (panel unknown)
+ *   --rail-hold-ms N (1000)  --rt-prio N (2; 0 = no SCHED_FIFO)  --vblank-fault 0|1 (1)
  *   commands: show <file> [mode] | frame <w> <h> [mode] + w*h bytes | clear [full|stock|init|gc] | refresh | mode <m> |
  *             sleep <s> | status | power off | ping | quit | frametest <p5 file> [mode] (test: a PGM through the frame path)
  *             modes: quality|picture|reading|partial|fast|fastest|a2|auto|N;
@@ -59,6 +67,7 @@
 #include <linux/spi/spidev.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,6 +100,7 @@
 #define IH 720
 #define RGBA (IW * IH * 4)
 #define MAXF 400
+#define A6L_EPDD_S1 1		/* S1 (11 Dec 2026): streamed scan-out, pooled frame store, rail hold; tests key on this */
 
 struct buf { void *data; uint32_t size; uint32_t pad; };
 /* the library may try these on MediaTek-style paths; never run anything */
@@ -455,6 +465,8 @@ static int temperature(void) {
 static int a6l_test_power(int on);
 static int a6l_test_flip(uint32_t id);
 static int a6l_test_modeset(void);
+static int (*a6l_test_drm_open_hook)(void);	/* S1 (11 Dec 2026), tests/test_epdd_stream.c: a lost lease that comes back */
+static int (*a6l_test_rt_hook)(int on, int prio);	/* S1: 0 or the errno of the fake scheduler call; unset = no call */
 #endif
 static int power(int on) {
 #ifdef A6L_EPDD_HOSTTEST
@@ -700,6 +712,9 @@ static int drm_open_lessee_only(void) {
     return 0;
 }
 static int drm_open(void) {
+#ifdef A6L_EPDD_HOSTTEST
+    if (a6l_test_drm_open_hook) return a6l_test_drm_open_hook();
+#endif
     if (no_master) return drm_open_lessee_only();
     drmModeRes *res = NULL; drmModeConnector *con = NULL; struct mode_file mf = {0}; int rc = -1;
     if (mode_file) { FILE *f = fopen(mode_file, "rb"); int ok = f && fread(&mf, sizeof mf, 1, f) == 1 && mf.magic == MODE_MAGIC && mf.m.hdisplay == W && mf.m.vdisplay == H; if (f) fclose(f);
@@ -932,16 +947,144 @@ static int panel_unknown, rails_off_fail;
  * previous update's generation time so the rails are not on longer than today. Library calls stay on one thread. */
 static int overlap_gen, last_frames;
 static double last_gen_ms = -1, last_rails_on_ms = 60;
-struct gen_job { pthread_mutex_t mu; pthread_cond_t cv; int done, n, nf, t, force, m; double t0, ms; };
+struct gen_job { pthread_mutex_t mu; pthread_cond_t cv; int done, n, nf, t, force, m; double t0, ms;
+    int stream, produced, consumed, abort, fail, head, underruns; double busy_ms; };	/* S1: produced/consumed = frames stored / scanned */
+/* S1 (11 Dec 2026): the frame store is a pool. frames[k] used to be allocated once per index and never freed: 110 MB
+ * after the 99-frame start-up clear, 294 MB after a 264-frame reset (docs/review-20261211/eink.md 1.7). A buffer now
+ * comes from pool_get() and goes back with pool_put() as soon as its frame is on the scan-out (streamed) or at the end of
+ * the update (frames_release() in run_update()); all but a few are then freed. The pixels in a buffer are untouched. */
+static uint32_t *pool_free[MAXF]; static int pool_nfree, pool_live, pool_peak; static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *pool_get(void) {
+    pthread_mutex_lock(&pool_mu);
+    uint32_t *p = pool_nfree ? pool_free[--pool_nfree] : NULL;
+    if (!p && (p = malloc(FRAME)) && ++pool_live > pool_peak) pool_peak = pool_live;
+    pthread_mutex_unlock(&pool_mu);
+    return p;
+}
+static void pool_put(uint32_t *p) {
+    pthread_mutex_lock(&pool_mu);
+    if (pool_nfree < MAXF) pool_free[pool_nfree++] = p; else { free(p); pool_live--; }
+    pthread_mutex_unlock(&pool_mu);
+}
+static void pool_trim(int keep) {
+    pthread_mutex_lock(&pool_mu);
+    while (pool_nfree > keep) { free(pool_free[--pool_nfree]); pool_live--; }
+    pthread_mutex_unlock(&pool_mu);
+}
+/* S1 (11 Dec 2026, docs/review-20261211/eink.md 5.1): streamed scan-out. Before, the waveform scan-out started only once
+ * ALL frames of the update existed (median 331 ms of idle scans in a chained update); the library needs 2.6-9 ms per frame
+ * and the panel takes 11.76 ms to consume one. With --stream 1 and --overlap-gen 1 the worker thread makes the same
+ * library calls in the same order as generate(), copies each frame out of the library ring into a pool buffer and
+ * queues it; the scan-out thread flips the queued frames, each exactly once and in order, and gives each buffer back.
+ *  - Head start: the scan-out starts when --stream-head frames exist and, from the generation time per frame measured
+ *    in this update (not less than the previous update's), the remaining frames are predicted to be finished before the
+ *    scan-out reaches them, with a 20 % reserve (head_need()). Slower generation = a longer head start, at worst the old
+ *    behaviour (all frames first). The worker stops while max(RING, head start) frames wait, so memory stays small.
+ *    5.1 has the scan-out read the library ring itself (5 slots); a pool is used instead because 5 frames are not enough
+ *    head start for slow generation (149-frame INIT at 0 degrees, 12.2 ms per frame: 7), at the cost of one copy.
+ *  - Underrun: no frame ready at a vblank = the idle (no-drive) frame is flipped, NEVER the last drive frame left on the
+ *    scan-out (a repeated drive frame is an extra pulse outside the waveform). An inserted idle frame keeps the pulse
+ *    count and the DC balance but is a pause the waveform does not contain: counted, logged, and more than
+ *    --underrun-max in one update is a failed update (panel unknown, recovery clear before the next picture). The
+ *    waveform is still scanned to its last frame first: cutting it would leave pulses without their counterpart. The
+ *    next STREAM_PAUSE updates (the recovery clear among them) are then driven the old way, all frames first.
+ *    STREAM_STUCK_S (1 s) of idle frames without a new frame abort the update like a stalled scan-out.
+ *  - A lost DRM lease is driven again on the new lessee only if no waveform frame was scanned yet (scanned frames are
+ *    gone, and a second pass over half a waveform would not be the waveform either); otherwise the update fails.
+ *  - Missed vblanks (--vblank-fault 1): a vblank missed between the first drive frame and the idle frame after the
+ *    last one scanned a drive frame twice: failed update. Not for the recovery/explicit clears (reported only): a
+ *    failed clear would be cleared again, for ever on a busy system, and an INIT clear ends white either way.
+ *  - Rail hold: after an update the rails stay up over the idle frame for --rail-hold-ms (1 s; was (tail - 1) / 85 =
+ *    0.22 s, shorter than the next capture, so most updates of a burst paid rails-off, rails-on and lead again).
+ *  - The scan-out thread runs SCHED_FIFO --rt-prio while an update is driven (scan_rt()); refused = as before.
+ * --stream 0 / "stream 0" = the behaviour before S1 in all of these points (the pool stays). */
+static int stream = 1, stream_arg = 1, stream_head = 3, underrun_max = 3, rail_hold_ms = 1000, rt_prio = 2, vblank_fault = 1;
+static int stream_pause, streamed_total, underruns_total, underrun_faults, vblank_faults, rt_state, in_clear;
+static double last_frame_ms;	/* generation time per frame of the previous update */
+#ifdef A6L_EPDD_HOSTTEST
+static struct gen_job *cur_job;	/* the update being driven with a worker thread: the tests' fake vblank looks at its queue */
+#endif
+#define SCAN_MS (1000.0 / 85)
+#define STREAM_STUCK_S 1.0
+#define STREAM_PAUSE 20
+#define STREAM_CONF A6L_TRACE_DIR "/stream.conf"	/* one character, 0 or 1: written by the "stream" command, read at start */
+static void stream_conf_read(void) {
+    FILE *f = fopen(STREAM_CONF, "r"); if (!f) return;
+    int c = fgetc(f); fclose(f);
+    if (c == '0' || c == '1') { stream = c - '0'; LOG("stream=%d from %s (overrides --stream %d; socket command \"stream default\" removes it)", stream, STREAM_CONF, stream_arg); }
+}
+static void frames_release(void) {	/* end of an update: nothing in frames[] outlives it */
+    for (int i = 0; i < MAXF; i++) if (frames[i]) { pool_put(frames[i]); frames[i] = NULL; }
+    pool_trim(stream ? RING + 3 : 48);	/* streamed: the queue is short; before S1: one 39/47-frame update without malloc */
+}
+/* frames that must exist before the scan-out starts so that frame k is finished before the scan-out reaches it:
+ * (total - head) * g <= (total - 1) * SCAN_MS, g = generation time per frame with a 20 % reserve */
+static int head_need(int nf, int produced, double busy_ms) {
+    double g = produced > 0 ? busy_ms / produced : 0; if (last_frame_ms > g) g = last_frame_ms;
+    int total = (nf > 0 ? nf : 1) + 2, need = stream_head;	/* saved logs: the library returns decision + 1 or + 2 frames (or fewer) */
+    g *= 1.2;
+    if (g > SCAN_MS) { int h = total - (int)((total - 1) * SCAN_MS / g); if (h > need) need = h; }
+    return need < 1 ? 1 : need > MAXF ? MAXF : need;
+}
 static int generate(int t, int force, int m, int *nf_out) {	/* decision + all frames of one update (library state) */
     int nf = tc_decide(&img, handle, t, t, force, m), n = 0; uint8_t more = 1;
     while (more && n < MAXF) { struct buf *b = &ring[n % RING]; more = tc_update(b, handle);
-        if (!frames[n] && !(frames[n] = malloc(FRAME))) { LOG("FAIL out of memory"); return -1; }
+        if (!frames[n] && !(frames[n] = pool_get())) { LOG("FAIL out of memory"); return -1; }
         memcpy(frames[n], b->data, FRAME); n++; }
     *nf_out = nf; return n;
 }
+static void gen_stream(struct gen_job *j) {	/* S1: generate() as a producer; an aborted update is still run to its end in the library */
+    int nf = tc_decide(&img, handle, j->t, j->t, j->force, j->m), n = 0; uint8_t more = 1;
+    pthread_mutex_lock(&j->mu); j->nf = nf; pthread_cond_broadcast(&j->cv); pthread_mutex_unlock(&j->mu);
+    while (more && n < MAXF) {
+        pthread_mutex_lock(&j->mu);
+        for (;;) { int cap = head_need(j->nf, j->produced, j->busy_ms); if (j->abort || n - j->consumed < (cap < RING ? RING : cap)) break; pthread_cond_wait(&j->cv, &j->mu); }
+        int drop = j->abort; pthread_mutex_unlock(&j->mu);
+        double tb = now(); struct buf *b = &ring[n % RING]; more = tc_update(b, handle);
+        uint32_t *f = drop ? NULL : pool_get();
+        if (f) memcpy(f, b->data, FRAME); else if (!drop) LOG("FAIL out of memory");
+        pthread_mutex_lock(&j->mu);
+        if (f) { frames[n] = f; j->produced = n + 1; } else if (!drop) j->fail = j->abort = 1;
+        n++; j->busy_ms += (now() - tb) * 1000;
+        if (!more || n >= MAXF) { j->n = j->fail ? -1 : n; j->ms = (now() - j->t0) * 1000; j->done = 1; }
+        pthread_cond_broadcast(&j->cv); pthread_mutex_unlock(&j->mu);
+    }
+}
+static int stream_wait_head(struct gen_job *j) {	/* S1: frames ready when the scan-out may start; -1 = generation failed or stuck (5 s) */
+    int rc = 0, seen = -1; double t_last = now();
+    pthread_mutex_lock(&j->mu);
+    while (!j->done && !j->fail && j->produced < head_need(j->nf, j->produced, j->busy_ms)) {
+        if (j->produced != seen) { seen = j->produced; t_last = now(); } else if (now() - t_last > 5) { rc = -1; break; }
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50000000L; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&j->cv, &j->mu, &ts);
+    }
+    if (j->fail) rc = -1;
+    int have = j->head = j->produced;
+    pthread_mutex_unlock(&j->mu);
+    return rc ? -1 : have;
+}
+/* S1 (docs/review-20261211/eink.md 1.7, 5.1): the scan-out loop ran at normal priority; 9 of 403 logged updates missed
+ * vblanks during the drive, and a missed flip scans the previous drive frame again. SCHED_FIFO for this thread (the one
+ * that page-flips) from the start of a drive to its end; the worker thread is created before and stays at normal
+ * priority. Needs CAP_SYS_NICE or RLIMIT_RTPRIO >= --rt-prio: refused = one log line, then as before S1. */
+static void scan_rt(int on) {
+    if (!stream || rt_prio <= 0 || rt_state < 0 || dry || (!on && rt_state != 1)) return;
+    int e;
+#ifdef A6L_EPDD_HOSTTEST
+    if (!a6l_test_rt_hook) return;
+    e = a6l_test_rt_hook(on, rt_prio);
+#else
+    struct sched_param sp; memset(&sp, 0, sizeof sp); sp.sched_priority = on ? rt_prio : 0;
+    e = sched_setscheduler(0, on ? SCHED_FIFO : SCHED_OTHER, &sp) ? (errno ? errno : EPERM) : 0;
+#endif
+    if (e && on) { rt_state = -1; LOG("WARN real-time priority for the e-ink scan-out refused (SCHED_FIFO %d: %s; needs CAP_SYS_NICE or RLIMIT_RTPRIO): scan-out at normal priority, as before S1", rt_prio, strerror(e)); }
+    else if (e) LOG("WARN scan-out thread not back at normal priority: %s", strerror(e));
+    else if (on && !rt_state) { rt_state = 1; LOG("e-ink scan-out thread: SCHED_FIFO priority %d while an update is driven", rt_prio); }
+}
 static void *gen_main(void *arg) {
     struct gen_job *j = arg; int nf = 0;
+    if (j->stream) { gen_stream(j); return NULL; }
     int n = generate(j->t, j->force, j->m, &nf);
     pthread_mutex_lock(&j->mu); j->n = n; j->nf = nf; j->ms = (now() - j->t0) * 1000; j->done = 1;
     pthread_cond_broadcast(&j->cv); pthread_mutex_unlock(&j->mu);
@@ -975,18 +1118,20 @@ static int rails_release(const char *why) {
     wakelock(0);
     return rc;
 }
-static int drive_job(int n, struct gen_job *job);
+static int drive_job1(int n, struct gen_job *job);
+static int drive_job(int n, struct gen_job *job) { scan_rt(1); int rc = drive_job1(n, job); scan_rt(0); return rc; }	/* S1 */
 static int drive(int n) { return drive_job(n, NULL); }
-static int drive_job(int n, struct gen_job *job) {	/* scan out the n frames of the current update; rails only around the drive (v2) */
+static int drive_job1(int n, struct gen_job *job) {	/* scan out the n frames of the current update; rails only around the drive (v2) */
     double tcold = now();
     int warm = rails_held && started;	/* eink-round4: chained update, rails still up over idle frames */
+    int st = job && job->stream;	/* S1: the frames are scanned while later ones are generated */
     if (rails_held && !started) rails_release("CRTC was off");
     rails_held = 0;
     /* modeset with the real strobe pattern, as a6l_epd_play did; eink-round3: no suspend while the e-ink CRTC is on */
     if (!started) { crtc_wakelock(1); if (drm_start()) { crtc_wakelock(0); return -1; } started = 1; }
     else crtc_wakelock(1);	/* refresh the timed lock: idle-off counts from this update */
     double cold_ms = (now() - tcold) * 1000;
-    if (job && last_gen_ms > 0 && !warm) {	/* rails on only so early that rails-on + lead end when generation is expected to end */
+    if (job && !st && last_gen_ms > 0 && !warm) {	/* rails on only so early that rails-on + lead end when generation is expected to end */
         double lead_s = lead / 85.0, budget = last_gen_ms / 1000 - last_rails_on_ms / 1000 - lead_s;
         if (budget > 0) job_wait_until(job, job->t0 + budget);
     }
@@ -1000,47 +1145,91 @@ static int drive_job(int n, struct gen_job *job) {	/* scan out the n frames of t
     double rails_on_ms = (now() - t1) * 1000, tp = now();
     if (!warm) last_rails_on_ms = rails_on_ms;
     for (int i = 0; i < lead && !rc && !warm; i++) rc = flip_checked(idle.id);
-    int extra_idle = 0;
-    if (job) {	/* all frames must exist before the first waveform frame; idle scans meanwhile drive nothing */
+    int extra_idle = 0, under = 0, sent = 0, head = 0;
+    if (st) {	/* S1: only the head start must exist; no flips while waiting (the CRTC keeps scanning the idle frame) */
+        if (!rc && (head = stream_wait_head(job)) < 0) { LOG("FAIL update %d: frame generation failed or stuck", updates); rc = -1; }
+    } else if (job) {	/* all frames must exist before the first waveform frame; idle scans meanwhile drive nothing */
         while (!rc && !job_done(job)) { rc = flip_checked(idle.id); extra_idle++; }
         n = job->n;
         if (!rc && n <= 0) { LOG("FAIL update %d: frame generation failed", updates); rc = -1; }
     }
     double lead_ms = (now() - tp) * 1000; tp = now();
-    unsigned gd = gaps;
-    for (int k = 0; k < n && !rc; k++) { struct fb *f = (k & 1) ? &fb2 : &fa; memcpy(f->map, frames[k], FRAME); rc = flip_checked(f->id); }
+    unsigned gd = gaps, g1 = gaps;	/* g1 (S1): gaps after the first drive frame's flip; the pause before it only repeated the idle frame */
+    if (st) {	/* S1: every frame once, in order; an underrun inserts the idle frame, it never repeats a drive frame */
+        int k = job->consumed; double t_frame = now();
+        while (!rc) {
+            pthread_mutex_lock(&job->mu);
+            int bad = job->fail, fin = job->done && k >= job->produced; uint32_t *q = k < job->produced ? frames[k] : NULL;
+            pthread_mutex_unlock(&job->mu);
+            if (bad) { LOG("FAIL update %d: frame generation failed after %d frames", updates, k); rc = -1; break; }
+            if (fin) break;
+            if (!q) {
+                rc = flip_checked(idle.id); under++;
+                if (!rc && now() - t_frame > STREAM_STUCK_S) { LOG("FAIL update %d: no frame from the generator for %.1f s after frame %d (%d idle scans): update aborted", updates, now() - t_frame, k, under); rc = -1; }
+                continue;
+            }
+            t_frame = now();
+            struct fb *f = (k & 1) ? &fb2 : &fa; memcpy(f->map, q, FRAME);
+            pthread_mutex_lock(&job->mu); frames[k] = NULL; job->consumed = ++k; pthread_cond_broadcast(&job->cv); pthread_mutex_unlock(&job->mu);
+            pool_put(q);
+            rc = flip_checked(f->id); if (!sent++) g1 = gaps;
+        }
+        streamed_total++;
+    }
+    else for (int k = 0; k < n && !rc; k++) { struct fb *f = (k & 1) ? &fb2 : &fa; memcpy(f->map, frames[k], FRAME); rc = flip_checked(f->id); if (!sent++) g1 = gaps; }
     double wave_ms = (now() - tp) * 1000; tp = now();
     gd = gaps - gd;
     double lost = suspended_s() - susp0;	/* eink-round4: a suspend cut the rails (panel suspend) mid-waveform */
-    int hold = chain && !rc && lost <= 0.05 && tail > 1;
-    if (hold) {	/* eink-round4 chain: idle frame now, reply now, rails off by serve() after the tail time unless chained */
-        rc = flip_checked(idle.id);
-        if (!rc) { rails_held = 1; rails_hold_until = now() + (tail - 1) / 85.0; }
+    int closed = 0, fault = 0;
+    if (stream) {	/* S1: the idle flip that takes the last drive frame off the scan-out belongs to the waveform's vblank count */
+        if (!rc && tail > 0) { rc = flip_checked(idle.id); closed = 1; }
+        gd = gaps - g1;
+        if (!rc && sent) fault = (under > underrun_max ? 1 : 0) | (gd && vblank_fault && !in_clear ? 2 : 0);
+    }
+    int hold = chain && !rc && !fault && lost <= 0.05 && tail > 1;
+    if (hold) {	/* eink-round4 chain: idle frame now, reply now, rails off by serve() after the hold time unless chained */
+        if (!closed) rc = flip_checked(idle.id);
+        if (!rc) { rails_held = 1; rails_hold_until = now() + (stream ? rail_hold_ms / 1000.0 : (tail - 1) / 85.0); }	/* S1: was the tail time */
         else hold = 0;
     }
-    for (int i = 0; i < tail && !rc && !hold; i++) rc = flip_checked(idle.id);
+    for (int i = closed; i < tail && !rc && !hold; i++) rc = flip_checked(idle.id);
     double tail_ms = (now() - tp) * 1000; tp = now();
     if (!rails_held && power(0) && power(0)) {	/* F35: every exit switches the rails off; a failure (after one retry) is an error */
         rails_off_fail++; LOG("FAIL rails not switched off after update %d", updates); rc = -1;
     }
     if (lost > 0.05) { LOG("FAIL system suspended for %.1f s during update %d: waveform interrupted, panel state unknown", lost, updates); rc = -1; }
+    underruns_total += under; if (st) job->underruns = under;
+    if (fault & 1) { underrun_faults++; stream_pause = STREAM_PAUSE;
+        LOG("FAIL update %d: %d underruns (more than %d): frame generation fell behind the scan-out; every frame was scanned once and in order, with %d idle frames inside the waveform: panel state unknown, the next %d updates are not streamed", updates, under, underrun_max, under, STREAM_PAUSE); }
+    else if (under) LOG("WARN update %d: %d underrun(s): idle frame(s) inserted into the waveform (no drive frame repeated)", updates, under);
+    if (fault & 2) { vblank_faults++; LOG("FAIL update %d: %u missed vblank(s) inside the waveform (a drive frame was scanned more than once): panel state unknown", updates, gd); }
+    else if (stream && gd && sent) LOG("WARN update %d: %u missed vblank(s) inside the waveform (%s: reported only)", updates, gd, in_clear ? "clear" : "--vblank-fault 0");
+    if (fault) rc = -1;
     last_ms = (int)((now() - t1) * 1000);
-    LOG("update %d stages mono_ms=%.3f cold=%.0f rails_on=%.0f lead=%.0f waveform=%.0f tail=%.0f rails_off=%.0f%s%s%s", updates, now() * 1000, cold_ms, rails_on_ms, lead_ms, wave_ms, tail_ms, (now() - tp) * 1000, job ? " (overlapped generation)" : "",
+    LOG("update %d stages mono_ms=%.3f cold=%.0f rails_on=%.0f lead=%.0f waveform=%.0f tail=%.0f rails_off=%.0f%s%s%s", updates, now() * 1000, cold_ms, rails_on_ms, lead_ms, wave_ms, tail_ms, (now() - tp) * 1000, st ? " (streamed)" : job ? " (overlapped generation)" : "",
         warm ? " (chained: rails were up)" : "", rails_held ? " (rails held for the next update)" : "");
-    if (job) LOG("update %d overlap: %d extra idle scans while generating", updates, extra_idle);
+    if (st) LOG("update %d stream: scan-out started with %d frames ready, %d frames scanned, %d underruns", updates, head, sent, under);
+    else if (job) LOG("update %d overlap: %d extra idle scans while generating", updates, extra_idle);
     LOG("update %d shown in %d ms: %s, missed vblanks during drive=%u (total %u)", updates, last_ms, rc ? "FAILED" : "ok", gd, gaps - g0);
     return rc;
 }
-static int run_update(int force, int m, const char *what) {
+static int run_update1(int force, int m, const char *what);
+static int run_update(int force, int m, const char *what) { int rc = run_update1(force, m, what); frames_release(); return rc; }	/* S1: frame memory goes back after every update */
+static int run_update1(int force, int m, const char *what) {
     double tt = now(); int t = temperature(); double t0 = now();
     LOG("temperature stage mono_ms=%.3f read=%.0f ms value=%dC", t0 * 1000, (t0 - tt) * 1000, t);
     if (overlap_gen && !dry && !lib_only && idle_pattern) {
         static struct gen_job job;
         memset(&job, 0, sizeof job); pthread_mutex_init(&job.mu, NULL); pthread_cond_init(&job.cv, NULL);
         job.t = t; job.force = force; job.m = m; job.t0 = now(); job.n = -1;
+        job.stream = stream && !stream_pause;	/* S1; after an underrun fault: all frames first for STREAM_PAUSE updates */
+        if (stream && stream_pause) stream_pause--;
         pthread_t th;
         if (!pthread_create(&th, NULL, gen_main, &job)) {
             updates++;
+#ifdef A6L_EPDD_HOSTTEST
+            cur_job = &job;
+#endif
             int rc = -1;
             wakelock(1);
             for (int attempt = 0; attempt < 2 && rc; attempt++) {
@@ -1048,15 +1237,22 @@ static int run_update(int force, int m, const char *what) {
                 if (idle.map && !started) memcpy(idle.map, idle_pattern, FRAME);
                 if (exact_trace.state == TRACE_CAPTURED && exact_trace.update == updates) exact_trace.drive_attempted=1;
                 rc = drive_job(-1, &job);
+                if (rc && drm_lost && job.stream && job.consumed) {	/* S1: the scanned frames are gone; never a second pass over part of a waveform */
+                    LOG("WARN DRM access lost (lease revoked / composer restarted?) after %d waveform frames of a streamed update: not driven again", job.consumed); drm_close(); break; }
                 if (rc && drm_lost) { LOG("WARN DRM access lost (lease revoked / composer restarted?): re-acquiring and driving again"); drm_close(); }
                 else break;
             }
+            if (job.stream) { pthread_mutex_lock(&job.mu); job.abort = 1; pthread_cond_broadcast(&job.cv); pthread_mutex_unlock(&job.mu); }	/* S1: a worker still waiting for room finishes the update in the library without storing frames */
             pthread_join(th, NULL);	/* also after an early drive failure: the library state must be quiescent */
+#ifdef A6L_EPDD_HOSTTEST
+            cur_job = NULL;
+#endif
             if (!rails_held) wakelock(0);	/* eink-round4: held while the rails stay up (chain) */
             if (job.n < 0) rc = -1;
-            last_frames = job.n; last_gen_ms = job.ms;
+            last_frames = job.n; last_gen_ms = job.stream ? job.busy_ms : job.ms;	/* S1: without the time the worker waited for room */
+            if (job.n > 0) last_frame_ms = last_gen_ms / job.n;
             if (exact_trace.state == TRACE_CAPTURED && exact_trace.update == updates) { exact_trace.frames=job.n; exact_trace.decision=job.nf; exact_trace.temperature=t; }
-            LOG("update %d (%s): mode=%d force=%d temp=%dC decision=%d frames=%d generated in %.0f ms (overlapped)", updates, what, m, force, t, job.nf, job.n, job.ms);
+            LOG("update %d (%s): mode=%d force=%d temp=%dC decision=%d frames=%d generated in %.0f ms (%s)", updates, what, m, force, t, job.nf, job.n, last_gen_ms, job.stream ? "streamed" : "overlapped");
             pthread_mutex_destroy(&job.mu); pthread_cond_destroy(&job.cv);
             last_update_t = now(); if (rc) { fails_total++; panel_unknown = 1; }
             return rc;
@@ -1066,7 +1262,7 @@ static int run_update(int force, int m, const char *what) {
     }
     int nf = 0, n = generate(t, force, m, &nf);
     if (n < 0) return -1;
-    last_frames = n; last_gen_ms = (now() - t0) * 1000;
+    last_frames = n; last_gen_ms = (now() - t0) * 1000; if (n > 0) last_frame_ms = last_gen_ms / n;
     updates++; if (exact_trace.state == TRACE_CAPTURED && exact_trace.update == updates) { exact_trace.frames=n; exact_trace.decision=nf; exact_trace.temperature=t; } LOG("update %d (%s): mode=%d force=%d temp=%dC decision=%d frames=%d generated in %.0f ms", updates, what, m, force, t, nf, n, (now() - t0) * 1000);
     if (dry) { write_a6lepd(n); return 0; }
     if (lib_only) return 0;
@@ -1107,7 +1303,7 @@ static int clear_kind2(const char *k) {
     LOG("unknown clear kind '%s'", k); return -1;
 }
 static int clear_kind(const char *k) {	/* F35: a successful INIT-based clear re-establishes a known (white) panel */
-    int rc = clear_kind2(k);
+    in_clear++; int rc = clear_kind2(k); in_clear--;	/* S1: missed vblanks inside a clear are reported, not a failure */
     if (!rc && (!k || strcmp(k, "gc"))) { if (panel_unknown) LOG("panel state known again (clear %s)", k && *k ? k : "full"); panel_unknown = 0; }
     return rc;
 }
@@ -1235,6 +1431,19 @@ static int exec_cmd(const char *line, const uint8_t *payload, char *reply, size_
         snprintf(reply,rn,"OK dither=%s next-frame-only",dither_name(dither));
         return 0;
     }
+    if (!strncmp(line, "stream ", 7)) {	/* S1: live switch between the streamed scan-out and the behaviour before it */
+        const char *v = line + 7; int saved = -1;
+        if (!strcmp(v, "default")) { stream = stream_arg; saved = unlink(STREAM_CONF) && errno != ENOENT ? -1 : 0; }
+        else if ((v[0] == '0' || v[0] == '1') && !v[1]) {
+            stream = v[0] - '0';
+            int fd = open(STREAM_CONF, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0640);
+            if (fd >= 0) { saved = write(fd, v, 1) == 1 ? 0 : -1; if (close(fd)) saved = -1; }
+        } else { snprintf(reply, rn, "ERR stream requires 0|1|default"); return -1; }
+        if (rt_state < 0) rt_state = 0;	/* ask the scheduler again */
+        LOG("stream=%d by command (%s)", stream, saved ? "this run only" : "saved");
+        snprintf(reply, rn, "OK stream=%d (%s) %s", stream, stream ? "streamed scan-out, long rail hold" : "as before S1", saved ? "not saved: this run only" : !strcmp(v, "default") ? "start-up value, " STREAM_CONF " removed" : "saved in " STREAM_CONF);
+        return 0;
+    }
     if (!strcmp(line, "ping")) { snprintf(reply, rn, "OK pong"); return 0; }
     if (!strcmp(line, "dump")) return grey_write("last-frame.pgm", updates, reply, rn);	/* eink-round8c */
     if (!strncmp(line, "dumpring ", 9)) { int k = atoi(line + 9); dump_ring_n = k < 0 ? 0 : k > 64 ? 64 : k; dump_ring_i = 0;
@@ -1242,9 +1451,10 @@ static int exec_cmd(const char *line, const uint8_t *payload, char *reply, size_
     if (!strcmp(line, "quit")) { stop = 1; snprintf(reply, rn, "OK quitting"); return 0; }
     if (!strcmp(line, "status")) {
         char st[200]; bringup_status(st, sizeof st);
-        snprintf(reply, rn, "OK updates=%d fails=%d rails_off_fail=%d panel=%s last_ms=%d rails=%s crtc=%s crtc_wakelock=%s kernel_wakelock=%s drm=%s mode=%d idle_s=%.0f uptime_s=%.0f lock=%s lock_frames=%d lcd_guard=%s guard_refusals=%d stalls=%d bringup=%s", updates, fails_total, rails_off_fail, panel_unknown ? "unknown" : "known", last_ms, rails_held ? "held" : "off",
+        snprintf(reply, rn, "OK updates=%d fails=%d rails_off_fail=%d panel=%s last_ms=%d rails=%s crtc=%s crtc_wakelock=%s kernel_wakelock=%s drm=%s mode=%d idle_s=%.0f uptime_s=%.0f lock=%s lock_frames=%d lcd_guard=%s guard_refusals=%d stalls=%d stream=%d streamed=%d underruns=%d ufaults=%d vfaults=%d rt=%s bufs=%d bringup=%s", updates, fails_total, rails_off_fail, panel_unknown ? "unknown" : "known", last_ms, rails_held ? "held" : "off",
                  started ? "on" : "off", crtc_wl_held ? "held" : "free", !use_wakelock || dry ? "off" : wl_err ? strerror(wl_err) : "ok", dfd >= 0 ? (no_master ? "lessee" : "open") : "closed", mode, last_update_t ? now() - last_update_t : -1, now() - t_boot,
-                 lock_on_panel ? "on" : "off", lock_frames, !strcmp(lcd_guard, "none") ? "none" : lcd_pipeline_released() ? "released" : "ok", guard_refusals, stalls_total, st[0] ? st : "-");
+                 lock_on_panel ? "on" : "off", lock_frames, !strcmp(lcd_guard, "none") ? "none" : lcd_pipeline_released() ? "released" : "ok", guard_refusals, stalls_total,
+                 stream, streamed_total, underruns_total, underrun_faults, vblank_faults, !stream || rt_prio <= 0 ? "off" : rt_state > 0 ? "fifo" : rt_state < 0 ? "refused" : "untried", pool_live, st[0] ? st : "-");	/* S1: stream= .. bufs= (underrun / missed-vblank faults, frame buffers allocated) */
         return 0;
     }
     if (!strcmp(line, "power off")) { if (started) kmark("power off requested (mirror: LCD off / mirror off)"); crtc_off("requested"); snprintf(reply, rn, "OK crtc off"); return 0; }
@@ -1355,7 +1565,7 @@ static void serve(int lfd) {
         if (rails_held) { double ms = (rails_hold_until - now()) * 1000; timeout = ms < 0 ? 0 : ms < 1000 ? (int)ms + 1 : 1000; }
         int r = poll(p, (nfds_t)n, timeout);
         if (r < 0 && errno != EINTR) { LOG("FAIL poll: %s", strerror(errno)); break; }
-        if (rails_held && now() >= rails_hold_until) rails_release("tail: no chained update");	/* eink-round4 */
+        if (rails_held && now() >= rails_hold_until) rails_release(stream ? "hold: no further update" : "tail: no chained update");	/* eink-round4; S1: the hold is --rail-hold-ms */
         if (idle_off_s > 0 && started && last_update_t && now() - last_update_t > idle_off_s) crtc_off("idle");
         if (r <= 0) continue;
         if (p[0].revents & POLLIN) { int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC); if (c >= 0) { int k = 0; while (k < MAXCL && cl[k].fd >= 0) k++;
@@ -1417,6 +1627,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--lcd-guard") && v) lcd_guard = argv[++i];	/* eink-round6 */
         else if (!strcmp(a, "--lock-clean") && v) lock_clean = atoi(argv[++i]) != 0;	/* eink-round6d */
         else if (!strcmp(a, "--stall-ms") && v) stall_ms = atoi(argv[++i]); else if (!strcmp(a, "--stall-count") && v) stall_count = atoi(argv[++i]);
+        else if (!strcmp(a, "--stream") && v) stream = atoi(argv[++i]) != 0; else if (!strcmp(a, "--stream-head") && v) stream_head = atoi(argv[++i]);	/* S1 */
+        else if (!strcmp(a, "--underrun-max") && v) underrun_max = atoi(argv[++i]); else if (!strcmp(a, "--rail-hold-ms") && v) rail_hold_ms = atoi(argv[++i]);
+        else if (!strcmp(a, "--rt-prio") && v) rt_prio = atoi(argv[++i]); else if (!strcmp(a, "--vblank-fault") && v) vblank_fault = atoi(argv[++i]) != 0;
         else { fprintf(stderr, "usage: see source header (%s)\n", a); return 2; }
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN); setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1424,6 +1637,13 @@ int main(int argc, char **argv) {
      * 10/20) for an ATTENDED A/B test; bound them so a typo cannot remove the idle scans or stall the drive. */
     if (lead < 2 || lead > 40) { LOG("WARN --lead %d out of range 2..40: using 10", lead); lead = 10; }
     if (tail < 4 || tail > 60) { LOG("WARN --tail %d out of range 4..60: using 20", tail); tail = 20; }
+    /* S1: same bounds idea: a typo cannot remove the head start, hide underruns or keep the rails up for long */
+    if (stream_head < 1 || stream_head > 32) { LOG("WARN --stream-head %d out of range 1..32: using 3", stream_head); stream_head = 3; }
+    if (underrun_max < 0 || underrun_max > 20) { LOG("WARN --underrun-max %d out of range 0..20: using 3", underrun_max); underrun_max = 3; }
+    if (rail_hold_ms < 100 || rail_hold_ms > 5000) { LOG("WARN --rail-hold-ms %d out of range 100..5000: using 1000", rail_hold_ms); rail_hold_ms = 1000; }
+    if (rt_prio < 0 || rt_prio > 50) { LOG("WARN --rt-prio %d out of range 0..50: using 2", rt_prio); rt_prio = 2; }
+    stream_arg = stream; if (!dry) stream_conf_read();
+    LOG("S1: stream=%d (overlap-gen %d) head=%d underrun-max=%d rail-hold=%d ms rt-prio=%d vblank-fault=%d", stream, overlap_gen, stream_head, underrun_max, rail_hold_ms, rt_prio, vblank_fault);
     use_wakelock = wl >= 0 ? wl : (sock_name || listen_at);
     /* eink-round3: a previous instance that died with the e-ink CRTC on may have left its no-suspend lock behind */
     if (use_wakelock && !dry) { int keep = crtc_wakelock_on; crtc_wakelock_on = 1; crtc_wl_held = 1; crtc_wakelock(0); crtc_wakelock_on = keep; }

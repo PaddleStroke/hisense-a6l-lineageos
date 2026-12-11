@@ -29,7 +29,10 @@ static int a6l_test_flip(uint32_t id) {
     if (flip_fail_at >= 0 && nflips >= flip_fail_at) return -1;
     if (!rails_on && !dark_ok) { printf("FAIL scanout with the rails off\n"); exit(1); }
     if (slow_from >= 0 && nflips >= slow_from) usleep((useconds_t)slow_ms * 1000);	/* eink-round6: kernel vblank timeouts */
-    nflips++; return 0;
+    nflips++;
+    /* S1 (11 Dec 2026): a streamed update is paced by the vblank; this fake one comes when the next frame exists */
+    for (struct gen_job *j = cur_job; j && j->stream;) { pthread_mutex_lock(&j->mu); int go = j->produced > j->consumed || j->done || j->fail || j->abort; pthread_mutex_unlock(&j->mu); if (go) break; usleep(50); }
+    return 0;
 }
 
 static int fails;
@@ -104,7 +107,11 @@ int main(void) {
     EXPECT(frame() == 0, "frame after recovery: OK");
 
     /* eink-round2 0007: --overlap-gen 1 generates in a worker thread during rails-on + lead scans. Same frames, same
-     * order, rails only around the scanout, waveform scanout only after every frame exists. */
+     * order, rails only around the scanout, waveform scanout only after every frame exists.
+     * S1 (11 Dec 2026): both ways, stream 0 = as above (before S1), stream 1 = scanned while generated (the default;
+     * tests/test_epdd_stream.c checks the frame sequence itself). */
+    for (int s1 = 0; s1 < 2; s1++) {
+    stream = s1; printf("info overlap-gen with stream %d\n", s1);
     nflips = 0; n_on = 0; int serial_frames = last_frames, serial_flips;
     EXPECT(frame() == 0 && !rails_on, "serial reference frame: OK"); serial_flips = nflips;
     uint8_t serial_last = ((uint8_t *)fa.map)[0];
@@ -117,6 +124,7 @@ int main(void) {
     on_err = 0;
     EXPECT(frame() == 0 && !panel_unknown && !rails_on, "overlap: recovery clear + frame OK");
     overlap_gen = 0;
+    }
 
     /* eink-round3: no system suspend while the (leased) e-ink CRTC is enabled: the lock follows the CRTC, not the update */
     crtc = 7; started = 0; n_modeset = 0; crtc_wl_held = 0;
@@ -212,10 +220,12 @@ int main(void) {
       EXPECT(idle_scans_stalled(10) == 0 && nflips == 10, "post-modeset idle scans: normal vblanks -> not stalled (10 scans)");
       dark_ok = 0;
       overlap_gen = ov; chain = 1; }
-    overlap_gen = 1; n_on = 0; rails_release("test");
+    for (int s1 = 0; s1 < 2; s1++) {	/* S1: before S1, then streamed (the rc default now) */
+    stream = s1; overlap_gen = 1; n_on = 0; rails_release("test");
     EXPECT(frame() == 0 && rails_held && n_on == 1, "chain + overlap-gen (rc defaults): cold frame OK, rails held");
     EXPECT(frame() == 0 && rails_held && n_on == 1 && !panel_unknown, "chain + overlap-gen: chained frame OK without a rails cycle");
     overlap_gen = 0;
+    }
     rails_release("test end"); chain = 0; crtc_wakelock_on = 1;
 
     printf("A6L_EPDD_DRIVE_TEST %s\n", fails ? "FAIL" : "PASS");
