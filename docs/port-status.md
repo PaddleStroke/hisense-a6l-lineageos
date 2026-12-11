@@ -2751,4 +2751,25 @@ After each meaningful test: update this chart, link the report, and separate "co
   WSL, outside git, until integrated for rel6.
 - rel5 kits verified on the laptop (wipe dry run passes; waived: "/data filesystem or encryption differs"); laptop
   scripts `flash-rel5.sh` and `flash-rel5-revert.sh` written, not run.
-- Still not done on the spare: the first start of the rel4 Lineage recovery (in the slot since 13:40).
+- **First start of the rel4 Lineage recovery** (t114, owner's yes, 11 Dec 18:13:50; owner at the phone):
+  - USB: PASS. The laptop saw the recovery (18d1:d001) 14 s after the restart, adb "unauthorized" as a release build
+    should be. On rel3 nothing ever appeared. So the UDC pull-up rule works.
+  - /cache: PASS by the owner's eyes (no "Failed to mount /cache" lines). Not confirmed from a log.
+  - Keys (volume, power): work.
+  - Front touch: DID NOT RESPOND to a tap on "Apply update". Cause open.
+  - The recovery "swapped" by itself when the owner picked the phone up: the laptop saw fastbootd (18d1:4ee0) from
+    18:46:39 to 18:47:24, then the recovery again, then Android at 18:47:56 after a power-key press on "Reboot
+    system now". So something selected Advanced > Enter fastboot. Hypothesis, not shown: the REAR e-ink touch panel
+    is live in the recovery (edt-ft5x06 binds both controllers; Android lists "generic ft5x06 (8d)" 1080x2340 front
+    and "(82)" 720x1440 rear) while the front one failed its probe (the known race: Android's module script re-binds
+    1-0038 with the LCD on, the recovery has no such step), so a hand on the back of the phone drives the menu.
+    If so a palm could also reach "Factory reset": until fixed, hold the phone by its edges in the recovery.
+  - fastbootd starts and enumerates on USB (first time seen on this port); not exercised with a client.
+  - "Apply from ADB" not reached. No recovery log: the recovery writes /cache/recovery/log only after an install or a
+    wipe (save_current_log), so a plain visit leaves nothing for Android's dropbox (my earlier note that the next
+    failure would not be blind was wrong for a visit without an install). Shell cannot read /cache or pstore on a
+    user build.
+  - Android back on rel4, Enforcing; slot still the rel4 Lineage recovery (6f2a7192). The recovery probably cleared
+    the bootloader message again on its way out; flash-rel5.sh reads and repairs it in the diagnostic recovery.
+  - For rel6: front touch in the recovery (re-bind step), the rear touch ignored there, and the recovery's kernel log
+    saved to /cache at every start.
