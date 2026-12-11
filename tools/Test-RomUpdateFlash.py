@@ -138,4 +138,8 @@ check('update_keeps_userdata', t_update)
 check('rollback_keeps_userdata', t_rollback)
 check('hash_only_update_keeps_userdata', t_hash_only_update)
 (work / 'Test-RomUpdateFlash.json').write_text(json.dumps(results, indent=2) + '\n')
-print('ROM_UPDATE_FLASH_TESTS', 'PASS' if all(v == 'pass' for v in results.values()) else 'FAIL', json.dumps(results))
+# G8 (11 Dec 2026, review-20261211 general finding 8): the verdict is also the exit status (was always 0, so a caller
+# that looks at $? could not see a failure). A run in which a check never ran (fewer than the five results) fails too.
+ok = len(results) == 5 and all(v == 'pass' for v in results.values())
+print('ROM_UPDATE_FLASH_TESTS', 'PASS' if ok else 'FAIL', json.dumps(results))
+sys.exit(0 if ok else 1)

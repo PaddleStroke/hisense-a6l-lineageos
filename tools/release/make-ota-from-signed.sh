@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A6L OTA package from an ALREADY SIGNED target-files zip (20 Nov 2026). Steps 2-4 of sign-a6l-release.sh, for the proven
 # signing path (firmware/extracted/user-build-20261012/build-user.sh `sign`, release keys, check_target_files_signatures).
-# NOT RUN on a real build yet: the first A6L_RELEASE=1 build is its proof.
+# State on 11 Dec 2026: run for rel1 to rel4 (8 to 10 Dec), each time to a signed update package. NOT proven yet:
+# installing such a package on the phone (from Settings or from the recovery).
 #
 # usage (WSL, as a6l):
 #   bash tools/release/make-ota-from-signed.sh <signed-target_files.zip> <boot.img> <out-dir>

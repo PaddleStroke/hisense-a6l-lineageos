@@ -223,6 +223,9 @@ service a6l_bootinfo /vendor/bin/a6l-modules.sh bootinfo
 # rmtfs serves the REAL modemst1/modemst2/fsg/fsc partitions (normal installed-ROM behaviour). rom-v1 default is
 # READ-ONLY (-r: the modem's EFS writes stay in RAM and are lost at reboot); persist.vendor.a6l.rmtfs_rw=1 makes it
 # write through to modemst1/modemst2 like stock. See docs/flash-20260924.md.
+# G6 (11 Dec 2026): still started once here. The script itself tries the prerequisites of the modem start up to four
+# times (waits of 5, 15, 30 s) and never repeats anything once the modem start is written; vendor.a6l.radio.state =
+# retrying:<n>:<reason> in between, up or failed:<reason> at the end, vendor.a6l.radio.tries = the attempts used.
 on property:sys.boot_completed=1 && property:persist.vendor.a6l.radio=1
     start a6l_radio
 
@@ -232,6 +235,19 @@ service a6l_radio /vendor/bin/a6l-radio.sh start
     disabled
     oneshot
     stdio_to_kmsg
+    seclabel u:r:vendor_modprobe:s0
+
+# G9 (11 Dec 2026, review-20261211 general finding 9): the factory Wi-Fi address. Started by a6l-radio.sh when wlan0
+# exists and its link is down, before the Wi-Fi HAL gate (vendor.a6l.wlan.state) opens. a6l_macs reads the address from
+# the read-only persist partition and sets it with the SIOCSIFHWADDR ioctl (domain a6l_macs by the file label; `ip` is
+# a system program a vendor domain may not run). NO stdio_to_kmsg: a6l_macs prints the address, which must not reach a
+# log; init gives it /dev/null. Same user, groups and capability as vendor.a6l-bt-addr (init.a6l.wifibt.rc).
+service vendor.a6l-wifi-addr /vendor/bin/a6l_macs wlan -i wlan0
+    user root
+    group root bluetooth net_admin
+    capabilities NET_ADMIN
+    disabled
+    oneshot
     seclabel u:r:vendor_modprobe:s0
 
 service vendor.rmtfs /vendor/bin/a6l-radio.sh rmtfs

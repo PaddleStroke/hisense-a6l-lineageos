@@ -17,8 +17,10 @@ allow a6l_radio_ctl { sysfs sysfs_a6l_remoteproc sysfs_a6l_ipa sysfs_net }:lnk_f
 allow a6l_radio_ctl { sysfs_a6l_remoteproc sysfs_a6l_ipa }:file rw_file_perms;
 allow a6l_radio_ctl { sysfs sysfs_net }:file r_file_perms;
 allow a6l_radio_ctl a6l_rmtfs_mem_device:chr_file getattr;
-# wlan0 MAC from /persist/wlan_mac.bin. NOTE: `ip link set` is /system/bin/ip = a system executable that a vendor domain
-# may not run (Treble neverallow): in enforcing the MAC step must move to a6l_macs (see release-prep doc 3.4).
+# wlan0 MAC from /persist/wlan_mac.bin. G9 (11 Dec 2026): the script no longer runs /system/bin/ip (a system executable
+# that a vendor domain may not run, Treble neverallow: the step ended in ready:mac-failed on every enforcing boot). It
+# starts the service vendor.a6l-wifi-addr (a6l_macs below, ctl_start_prop) and only reads the persist file and
+# /sys/class/net/wlan0/address to compare the result. No rule was needed for this: every access was already granted.
 r_dir_file(a6l_radio_ctl, a6l_persist_file)
 # wifi-20261008: fstab.qcom mounts persist WITHOUT context=, so its files keep their stock xattr label (seen live:
 # mnt_vendor_file on wlan_mac.bin, permissive avc from a6l_macs). Read it under either label.
@@ -65,7 +67,10 @@ allow a6l_diag sysfs:dir r_dir_perms;
 allow a6l_diag sysfs:file r_file_perms;
 allow a6l_diag kmsg_device:chr_file { write append getattr };
 
-# a6l_macs: public BD address for hci0 (bt mode, service vendor.a6l-bt-addr); Wi-Fi MAC (to replace `ip link` above)
+# a6l_macs: public BD address for hci0 (bt mode, service vendor.a6l-bt-addr); Wi-Fi MAC (wlan mode, service
+# vendor.a6l-wifi-addr in init.qcom.rc, G9 11 Dec 2026: stat of /sys/class/net/wlan0 = a sysfs link every domain may
+# read, then SIOCGIFHWADDR, SIOCGIFFLAGS and SIOCSIFHWADDR on a udp socket with net_admin: all granted below. The wlan
+# mode has not run under enforcing yet: the first boot with it is its test, see getprop vendor.a6l.wlan.state).
 type a6l_macs, domain;
 init_daemon_domain(a6l_macs)
 allow a6l_macs a6l_modem_block_device:blk_file r_file_perms;
@@ -84,6 +89,7 @@ allow hal_bluetooth_default self:bluetooth_socket create_socket_perms_no_ioctl;
 allow hal_bluetooth_default self:capability net_admin;
 allow hal_bluetooth_default a6l_rfkill_device:chr_file rw_file_perms;
 # r5 review fix F8 (28 Sep 2026): a6l-radio.sh start publishes vendor.a6l.radio.state (starting/up/failed:<reason>)
+# G6 (11 Dec 2026): also retrying:<n>:<reason> and vendor.a6l.radio.tries (same type, property_contexts vendor.a6l.)
 set_prop(a6l_radio_ctl, vendor_a6l_prop)
 
 # ---- selinux-20261007 pass 3 (round 21 avc, vendor 3281849b; firmware/extracted/selinux-20261007/round21/README.md) ----

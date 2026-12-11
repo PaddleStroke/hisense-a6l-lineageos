@@ -5,9 +5,10 @@
 #
 # 1. `on shutdown` runs before init's DoReboot (init queues the "shutdown" trigger, then shutdown_done):
 #    - reboot mode warm: no PMIC hard reset, so no USB_CHG charger-mode trap (boot-hang-fixes-20261006 F2/F6/F9);
-#    - kernel.panic=5: the cmdline has panic=0, so today an oops inside a .shutdown callback (it runs in pid 1, init
+#    - kernel.panic=5: the cmdline has panic=0, with which an oops inside a .shutdown callback (it runs in pid 1, init
 #      dies -> "Attempted to kill init") and init's own 300 s RebootMonitorThread (which ends with sysrq-c) both HALT the
-#      phone forever. With panic=5 they reboot 5 s later;
+#      phone forever. With panic=5 they reboot 5 s later (since G2 below it is also written at early-init; kept here
+#      so that a shutdown is covered whatever changed the value in between);
 #    - soft/hard lockup detectors (built in) panic during shutdown only.
 # 2. a6l_reboot_guard is "shutdown critical": init starts it at the beginning of DoReboot (reboot.cpp:891-896). Before
 #    unmounting, init SIGTERMs shutdown-critical services and sends sysrq-e (SIGTERM to every process); the script ignores
@@ -15,6 +16,20 @@
 #    (reboot.cpp:343-375,530-566); the guard then dies and panic=5 + init's own 300 s monitor remain as the backstop.
 #    The guard waits for init to enter reboot(2); if init is still inside it after 15 s (normal: < 5 s) it logs init's
 #    kernel stack and the D-state tasks (sysrq w) and then resets with sysrq b.
+#    G10 (11 Dec 2026): before the reset the guard asks for a sync (sysrq s), and a power-off request (sys.powerctl
+#    "shutdown,...") is first answered with sysrq o (power off); the reset stays the last resort (a6l-reboot-guard.sh).
+
+# G2 (11 Dec 2026, review-20261211 general finding 2): kernel.panic=5 from the start of the boot, not only at shutdown.
+# The boot image's command line has panic=0 (tools/Prepare-RomV2Boot.py), with which a kernel panic (an oops too: the
+# platform init.rc sets panic_on_oops=1) stops the phone until someone holds the power key. With 5 the kernel restarts
+# 5 s after a panic, as on stock phones; that restart is emergency_restart, the path sysrq b uses (it comes back to
+# Android). Written by vendor_init: /proc/sys/kernel/panic is proc_panic (genfs_contexts), which vendor_init may write
+# (a6l_reboot_guard.te). Not covered: a panic before this action runs (kernel start, first-stage init, policy load: a
+# few seconds) still halts, which only panic=5 on the command line of a new boot image changes; and a hard hang
+# without a panic needs the hardware watchdog (watchdog/init.a6l-watchdog.rc, opt-in until its attended test).
+on early-init
+    write /proc/sys/kernel/panic 5
+
 on shutdown
     write /sys/kernel/reboot/mode warm
     write /proc/sys/kernel/panic 5

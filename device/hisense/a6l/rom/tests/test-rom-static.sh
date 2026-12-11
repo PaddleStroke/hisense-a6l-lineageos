@@ -298,5 +298,82 @@ exp "R6E-4 stall recovered" "$(grep -c "^A6L_IOSTALL recovered target=$I/m/hb af
 exp "R6E-4 sysrq w then l per report" "$(head -2 $I/sysrq | tr '\n' ' ')" "w l "
 exp "R6E-4 /data heartbeat never reported" "$(grep -c "A6L_IOSTALL target=$I/d/hb" $I/kmsg)" 0
 exp "R6E-4 start line + mounts read" "$(grep -c '^A6L_IOWATCH start emmc=' $I/kmsg)" 1
+# ---- general review fixes (11 Dec 2026, docs/review-20261211/general.md): G2 panic restart, G6 radio retry (its tests are
+# in test-a6l-radio-start.sh), G8 release checks that can fail, G9 Wi-Fi address service, G10 reboot guard sync/power-off
+TL=$D/../../../../tools
+RG=$W/rebootguard.rc; tr -d '\r' < $D/init/init.a6l-rebootguard.rc > $RG
+rgblock() { awk -v re="$1" '$0 ~ re {f=1; next} f && /^(on|service|import) / {f=0} f' $RG | grep -v '^ *#' | grep -v '^ *$' | sed 's/^ *//' | tr '\n' '|'; }
+exp "G2 kernel.panic=5 written at early-init, nothing else there" "$(rgblock '^on early-init$')" "write /proc/sys/kernel/panic 5|"
+exp "G2 still written at shutdown" "$(rgblock '^on shutdown$' | tr '|' '\n' | grep -c '^write /proc/sys/kernel/panic 5$')" 1
+exp "G2 the file is proc_panic and vendor_init may write it" "$(grep -c '^genfscon proc /sys/kernel/panic  *u:object_r:proc_panic:s0$' $GF)/$(grep -c '^allow vendor_init proc_panic:file w_file_perms;$' $D/sepolicy/vendor/a6l_reboot_guard.te)" 1/1
+exp "G2 the rc is installed in /vendor/etc/init" "$(grep -c 'init/init.a6l-rebootguard.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.a6l-rebootguard.rc' $D/rom.mk)" 1
+exp "G2 the hardware watchdog stays opt-in (attended test first)" "$(grep -c '^on property:sys.boot_completed=1 && property:persist.vendor.a6l.watchdog=1$' $D/../watchdog/init.a6l-watchdog.rc)/$(grep -v '^ *#' $D/rom.mk $D/release/release.mk | grep -c 'persist.vendor.a6l.watchdog')" 1/0
+# G9: the address service: a6l_macs wlan, no stdio_to_kmsg (it prints the address), label and ioctl rule present
+WS=$(awk '/^service vendor.a6l-wifi-addr /{f=1} f && /^$/{exit} f' $RC)
+exp "G9 service = a6l_macs wlan on wlan0, oneshot, disabled, NET_ADMIN" "$(head -n 1 <<< "$WS")/$(grep -c -E '^    (disabled|oneshot|capabilities NET_ADMIN|user root)$' <<< "$WS")" "service vendor.a6l-wifi-addr /vendor/bin/a6l_macs wlan -i wlan0/4"
+exp "G9 the service output never reaches the kernel log" "$(grep -c 'stdio_to_kmsg\|console' <<< "$WS")" 0
+exp "G9 a6l_macs: file label, address ioctls, net_admin" "$(grep -c '^/vendor/bin/a6l_macs  *u:object_r:a6l_macs_exec:s0$' $D/sepolicy/vendor/file_contexts)/$(grep -c '^allowxperm a6l_macs self:udp_socket ioctl { SIOCGIFHWADDR SIOCSIFHWADDR SIOCGIFFLAGS SIOCSIFFLAGS };$' $D/sepolicy/vendor/a6l_radio.te)/$(grep -c '^allow a6l_macs self:capability { net_admin net_raw };$' $D/sepolicy/vendor/a6l_radio.te)" 1/1/1
+exp "G9 the radio script may start services and never runs ip" "$(grep -c '^set_prop(a6l_radio_ctl, ctl_start_prop)$' $D/sepolicy/vendor/a6l_radio.te)/$(tr -d '\r' < $D/bin/a6l-radio.sh | grep -v '^ *#' | grep -c 'ip link')" 1/0
+exp "G9 no log line of the radio script carries an address" "$(tr -d '\r' < $D/bin/a6l-radio.sh | grep 'log "' | grep -c '\$mac\|/address')" 0
+# G10: the guard run with shims: fake /proc and /sys under A6L_RG_ROOT, sleep advances the fake uptime, sysrq and kmsg
+# writes are collected (>> instead of >). No /proc/1/syscall = a user build (40 s budget from the start).
+G=$W/rg; mkdir -p $G/bin
+tr -d '\r' < $D/bin/a6l-reboot-guard.sh | sed 's#> \$R/proc/sysrq-trigger#>> $R/proc/sysrq-trigger#; s#> \$R/dev/kmsg#>> $R/dev/kmsg#' > $G/rg.sh
+exp "G10 guard script syntax (dash)" "$(dash -n $G/rg.sh && echo ok)" ok
+printf '#!/bin/sh\nt=$(($(cat "$RGF/t") + ${1%%%%.*})); echo $t > "$RGF/t"; echo "$t.00 0.00" > "$RGF/root/proc/uptime"\n' > $G/bin/sleep
+printf '#!/bin/sh\ncat "$RGF/props/$1" 2>/dev/null\n' > $G/bin/getprop; chmod +x $G/bin/*
+rgrun() {   # rgrun <sys.powerctl> [first field of /proc/1/syscall] -> "rc=<rc> t=<s at the end> sysrq=<letters in order>"
+  local c=$G/c; rm -rf $c; mkdir -p $c/props $c/root/dev $c/root/proc/1 $c/root/proc/sys/kernel $c/root/sys/kernel/reboot
+  echo 0 > $c/t; echo "0.00 0.00" > $c/root/proc/uptime; echo warm > $c/root/sys/kernel/reboot/mode; echo 5 > $c/root/proc/sys/kernel/panic
+  : > $c/root/proc/sysrq-trigger; : > $c/root/dev/kmsg; printf '%s' "$1" > $c/props/sys.powerctl
+  [ -z "$2" ] || echo "$2 0x0 0x0" > $c/root/proc/1/syscall
+  env PATH="$G/bin:$PATH" RGF=$c A6L_RG_ROOT=$c/root timeout 30 dash $G/rg.sh; echo "rc=$? t=$(cat $c/t) sysrq=$(tr '\n' ' ' < $c/root/proc/sysrq-trigger)"
+}
+exp "G10 restart that hangs (user build): dump, sync, 3 s, reset" "$(rgrun reboot,userrequested)" "rc=0 t=46 sysrq=w s b "
+exp "G10 restart: sync is logged before the reset" "$(grep -o -- '-> sysrq [sob]' $G/c/root/dev/kmsg | tr '\n' ' ')" "-> sysrq s -> sysrq b "
+exp "G10 power-off that hangs: sync, power off, reset only 10 s later" "$(rgrun shutdown,userrequested)" "rc=0 t=56 sysrq=w s o b "
+exp "G10 power-off: armed line says off=1, order s o b in the log" "$(grep -c "armed: 'shutdown,userrequested' mode=warm panic=5 khang=15 uhang=40 off=1" $G/c/root/dev/kmsg)/$(grep -o -- '-> sysrq [sob]' $G/c/root/dev/kmsg | tr '\n' ' ')" "1/-> sysrq s -> sysrq o -> sysrq b "
+exp "G10 empty battery and thermal are power-offs too" "$(rgrun shutdown,battery | cut -d' ' -f3-)/$(rgrun shutdown,thermal | cut -d' ' -f3-)/$(rgrun shutdown | cut -d' ' -f3-)" "sysrq=w s o b /sysrq=w s o b /sysrq=w s o b "
+exp "G10 unknown or empty request counts as a restart" "$(rgrun '' | cut -d' ' -f3-)/$(rgrun shutdownx | cut -d' ' -f3-)/$(rgrun reboot,recovery | cut -d' ' -f3-)" "sysrq=w s b /sysrq=w s b /sysrq=w s b "
+exp "G10 hang inside reboot(2) (init syscall 142 readable): 15 s there, then the same end" "$(rgrun reboot 142)/$(rgrun shutdown,battery 142)" "rc=0 t=22 sysrq=w s b /rc=0 t=32 sysrq=w s o b "
+exp "G10 the guard's domain may write sysrq and read sys.powerctl" "$(grep -c -E '^allow a6l_reboot_guard proc_sysrq:file w_file_perms;$|^get_prop\(a6l_reboot_guard, powerctl_prop\)$' $D/sepolicy/vendor/a6l_reboot_guard.te)" 2
+# G8: the release build looks at the ramdisk of the boot image that ships; the embedded checker is run on made-up images
+BRS=$TL/release/build-release.sh
+awk '/^check_shipped_boot\(\) \{/{f=1} f && /<<.PY.$/{g=1; next} g && /^PY$/{exit} g' $BRS > $W/bootcheck.py
+cat > $W/mkboot.py <<'PY'
+import gzip, struct, sys
+out, comp, groups = sys.argv[1], sys.argv[2], [g.split(',') for g in sys.argv[3:]]
+def cpio(names):
+    b = b''
+    for n in names + ['TRAILER!!!']:
+        nb = n.encode() + b'\0'; data = b'x' if n == 'init' else b''
+        h = b'070701' + b''.join(b'%08x' % v for v in (1, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0))
+        b += h + nb; b += b'\0' * (-len(b) % 4); b += data; b += b'\0' * (-len(b) % 4)
+    return b + b'\0' * (-len(b) % 512)
+rd = b''.join(cpio(g) for g in groups)
+rd = {'gz': gzip.compress(rd), 'raw': rd, 'junk': b'\x02\x21\x4c\x18' + rd, 'cut': gzip.compress(rd)[:-20]}[comp]
+k = b'K' * 5000; page = 4096; pad = lambda x: x + b'\0' * (-len(x) % page)
+hdr = b'ANDROID!' + struct.pack('<10I', len(k), 0x8000, len(rd), 0x1000000, 0, 0xf00000, 0x100, page, 1, 0)
+open(out, 'wb').write(pad(hdr) + pad(k) + pad(rd))
+PY
+bchk() { python3 $W/mkboot.py $W/b.img "$@" && python3 -I $W/bootcheck.py $W/b.img > $W/bchk.out 2>&1; echo "$?:$(cut -c1-90 $W/bchk.out)"; }
+exp "G8 checker extracted from build-release.sh" "$(grep -c "BAD = ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil')" $W/bootcheck.py)" 1
+exp "G8 clean ramdisk passes (gzip)" "$(bchk gz init,fstab.qcom,lib/modules/sdhci-msm.ko)" "0:ramdisk read to its end, 3 entries, no debug marker"
+exp "G8 clean ramdisk passes (plain cpio, two archives)" "$(bchk raw init,fstab.qcom lib/modules/modules.load)" "0:ramdisk read to its end, 3 entries, no debug marker"
+exp "G8 force_debuggable stops the phase" "$(bchk gz init,force_debuggable)" "1:debug marker in the ramdisk: force_debuggable"
+exp "G8 adb_debug.prop stops the phase, also in a second archive and in a folder" "$(bchk gz init,fstab.qcom first_stage_ramdisk/adb_debug.prop)" "1:debug marker in the ramdisk: first_stage_ramdisk/adb_debug.prop"
+exp "G8 the debug policy file stops the phase" "$(bchk raw init,userdebug_plat_sepolicy.cil)" "1:debug marker in the ramdisk: userdebug_plat_sepolicy.cil"
+exp "G8 a ramdisk that cannot be read fails (unknown compression / cut short / no init)" "$(bchk junk init | cut -c1-40)/$(bchk cut init,a,b | cut -c1-30)/$(bchk gz fstab.qcom | cut -c1-40)" "1:ramdisk compression not understood (fi/1:ramdisk does not decompress /1:ramdisk not read to its end or without"
+exp "G8 the shipped boot image is checked in check, ota and images" "$(grep -c -E '^  check_shipped_boot "\$(BOOT_INST|W/boot.img|I/boot.img)" ' $BRS)" 3
+exp "G8 the ota check runs on the copy handed to the packager, before it" "$(grep -n -E '^  check_shipped_boot "\$W/boot.img"|make-ota-from-signed.sh" "\$\(signed_tf\)" "\$W/boot.img"' $BRS | sed 's/.*check_shipped_boot.*/check/; s/.*make-ota-from-signed.*/package/' | tr '\n' '|')" 'check|package|'
+exp "G8 no zip listing piped into grep -q is left in the sign phase" "$(grep -v '^ *#' $BRS | grep -c 'unzip -l "$tf" | grep -q')" 0
+sed -n '/^tf_no_debug_ramdisk() {/,/^}/p' $BRS > $W/tfchk.sh
+tfchk() { ( die() { echo "DIE $*"; exit 1; }; . $W/tfchk.sh; tf_no_debug_ramdisk "$(printf '%s\n' "$@")" signed; echo clean ) 2>&1; }
+exp "G8 target-files: debug marker in the recovery or boot ramdisk refused" "$(tfchk META/misc_info.txt RECOVERY/RAMDISK/force_debuggable)/$(tfchk BOOT/RAMDISK/first_stage_ramdisk/adb_debug.prop SYSTEM/build.prop)" "DIE signed target-files: debug marker in a ramdisk: RECOVERY/RAMDISK/force_debuggable /DIE signed target-files: debug marker in a ramdisk: BOOT/RAMDISK/first_stage_ramdisk/adb_debug.prop "
+exp "G8 target-files: the debug policy in the system image alone is accepted (as signed today)" "$(tfchk SYSTEM/system_ext/etc/selinux/userdebug_plat_sepolicy.cil RECOVERY/RAMDISK/init BOOT/RAMDISK/init)" clean
+exp "G8 target-files check called for the unsigned and the signed zip" "$(grep -c -E '^  tf_no_debug_ramdisk "\$(names|\(unzip -Z1 "\$tf"\))" ' $BRS)" 2
+exp "G8 the update-flash test sets its exit status" "$(tr -d '\r' < $TL/Test-RomUpdateFlash.py | tail -n 1)/$(tr -d '\r' < $TL/Test-RomUpdateFlash.py | grep -c "^ok = len(results) == 5 and all(v == 'pass' for v in results.values())$")/$(tr -d '\r' < $TL/Test-RomUpdateFlash.py | grep -c "^check('")" "sys.exit(0 if ok else 1)/1/5"
+exp "G8 stale statements gone" "$(cat $BRS $TL/release/make-ota-from-signed.sh $D/release/BoardConfig-release.mk | grep -c 'NOT RUN YET\|NOT RUN on a real build yet\|UNTESTED (no build was run)\|First install: fastboot\|first install by fastboot')" 0
+exp "G8 the release build still selects the encrypted fstab and checks it" "$(grep -c '^  export A6L_FSTAB=fbe$' $BRS)/$(grep -c 'fstab.qcom.fbe must be fstab.qcom plus the fileencryption flag' $BRS)" 1/1
 rm -rf $W
 echo "A6L_ROM_STATIC_TEST $([ $fails = 0 ] && echo PASS || echo FAIL $fails)"; exit $fails

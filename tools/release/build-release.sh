@@ -4,7 +4,10 @@
 # (firmware/extracted/user-build-20261012/build-user.sh: same environment, guards and signing) with A6L_RELEASE=1 (Lineage
 # recovery, non-A/B OTA, Updater feed) and A6L_KERNEL=installed (the module set of boot ed338859) in its sleep variant
 # (4 Dec 2026): kernel Image 662f91f1 + the three sleep overlays = boot 903db5a0, on the spare since 27 Nov.
-# NOT RUN YET: no A6L_RELEASE=1 build exists and its recovery has never booted on the phone. Runs in WSL as a6l.
+# State on 11 Dec 2026: run for rel1 to rel4 (8 to 10 Dec): built, signed, and system + vendor flashed on the test phone
+# with the kit tools. A first install is done with the kit tools, not with fastboot. NOT proven yet: installing the
+# update package (from Settings or from the recovery); the Lineage recovery started once (rel3, 10 Dec, without /cache
+# and USB; the rel4 fixes are not tried). Runs in WSL as a6l.
 #
 #   usage:  A6L_TAG=<tag> build-release.sh <phase>...     phases run in the order given; A6L_TAG is the same for all
 #     check   preconditions only, writes NOTHING: keys present, installed kernel inputs, disk + C:/vhdx headroom, no build
@@ -15,7 +18,7 @@
 #     sign    sign_target_files_apks with the release keys (as build-user.sh) + the Lineage extra recovery key mapped to
 #             releasekey; check_target_files_signatures; release-keys/user; otacerts = release certificate only
 #     ota     tools/release/make-ota-from-signed.sh with the boot image 903db5a0 (proven on the spare, 27 Nov - 4 Dec)
-#     images  fastboot-ready boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS
+#     images  boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS (what the kit tools flash)
 #     all     = check prep build sign ota images
 #   e.g.  wsl -u a6l -e env A6L_TAG=rel1 bash /mnt/c/Users/Pierre/Desktop/A6L/tools/release/build-release.sh check
 # Overrides (deliberate): A6L_MIN_FREE_GIB, A6L_C_FLOOR_GIB (default 20), A6L_ACCEPT_VHDX_RISK=1, A6L_JOBS (default 8), A6L_WORK, A6L_OUT_DIR, A6L_TREE, A6L_RECOVERY_SWITCH=0 (same for every phase).
@@ -92,6 +95,67 @@ no_build_running() { local n; for n in ninja soong_ui soong_build; do ! pgrep -x
   ! pgrep -f 'rom-v2-pipeline.sh' > /dev/null || die "a rom-v2 pipeline is running"; }
 as_user() { [ "$(id -un)" = "$1" ] || die "phase $2 must run as $1 (wsl -u $1); now $(id -un)"; }
 sha_is() { [ -f "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$2" ]; }
+# G8 (11 Dec 2026, review-20261211 general finding 8): the debug markers are looked for in the boot image that SHIPS.
+# Before, phase sign looked at BOOT/RAMDISK of the target-files: the build-made boot image, which is never shipped (the
+# update package and the images carry the pinned boot $BOOT_INST), and through `unzip -l | grep -q`, which under
+# pipefail can miss a match. A debug ramdisk (force_debuggable, adb_debug.prop, userdebug_plat_sepolicy.cil) makes a
+# user build debuggable: root adb, and the debug policy that --allow_gsi_debug_sepolicy leaves in the system image
+# becomes live. The check refuses unless it could read the whole ramdisk (gzip or plain cpio) and found none of them.
+check_shipped_boot() {   # check_shipped_boot <boot.img> <label>
+  local msg
+  msg=$(python3 -I - "$1" 2>&1 <<'PY'
+import gzip, struct, sys
+BAD = ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil')
+b = open(sys.argv[1], 'rb').read()
+if b[:8] != b'ANDROID!':
+    sys.exit('not an Android boot image')
+ksz, _, rsz, _, _, _, _, page, ver = struct.unpack_from('<9I', b, 8)
+if ver > 2 or page not in (2048, 4096, 8192, 16384) or not rsz:
+    sys.exit('boot header not understood (version %d, page %d, ramdisk %d bytes)' % (ver, page, rsz))
+off = page * (1 + -(-ksz // page)); rd = b[off:off + rsz]
+if len(rd) != rsz:
+    sys.exit('ramdisk cut short')
+if rd[:2] == b'\x1f\x8b':
+    try:
+        rd = gzip.decompress(rd)
+    except Exception as e:   # noqa: BLE001
+        sys.exit('ramdisk does not decompress (%s)' % e)
+elif rd[:6] not in (b'070701', b'070702'):
+    sys.exit('ramdisk compression not understood (first bytes %s): cannot check it' % rd[:4].hex())
+names, pos, ended = [], 0, False
+while pos < len(rd):
+    if rd[pos:pos + 6] not in (b'070701', b'070702'):
+        if not ended or rd[pos:].strip(b'\0'):
+            sys.exit('ramdisk is not a whole cpio archive (offset %d)' % pos)
+        break
+    try:
+        f = [int(rd[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+    except ValueError:
+        sys.exit('bad cpio header at offset %d' % pos)
+    name = rd[pos + 110:pos + 110 + f[11]].rstrip(b'\0').decode('utf-8', 'replace')
+    pos = (pos + 110 + f[11] + 3) & ~3
+    pos = (pos + f[6] + 3) & ~3
+    ended = name == 'TRAILER!!!'
+    if ended:
+        while pos < len(rd) and rd[pos] == 0:   # padding before a further archive
+            pos += 1
+    else:
+        names.append(name)
+if not ended or 'init' not in [n.lstrip('./') for n in names]:
+    sys.exit('ramdisk not read to its end or without /init (%d entries)' % len(names))
+hit = sorted(n for n in names if n.rsplit('/', 1)[-1] in BAD)
+if hit:
+    sys.exit('debug marker in the ramdisk: ' + ' '.join(hit))
+print('ramdisk read to its end, %d entries, no debug marker' % len(names))
+PY
+  ) || die "$2: ${msg:-ramdisk check failed}"
+  log "$2: $msg"
+}
+tf_no_debug_ramdisk() {   # tf_no_debug_ramdisk <file names of a target-files> <label>: the recovery ramdisk does ship
+  local hit
+  hit=$(grep -E '^(BOOT|RECOVERY)/RAMDISK/(.*/)?(force_debuggable|adb_debug\.prop|userdebug_plat_sepolicy\.cil)$' <<< "$1" || true)
+  [ -z "$hit" ] || die "$2 target-files: debug marker in a ramdisk: $(tr '\n' ' ' <<< "$hit")"
+}
 signed_tf() { echo "$W/signed-target_files.zip"; }
 # The proven build environment (build-user.sh) + release: A6L_RELEASE=1, the installed kernel, enforcing cmdline.
 # A6L_MSM_PAYLOAD is NOT set: it is an r5-kernel module (the stage refuses it); the installed msm.ko already carries the
@@ -126,6 +190,7 @@ phase_check() {
   sha_is "$VMA/out/Module.symvers" b572ea92b743bf08838abdbbadcf1cb909d98a634e24f7642cf3b6077f6a7c04 || die "installed Module.symvers b572ea92 missing"
   sha_is "$VMA/modules/sdhci-msm.ko" $SDHCI_SHA || die "installed first-stage sdhci-msm.ko f50042c3 missing"
   sha_is "$BOOT_INST" $BOOT_INST_SHA || die "boot image 903db5a0 missing ($BOOT_INST)"
+  check_shipped_boot "$BOOT_INST" "boot image that ships"
   [ -f "$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256" ] || die "installed module manifest missing"
   ( cd "$MESA" && sha256sum -c --quiet SHA256SUMS ) || die "Mesa payload $MESA differs from its SHA256SUMS"
   grep -q '^    lineage.updater.uri=https://raw.githubusercontent.com/' "$R/device/hisense/a6l/rom/release/release.mk" ||
@@ -214,6 +279,7 @@ check_release_tf() {   # check_release_tf <target-files> <label>: what a non-A/B
   grep -qx 'RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko' <<< "$names" || die "$2 recovery ramdisk has no sdhci-msm.ko (no eMMC in recovery)"
   [ "$(unzip -p "$tf" RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko | sha256sum | cut -c1-64)" = $SDHCI_SHA ] || die "$2 recovery sdhci-msm.ko is not the installed-kernel build"
   grep -qx 'VENDOR/etc/recovery.img' <<< "$names" || die "$2 target-files has no VENDOR/etc/recovery.img (full recovery for install-recovery.sh)"
+  tf_no_debug_ramdisk "$names" "$2"
   log "$2 target-files: user, non-A/B, no dynamic partitions, full recovery image, recovery eMMC module present"
   if [ $SWITCH = 1 ]; then check_recovery_switch_tf "$tf" "$2"; else
     ! grep -q 'recovery-switch\|a6l-recovery/' <<< "$names" || die "$2 target-files carries the recovery switch although A6L_RECOVERY_SWITCH=0"
@@ -277,7 +343,9 @@ phase_sign() {
   # PRODUCT_EXTRA_RECOVERY_KEYS (vendor/lineage) adds the LineageOS key to the recovery otacerts; map it to our releasekey so
   # the recovery accepts packages signed with the release key only.
   ARGS+=(-k "vendor/lineage/build/target/product/security/lineage=$K/releasekey")
-  if unzip -l "$tf" | grep -qE "BOOT/RAMDISK/(first_stage_ramdisk/)?force_debuggable"; then die "force_debuggable in the boot ramdisk"; fi
+  # G8: was `unzip -l | grep -q` on BOOT/RAMDISK only. The boot image that ships is checked in the ota and images phases
+  # (check_shipped_boot); here the build-made ramdisks, of which the recovery's ships.
+  tf_no_debug_ramdisk "$(unzip -Z1 "$tf")" unsigned
   ARGS+=(--allow_gsi_debug_sepolicy)
   rm -rf "$W/tmp"; mkdir -p "$W/tmp"; rm -f "$(signed_tf)"
   log "sign: ${#ARGS[@]} key arguments (log $W/sign.log)"
@@ -329,6 +397,7 @@ phase_ota() {
   as_user a6l ota; check_disk ota
   sha_is "$BOOT_INST" $BOOT_INST_SHA || die "boot image 903db5a0 missing ($BOOT_INST)"
   cp "$BOOT_INST" "$W/boot.img"
+  check_shipped_boot "$W/boot.img" "boot image of the update package"
   rm -rf "$W/ota"
   A6L_TREE=$L A6L_OUT_DIR=$OUTREL A6L_KEYDIR=$K A6L_RELEASE_TAG=$TAG \
     bash "$R/tools/release/make-ota-from-signed.sh" "$(signed_tf)" "$W/boot.img" "$W/ota" || die "make-ota-from-signed.sh failed"
@@ -336,7 +405,7 @@ phase_ota() {
   log "A6L_RELEASE_BUILD OTA PASS $W/ota (publish: tools/release/publish-ota.sh $W/ota <release-tag> --check)"
 }
 
-# ---- phase: images (what a first install by fastboot flashes) ------------------------------------------------------------
+# ---- phase: images (what a first install flashes; done with the kit tools, not with fastboot) ----------------------------
 phase_images() {
   as_user a6l images; check_disk images
   local S n I=$W/images; S=$(signed_tf); [ -s "$S" ] || die "no signed target-files ($S)"
@@ -361,6 +430,7 @@ PY
     rm -f "$I/$n.img"
   done
   cp "$BOOT_INST" "$I/boot.img"; sha_is "$I/boot.img" $BOOT_INST_SHA || die "boot copy differs"
+  check_shipped_boot "$I/boot.img" "boot image of the images"
   unzip -p "$S" IMAGES/recovery.img > "$I/recovery.img"
   [ "$(stat -c %s "$I/recovery.img")" -le 67108864 ] || die "recovery.img larger than the 64 MiB recovery partition"
   # dtbo: the build's prebuilt table (V74 recovery-dtbo.img) padded to the 8 MiB partition = the installed dtbo 69251122

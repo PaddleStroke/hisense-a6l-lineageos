@@ -12,6 +12,7 @@ allow a6l_reboot_guard kmsg_device:chr_file { write append getattr };
 dontaudit a6l_reboot_guard kmsg_device:chr_file ioctl;
 allow a6l_reboot_guard proc_uptime:file r_file_perms;
 # hang action: `echo w|b > /proc/sysrq-trigger` (blocked-task dump, then emergency_restart), same as llkd/lmkd may do
+# G10 (11 Dec 2026): also s (sync) before the reset and o (power off) for a power-off request: same file, same rule.
 allow a6l_reboot_guard proc_sysrq:file w_file_perms;
 # /proc/1/syscall and /proc/1/stack = PTRACE_MODE_ATTACH on init -> SELinux process:ptrace, which is neverallowed for
 # every domain (`neverallow * init:process ptrace`, private/init.te; the offline link refuses the allow). So under
@@ -33,4 +34,5 @@ get_prop(a6l_reboot_guard, powerctl_prop)
 # are generic `proc` in the platform genfs, which vendor_init may not write: under enforcing the three writes failed
 # silently (never audited: the avc audits run on a live system, not during shutdown). Labelled proc_panic in
 # genfs_contexts (the platform already uses proc_panic for /proc/sys/kernel/panic_on_oops).
+# G2 (11 Dec 2026): the same rule covers the new early-init write of /proc/sys/kernel/panic (same rc, vendor_init).
 allow vendor_init proc_panic:file w_file_perms;

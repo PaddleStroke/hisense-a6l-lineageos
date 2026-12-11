@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # A6L RELEASE board flags (release-prep, 27 Sep 2026). Included from BoardConfig.mk only with A6L_RELEASE=1.
-# UNTESTED (no build was run): first release build = `A6L_TAG=<tag> bash tools/release/build-release.sh all` (20 Nov 2026;
-# pipeline prep + build with A6L_RELEASE=1 A6L_KERNEL=installed, `m ... target-files-package otatools`, sign, ota, images).
+# Built as rel1 to rel4 (8 to 10 Dec 2026) with `A6L_TAG=<tag> bash tools/release/build-release.sh all` (pipeline prep +
+# build with A6L_RELEASE=1 A6L_KERNEL=installed, `m ... target-files-package otatools`, sign, ota, images); system and
+# vendor of each were flashed on the test phone with the kit tools. Not proven yet (11 Dec 2026): installing the update
+# package, from Settings or from the recovery.
 #
 # Boot chain facts (docs/flash-20260924.md 1): A-only, fixed GPT, no super; ABL = Qualcomm LinuxLoader, boot header v1,
 # Image.gz + appended DTB, vbmeta flags=2 + unlocked -> AVB result 5 accepted, nothing is verified. Normal boot reads the
@@ -50,8 +52,11 @@ TARGET_USERIMAGES_USE_EXT4 := true
 # eMMC (sdhci-msm is a module), splash-framebuffer display for minui (a6l_simplefb -> simpledrm), touch (edt-ft5x06).
 # Empty if the release prebuilts were not staged: tools/release/build-release.sh refuses a target-files whose recovery
 # ramdisk has no sdhci-msm.ko (a recovery without it cannot see the eMMC).
-# The ROM does NOT write this recovery by itself: /vendor/etc/recovery.img is flashed by vendor_flash_recovery only when
-# persist.vendor.recovery_update=true (Updater preference "Update recovery", off by default). First install: fastboot.
+# The ROM does NOT write this recovery by itself, and an update does not either: /vendor/bin/install-recovery.sh and
+# /vendor/etc/recovery.img are in the image, but no service starts the script (no vendor_flash_recovery in rel4) and
+# the applypatch it calls is not installed, so the Updater's "Update recovery" preference does nothing (review
+# 11 Dec 2026). The recovery gets into its partition by the recovery switch (below; every write needs the owner's yes)
+# or by the kit tools. A first install is done with the kit tools, not with fastboot.
 BOARD_RECOVERY_KERNEL_MODULES := $(wildcard device/hisense/a6l/rom/release/prebuilt/recovery-modules/*.ko)
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := $(BOARD_RECOVERY_KERNEL_MODULES)
 # Rules for the recovery's own policy only (recovery_only): mount /cache, release the USB pull-up (rel4, 10 Dec 2026).

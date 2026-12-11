@@ -4,6 +4,10 @@
 # Asserts that in every failure case (missing module, deferred IPA probe that never binds, missing rmnet_ipa0, failed
 # daemon, ...) the modem driver (qcom_q6v5_mss) is never inserted after a failed IPA prerequisite and the MSS start is
 # never written; that IPA is always loaded before qcom_q6v5_mss; and that a running modem is never started twice.
+# G6/G9 (11 Dec 2026): the prerequisites are retried (bounded, growing waits, vendor.a6l.radio.tries) and never after the
+# MSS start; the Wi-Fi address is set by the a6l_macs service (shim in setprop), `ip` is never run, no address in a log.
+# Shim hooks: SVC_OK_AT_TRY / MOD_OK_AT_TRY = attempt from which FAIL_SVCS / FAIL_MODS stop failing; IPA_BIND_AT_TRY =
+# attempt at whose start the IPA binds; MAC_FAIL = the address service does nothing.
 # usage: bash rom/tests/test-a6l-radio-start.sh [<repo>/device/hisense/a6l/rom]  -> A6L_RADIO_START_TEST PASS|FAIL n
 D=${1:-$(cd "$(dirname "$0")/.." && pwd)}; W=$(mktemp -d); fails=0
 exp() { [ "$2" = "$3" ] && echo "ok   $1 ($3)" || { echo "FAIL $1: got '$2' want '$3'"; fails=$((fails+1)); }; }
@@ -16,9 +20,22 @@ SH
 cat > $W/bin/setprop <<'SH'
 #!/bin/sh
 echo "$1 $2" >> "$FAKE/setprop.log"
+try=$(cat "$FAKE/props/vendor.a6l.radio.tries" 2>/dev/null); try=${try:-1}
 case "$1" in
-ctl.start) case " $FAIL_SVCS " in *" $2 "*) echo restarting;; *) echo running;; esac > "$FAKE/props/init.svc.$2";;
+ctl.start)
+  st=running
+  case " $FAIL_SVCS " in *" $2 "*) [ "$try" -ge "${SVC_OK_AT_TRY:-99}" ] || st=restarting;; esac
+  echo $st > "$FAKE/props/init.svc.$2"
+  # G9: what `a6l_macs wlan` does on the phone: the persist address onto wlan0 (the script only compares the result)
+  if [ "$2" = vendor.a6l-wifi-addr ] && [ -z "$MAC_FAIL" ] && [ -d "$FAKE/root/sys/class/net/wlan0" ]; then
+    m=$(sed -n 's/.*Intf0MacAddress=\([0-9A-Fa-f]\{12\}\).*/\1/p' "$FAKE/root/mnt/vendor/persist/wlan_mac.bin" | head -n 1 | sed 's/\(..\)/\1:/g; s/:$//' | tr A-F a-f)
+    [ -n "$m" ] && echo "$m" > "$FAKE/root/sys/class/net/wlan0/address"
+  fi;;
 ctl.stop) echo stopped > "$FAKE/props/init.svc.$2";;
+vendor.a6l.radio.tries)
+  printf '%s' "$2" > "$FAKE/props/$1"
+  # G6: a deferred IPA probe that finishes just before attempt IPA_BIND_AT_TRY
+  [ "$2" != "${IPA_BIND_AT_TRY:-0}" ] || mkdir -p "$FAKE/root/sys/bus/platform/drivers/ipa2-lite/14780000.ipa" "$FAKE/root/sys/class/net/rmnet_ipa0";;
 *) printf '%s' "$2" > "$FAKE/props/$1";;
 esac
 SH
@@ -27,7 +44,8 @@ cat > $W/bin/insmod <<'SH'
 n=$(basename "$1" .ko | tr - _)
 echo "$n" >> "$FAKE/insmod.log"
 [ -f "$1" ] || { echo "insmod: $1: No such file" >&2; exit 1; }
-case " $FAIL_MODS " in *" $n "*) echo "insmod: $n: Invalid argument" >&2; exit 1;; esac
+try=$(cat "$FAKE/props/vendor.a6l.radio.tries" 2>/dev/null); try=${try:-1}
+case " $FAIL_MODS " in *" $n "*) [ "$try" -ge "${MOD_OK_AT_TRY:-99}" ] || { echo "insmod: $n: Invalid argument" >&2; exit 1; };; esac
 echo "$n 16384 0 - Live 0x0" >> "$FAKE/root/proc/modules"
 S=$FAKE/root/sys
 if [ "$n" = ipa2_lite ]; then
@@ -43,6 +61,7 @@ exit 0
 SH
 cat > $W/bin/sleep <<'SH'
 #!/bin/sh
+echo "$1" >> "$FAKE/sleep.log"
 S=$FAKE/root/sys
 if [ -f $FAKE/ipa_defer ]; then
   c=$(($(cat $FAKE/ipa_defer) - 1)); echo $c > $FAKE/ipa_defer
@@ -70,7 +89,7 @@ SH
 chmod +x $W/bin/* $W/bin-rejectstop/*
 setup() {   # fresh fake root; $1 = initial MSS state
   F=$W/case; rm -rf $F; mkdir -p $F/props $F/root/proc $F/root/dev $F/root/vendor/lib/modules $F/root/vendor/etc/a6l/modules
-  : > $F/root/proc/modules; : > $F/insmod.log; : > $F/setprop.log; touch $F/root/dev/qcom_rmtfs_mem1
+  : > $F/root/proc/modules; : > $F/insmod.log; : > $F/setprop.log; : > $F/sleep.log; touch $F/root/dev/qcom_rmtfs_mem1
   for g in ipa radio bt; do tr -d '\r' < $D/modules/$g.txt > $F/root/vendor/etc/a6l/modules/$g.txt; done
   for k in $(cat $F/root/vendor/etc/a6l/modules/*.txt | grep -v '^#' | awk '{print $1}') qrtr.ko qrtr-smd.ko; do touch $F/root/vendor/lib/modules/$k; done
   for r in 0 1; do mkdir -p $F/root/sys/class/remoteproc/remoteproc$r; done
@@ -141,13 +160,21 @@ setup; rm $W/case/root/vendor/bin/a6l_macs; FAIL_MODS=ipa2_lite run; exp "F39 no
 setup; echo 0 > $W/case/props/persist.vendor.a6l.radio; run; exp "F39 RF gate off: bt untouched (policy)" "$(btmods) $(btaddr)" "0 0"
 # F38: fresh generation, explicit MAC outcome, live link never taken down
 setup; run; exp "F38 normal: wlan states" "$(wlst)" "starting ready "
-exp "F38 normal: MAC set with link down" "$(tr '\n' '|' < $W/case/ip.log)" "link set wlan0 down|link set wlan0 address 00:aa:bb:cc:dd:ee|"
+# G9 (11 Dec 2026): the address is set by the a6l_macs service (was `ip link`, refused under enforcing); the script
+# compares the result and never writes the address to its log or to a property
+macsvc() { grep -c '^ctl.start vendor.a6l-wifi-addr$' $W/case/setprop.log; }
+exp "G9 normal: address service started once, ip never run, address = persist" "$(macsvc)/$(grep -c . $W/case/ip.log)/$(cat $W/case/root/sys/class/net/wlan0/address)" "1/0/00:aa:bb:cc:dd:ee"
+exp "G9 normal: the address is in no log line and in no property" "$(cat $W/case/out.log $W/case/setprop.log $W/case/props/* | grep -ci 'aa:bb:cc\|aabbcc')" 0
+exp "G9 normal: outcome logged without the address" "$(grep -c '^A6L_ROM_RADIO wlan0: factory address set (a6l_macs, 0x0.2s)$' $W/case/out.log)/$(grep -c '^A6L_ROM_RADIO wlan0 present after [0-9]*s$' $W/case/out.log)" 1/1
+exp "G9 the script no longer calls ip" "$(grep -v '^ *#' $D/bin/a6l-radio.sh | grep -c '\bip link\b')" 0
+setup; rm $W/case/root/vendor/bin/a6l_macs; run; exp "G9 no a6l_macs: explicit, service not started" "$(wlst)/$(macsvc)" "starting ready:mac-failed /0"
 setup; printf ready > $W/case/props/vendor.a6l.wlan.state; FAIL_MODS=ipa2_lite run
 exp "F38 stale ready cleared on a new start" "$(cat $W/case/props/vendor.a6l.wlan.state)" starting
-setup; IP_FAIL=1 run; exp "F38 MAC write failure explicit" "$(wlst)" "starting ready:mac-failed "
+setup; MAC_FAIL=1 run; exp "F38 MAC write failure explicit" "$(wlst)" "starting ready:mac-failed "
+exp "G9 failure: bounded wait for the service (25 x 0.2 s), ip never run" "$(grep -c '^A6L_ROM_RADIO wlan0: factory address NOT set after 5 s' $W/case/out.log)/$(grep -c . $W/case/ip.log)" 1/0
 setup; : > $W/case/root/mnt/vendor/persist/wlan_mac.bin; run; exp "F38 no persist MAC explicit" "$(wlst)" "starting ready:no-persist-mac "
 setup running; mkdir -p $W/case/root/sys/class/net/wlan0; echo 0x1003 > $W/case/root/sys/class/net/wlan0/flags; echo ath10k_snoc 1 0 - Live 0 >> $W/case/root/proc/modules
-run; exp "F38 repeated start, Wi-Fi up: rc" $rc 0; exp "F38 repeated start: link not touched" "$(grep -c . $W/case/ip.log)" 0
+run; exp "F38 repeated start, Wi-Fi up: rc" $rc 0; exp "F38 repeated start: link not touched" "$(grep -c . $W/case/ip.log)/$(macsvc)" 0/0
 exp "F38 repeated start: state" "$(wlst)" "starting ready:link-up "
 # F40: stop only reports stopped (and stops rmtfs/tqftpserv/diag) once the modem is confirmed offline
 stops() { grep -c '^ctl.stop ' $W/case/setprop.log; }
@@ -158,5 +185,42 @@ XPATH=$W/bin-rejectstop CMD=stop run; exp "F40 rejected stop write: rc" $rc 1; e
 setup crashed; CMD=stop run; exp "F40 crashed modem: rc" $rc 1; exp "F40 crashed: state" "$st" failed:stop-crashed; exp "F40 crashed: daemons kept" $(stops) 0
 setup offline; CMD=stop run; exp "F40 already offline: rc" $rc 0; exp "F40 already offline: state" "$st" stopped; exp "F40 already offline: daemons stopped" $(stops) 3
 setup; rm -rf $W/case/root/sys/class/remoteproc/remoteproc1; CMD=stop run; exp "F40 no MSS remoteproc: rc/state" "$rc $st" "0 stopped"
+# ---- G6 (11 Dec 2026, review-20261211 general finding 6): bounded retry of the prerequisites, never after the MSS start
+tries() { cat $W/case/props/vendor.a6l.radio.tries 2>/dev/null; }
+waits() { grep -x '5\|15\|30' $W/case/sleep.log | tr '\n' ' '; }
+rst() { grep '^vendor.a6l.radio.state ' $W/case/setprop.log | cut -d' ' -f2 | tr '\n' ' '; }
+msst() { cat $W/case/root/sys/class/remoteproc/remoteproc1/state; }
+setup; run
+exp "G6 first try: rc/state/tries unchanged" "$rc $st $(tries)" "0 up 1"; exp "G6 first try: no retry wait, no retrying state" "$(waits)/$(rst)" "/starting up "
+setup; IPA_MODE=never IPA_BIND_AT_TRY=3 run
+exp "G6 fail twice then succeed: rc/state/tries" "$rc $st $(tries)" "0 up 3"
+exp "G6 fail twice then succeed: a state for each step" "$(rst)" "starting retrying:1:ipa-not-bound retrying:2:ipa-not-bound up "
+exp "G6 fail twice then succeed: growing waits" "$(waits)" "5 15 "
+exp "G6 fail twice then succeed: modem driver inserted once, modem running" "$mss/$(msst)" 1/running
+exp "G6 fail twice then succeed: IPA before the modem driver" "$(grep -n '^ipa2_lite$\|^qcom_q6v5_mss$' $W/case/insmod.log | cut -d: -f2 | tr '\n' ' ')" "ipa2_lite qcom_q6v5_mss "
+exp "G6 fail twice then succeed: bt address service started once, wlan ready" "$(btaddr)/$(wlst)" "1/starting ready "
+setup; IPA_MODE=never run
+exp "G6 fail always: bounded, final state reported" "$rc $st $(tries)" "1 failed:ipa-not-bound 4"
+exp "G6 fail always: three waits, then no more" "$(waits)" "5 15 30 "
+exp "G6 fail always: states" "$(rst)" "starting retrying:1:ipa-not-bound retrying:2:ipa-not-bound retrying:3:ipa-not-bound failed:ipa-not-bound "
+exp "G6 fail always: modem driver never inserted, MSS start never written" "$mss/$(msst)" 0/offline
+exp "G6 fail always: bt address service started once" "$(btaddr)" 1
+setup; FAIL_SVCS=vendor.rmtfs SVC_OK_AT_TRY=2 run
+exp "G6 daemon up at the second attempt" "$rc $st $(tries)/$(waits)/$(msst)" "0 up 2/5 /running"
+setup; FAIL_MODS=ipa2_lite MOD_OK_AT_TRY=2 run
+exp "G6 module insert works at the second attempt" "$rc $st $(tries)/$(waits)/$(grep -c '^ipa2_lite$' $W/case/insmod.log)/$mss" "0 up 2/5 /2/1"
+setup; FAIL_SVCS=vendor.diag_router run
+exp "G6 daemon never up: bounded, modem driver never inserted" "$rc $st $(tries)/$(waits)/$mss" "1 failed:daemon-vendor.diag_router 4/5 15 30 /0"
+setup; echo 0 > $W/case/props/persist.vendor.a6l.ipa; run
+exp "G6 a setting is not retried (ipa=0)" "$rc $st $(tries)/$(waits)" "1 failed:ipa-disabled 1/"
+setup; MSS_NEVER_RUNS=1 run
+exp "G6 no retry once the MSS start is written" "$rc $st $(tries)/$(waits)/$(msst)" "1 failed:mss-start 1//start"
+setup crashed; run
+exp "G6 crashed modem: no retry, no start" "$rc $st $(tries)/$(waits)/$(msst)" "1 failed:mss-state-crashed 1//crashed"
+setup running; run
+exp "G6 modem already running: no retry, not started again" "$rc $st $(tries)/$(waits)/$(grep -c 'not started again' $W/case/out.log)" "0 up 1//1"
+setup running; IPA_MODE=never run
+exp "G6 modem running but a prerequisite missing: retried, final failure, modem untouched" "$rc $st $(tries)/$(msst)" "1 failed:ipa-not-bound 4/running"
+exp "G6 script syntax (dash)" "$(dash -n $W/a6l-radio.sh && echo ok)" ok
 [ -n "$KEEP" ] && echo "kept $W" || rm -rf $W
 echo "A6L_RADIO_START_TEST $([ $fails = 0 ] && echo PASS || echo FAIL $fails)"; exit $fails
