@@ -23,6 +23,15 @@ and all its checks are identical. Extra guards here:
     start and length), and only with an all-zero payload; every other metadata/userdata range is still refused.
     Neither metadata nor userdata may be mounted in the recovery (/proc/self/mountinfo, by major:minor): checked at
     preflight and again right before each zero write (a mounted ext4 could write its superblock back over the zeroes).
+  * identity (review of 11 Dec 2026, work plan step 1): the adb serial HLTE730T-PROBE names the recovery IMAGE and is the
+    same on every phone, so the preflight also reads the eMMC's own serial number from sysfs
+    (/sys/class/block/<eMMC disk>/device/serial, RomIdentityV1.recovery_emmc_serial) and REQUIRES it: a missing path,
+    an empty or a placeholder value stops the preflight before any block node is made. This recovery's kernel has no
+    eMMC device until /sdhci-msm.ko is loaded, so the read comes after that step and after the disk was found; "no
+    eMMC disk at all" has its own message. The record is kept in self.identity (the engines require it) and the path,
+    the value's shape and its masked form in self.identity_probe (the worker puts both in the report). Whether the
+    serial is the EXPECTED phone's is checked by the worker (Write-LaptopRomUpdateV1.adb_recovery_device).
+    self.writes counts the chunks sent to a partition node, so that "refused" can be asserted as "zero writes".
 """
 import hashlib
 import os
@@ -36,6 +45,7 @@ from pathlib import Path
 
 import RomFlashLayoutV1 as L
 import RomUpdateLayoutV1 as U
+import RomIdentityV1 as I
 
 T = '/system/bin/toybox'
 NODES = '/dev/block/a6lupd'
@@ -58,6 +68,9 @@ class AdbRecoveryDevice:
         self.log = []
         self.parts = None      # name -> (node, start, sectors)
         self.disk = None
+        self.identity = None          # set by preflight: the phone's identity record (eMMC serial from sysfs)
+        self.identity_probe = None    # what the preflight read for it: path, shape, masked value
+        self.writes = 0               # chunks sent to a partition node
 
     # -- helpers --
     def shell(self, cmd, timeout=60):
@@ -92,6 +105,11 @@ class AdbRecoveryDevice:
                 disk = r['name'].rsplit('p', 1)[0]
                 disks.setdefault(disk, {})[r['partname']] = r
         full = [d for d, p in disks.items() if set(p) == set(L.PARTITIONS)]
+        if not disks:
+            raise AdbStop('no eMMC in the diagnostic recovery: no block device carries a partition of the layout after '
+                          'loading /sdhci-msm.ko and waiting 6 s (this kernel has no eMMC until that driver has found '
+                          'the card). The phone cannot be identified and nothing is read or written; block devices '
+                          'seen: %s' % (sorted(r['name'] for r in rows)[:12] or 'none'))
         if len(full) != 1:
             raise AdbStop('expected exactly one disk carrying every layout partition, got %s' % sorted(disks))
         d = full[0]
@@ -104,6 +122,13 @@ class AdbRecoveryDevice:
             if (r['start'], r['size']) != (start, sectors):
                 raise AdbStop('sysfs geometry differs for %s: %s != %s' % (name, (r['start'], r['size']), (start, sectors)))
             parts[name] = (r['dev'], start, sectors)
+        # identity, before any node exists: the eMMC is there now (driver loaded, disk found, geometry verified)
+        try:
+            serial, self.identity_probe = I.recovery_emmc_serial(self.must, d, T)
+            self.identity = I.record('recovery-sysfs', emmc=serial, recovery_image=img or None)
+        except I.IdentityStop as e:
+            self.identity_probe = getattr(e, 'probe', None) or {'path': I.SYSFS_SERIAL % d, 'present': False}
+            raise AdbStop('phone identity: %s' % e)
         mk = [f'{T} mkdir -p {NODES}']
         for name, (dev, _, _) in parts.items():
             ma, mi = dev.split(':')
@@ -301,6 +326,7 @@ class AdbRecoveryDevice:
             if got != want or size != [str(len(chunk))]:
                 raise AdbStop('pushed chunk at %d differs on the phone (sha %s != %s, size %s != %d); nothing written for it'
                               % (off, got[:16], want[:16], size, len(chunk)))
+            self.writes += 1
             self.must(f'{T} dd if={remote} of={node} bs={MIB} seek={off // MIB} conv=notrunc 2>/dev/null', timeout=600)
             back = self._hash_exact(node, off, len(chunk), 'written range')
             if back != want:

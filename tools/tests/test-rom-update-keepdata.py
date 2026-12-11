@@ -3,16 +3,43 @@
 virtual eMMC (same partition names, synthetic GPT with valid CRCs; RomFlashLayoutV1 scaled down), over the file device AND
 over the adb-recovery transport driven through a fake `adb` (real subprocess path, GNU dd on backing files).
 No USB, no phone, no firmware files. usage: python3 tools/tests/test-rom-update-keepdata.py   -> ROM_UPDATE_TESTS PASS
+Review of 11 Dec 2026, work plan steps 1-3 (fixtures in rom_test_fixtures.py; every refusal is asserted as ZERO writes):
+  * identity in the diagnostic recovery: one adb device only, eMMC serial read from the fake sysfs after the driver is
+    loaded, required and compared with the expected serial; empty serial, no serial file, no eMMC, two devices and
+    another phone are refused; the path and the masked value are in the report
+  * identity records: rollback and resume refuse another phone's capture; captures without a record need legacy_serial
+  * partition table: the update refuses a table that is not the model's even when the kit's expected bytes equal it
+  * old kit base: the whole file runs once more in a child process with A6L_ROM_BASE=tests/fixtures/kit-base-20261002,
+    the RomFlashLayoutV1/RomFlashEngineV1 that the per-round kits carry (they are copied from kit to kit, not from the
+    repository), to show that the update tools enforce all of the above without help from the newer install engine
 """
-import hashlib, importlib.util, json, os, random, shutil, struct, subprocess, sys, tempfile, zlib
+import argparse, hashlib, importlib.util, json, os, random, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 TOOLS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+BASE = os.environ.get('A6L_ROM_BASE')          # directory of an older RomFlashLayoutV1.py + RomFlashEngineV1.py (a kit's base)
+if BASE:
+    sys.path.insert(0, BASE)
 import RomFlashLayoutV1 as L
 import RomFlashEngineV1 as E
 import RomUpdateLayoutV1 as U
 import RomUpdateEngineV1 as UE
 import RomUpdateAdbV1 as A
+import RomIdentityV1 as I
+import RomModelLayoutV1 as M
+import rom_test_fixtures as F
+
+OLD_BASE = not hasattr(E, 'check_model_table')
+assert bool(BASE) == OLD_BASE, 'A6L_ROM_BASE must name an engine older than 11 Dec 2026 (and only then)'
+if OLD_BASE:
+    # The older engine's file device knows nothing of identity. On the laptop the transport objects get their record
+    # from the update worker (Write-LaptopRomUpdateV1); here the test is the transport.
+    class _IdentifiedFileDevice(E.FileDevice):
+        def __init__(self, path, fail_program_at=None, identity=None):
+            super().__init__(path, fail_program_at)
+            self.identity = identity if identity is not None else F.identity(F.SERIAL_A)
+    E.FileDevice = _IdentifiedFileDevice
 
 REAL = {k: tuple(v) for k, v in L.PARTITIONS.items()}
 # ---- real-geometry static checks first (before the layout is scaled down) ----------------------------------------------
@@ -20,6 +47,8 @@ results = {}
 
 
 def check(name, fn):
+    if BASE and name == 'old_kit_base_whole_suite':      # the child run on the old kit base does not start another one
+        return
     try:
         fn(); results[name] = 'pass'; print('PASS', name, flush=True)
     except Exception as e:   # noqa: BLE001 - any exception is a failed case
@@ -52,6 +81,9 @@ parts, lba = {}, 2048
 for n in NAMES:
     parts[n] = (lba, SIZES.get(n, 64)); lba += SIZES.get(n, 64) + 8
 TOTAL = lba + 2048
+# partitions the tools never name (the phone has 44 of them): one after userdata, one in the first sectors of the tail region
+EXTRA = [('cache', lba + 8, 64), ('grow', TOTAL - 44, 10)]
+TABLE = [(n, *parts[n]) for n in NAMES] + EXTRA
 L.PARTITIONS.clear(); L.PARTITIONS.update(parts)
 L.DISK_BYTES = TOTAL * 512
 L.GPT_TAIL = (TOTAL - 44, 44)
@@ -59,23 +91,16 @@ L.USERDATA_HEAD_ZERO, L.USERDATA_HEAD_BACKUP, L.USERDATA_TAIL_BACKUP, L.USERDATA
 L.PROGRAMMABLE = tuple(dict.fromkeys(('boot', 'dtbo', 'vendor', 'system', 'metadata', 'userdata') + L.ROM_MAY_WRITE))
 
 
+M.MODEL = F.mini_model(TABLE, TOTAL)      # the model table of the mini eMMC
+
+
 def gpt():
-    ents = bytearray(128 * 128)
-    for i, n in enumerate(NAMES):
-        st, cnt = parts[n]
-        e = struct.pack('<16s16sQQQ', b'T' * 16, bytes([i + 1]) * 16, st, st + cnt - 1, 0) + n.encode('utf-16-le').ljust(72, b'\0')
-        ents[i * 128:(i + 1) * 128] = e
-    ecrc = zlib.crc32(bytes(ents)) & 0xffffffff
-    h = bytearray(struct.pack('<8sIII4sQQQQ16sQIII', b'EFI PART', 0x10000, 92, 0, b'\0' * 4, 1, TOTAL - 1, 34, TOTAL - 34,
-                              b'G' * 16, 2, 128, 128, ecrc))
-    struct.pack_into('<I', h, 16, zlib.crc32(bytes(h)) & 0xffffffff)
-    prim = bytearray(2048 * 512); prim[512:512 + 92] = h; prim[1024:1024 + len(ents)] = ents
-    return bytes(prim)
+    return F.build_gpt(TABLE, TOTAL)[0]
 
 
 work = Path(tempfile.mkdtemp(prefix='a6l-updtest-'))
 rnd = random.Random(11)
-KIT = {'primary': gpt(), 'tail': rnd.randbytes(44 * 512)}
+KIT = dict(zip(('primary', 'tail'), F.build_gpt(TABLE, TOTAL)))     # both table copies, valid (11 Dec: the tail was random bytes)
 STOCK = work / 'stock.img'
 with open(STOCK, 'wb') as f:
     f.truncate(TOTAL * 512); f.write(KIT['primary'])
@@ -423,6 +448,18 @@ FAKE_ADB = r'''#!/usr/bin/env python3
 import os, subprocess, sys, time
 root = os.environ['FAKE_ROOT']
 a = sys.argv[1:]
+if a == ['devices']:        # 11 Dec: the device list. FAKE_DEVICES = rows 'serial<TAB>state' joined by ';' ('' = no device);
+    rows = os.environ.get('FAKE_DEVICES')      # default: one device, FAKE_SERIAL (FAKE_SERIAL='' = a row with an EMPTY serial)
+    if rows is None:
+        rows = os.environ.get('FAKE_SERIAL', 'HLTE730T-PROBE') + '\trecovery'
+    with open(root + '/adb.log', 'a') as f:
+        f.write('devices\n')
+    print('List of devices attached')
+    for row in rows.split(';'):
+        if row:
+            print(row)
+    print()
+    sys.exit(0)
 assert a[0] == '-s' and a[1] == os.environ.get('FAKE_SERIAL', 'HLTE730T-PROBE'), a
 kind, cmd = a[2], a[3]
 with open(root + '/adb.log', 'a') as f:
@@ -444,18 +481,35 @@ for p in ('/sys/class/block', '/dev/block', '/proc/device-tree', '/proc/modules'
 cmd = cmd.replace('/proc/sys/vm/drop_caches', root + '/drop_caches')
 pre = ('mknod() { ln -sf "$FAKE_ROOT/backing/$3_$4" "$1"; }; blockdev() { :; }; '
        'insmod() { echo "sdhci_msm 1 0" >> "$FAKE_ROOT/proc/modules"; }; reboot() { echo reset >> "$FAKE_ROOT/power.log"; }; '
-       'poweroff() { echo off >> "$FAKE_ROOT/power.log"; }; ')
+       'poweroff() { echo off >> "$FAKE_ROOT/power.log"; }; '
+       # 11 Dec: the fake phone's `sync` did a real sync of the whole host, which took over a minute (and failed the
+       # transport's 60 s bound) whenever something else was writing on this machine; the backing files need none
+       'sync() { :; }; ')
 sys.exit(subprocess.run(['bash', '-c', pre + cmd]).returncode)
 '''
 
 
-def fake_recovery(disk, geometry_bug=None):
+def fake_recovery(disk, geometry_bug=None, serial=F.SERIAL_A, serial_file=None, emmc=True, loaded=False):
+    """loaded: the eMMC driver is already in the kernel (saves the fake's real 6 s wait after insmod). serial: the eMMC serial the fake sysfs shows as .../mmcblk1/device/serial ('0x' + 8 digits, as the kernel prints
+    it); None = no such file; serial_file = its exact content instead. emmc=False: no eMMC device at all (the driver
+    found no card): only a RAM disk is listed."""
     root = work / ('fake-' + disk.stem); (root / 'backing').mkdir(parents=True); (root / 'dev/block').mkdir(parents=True)
-    (root / 'proc/device-tree/chosen').mkdir(parents=True); (root / 'proc/modules').write_text('')
+    (root / 'proc/device-tree/chosen').mkdir(parents=True); (root / 'proc/modules').write_text('sdhci_msm 1 0\n' if loaded else '')
     (root / 'proc/device-tree/chosen/hisense,a6l-image').write_bytes(b'v74\0')
     sysb = root / 'sys/class/block'
+    adb = root / 'adb'; adb.write_text(FAKE_ADB); adb.chmod(0o755)
+    os.environ['FAKE_ROOT'] = str(root)
+    if not emmc:
+        d = sysb / 'ram0'; d.mkdir(parents=True)
+        (d / 'dev').write_text('1:0\n'); (d / 'size').write_text('8192\n'); (d / 'uevent').write_text('DEVTYPE=disk\nDEVNAME=ram0\n')
+        return root, adb
     d = sysb / 'mmcblk1'; d.mkdir(parents=True)
     (d / 'dev').write_text('179:0\n'); (d / 'size').write_text('%d\n' % TOTAL); (d / 'uevent').write_text('DEVTYPE=disk\nDEVNAME=mmcblk1\n')
+    (d / 'device').mkdir(); (d / 'device/name').write_text('MINI00\n'); (d / 'device/manfid').write_text('0x000015\n')
+    if serial_file is not None:
+        (d / 'device/serial').write_text(serial_file)
+    elif serial is not None:
+        (d / 'device/serial').write_text('0x%s\n' % serial)
     shutil.copyfile(disk, root / 'backing/179_0')
     for i, n in enumerate(NAMES, 1):
         st, cnt = parts[n]
@@ -466,8 +520,6 @@ def fake_recovery(disk, geometry_bug=None):
         (p / 'uevent').write_text(f'DEVTYPE=partition\nPARTN={i}\nPARTNAME={n}\n')
         with open(disk, 'rb') as f:
             f.seek(parts[n][0] * 512); (root / f'backing/179_{i}').write_bytes(f.read(cnt * 512))
-    adb = root / 'adb'; adb.write_text(FAKE_ADB); adb.chmod(0o755)
-    os.environ['FAKE_ROOT'] = str(root)
     return root, adb
 
 
@@ -528,7 +580,12 @@ def t_adb_chunked_program():
         pieces = [payload[i:i + 3001] for i in range(0, n, 3001)]
         dev.program(parts['vendor'][0], parts['vendor'][1], iter(pieces))
         assert (root / f'backing/179_{vi}').read_bytes()[:n] == payload
-        assert not (root / 'tmp/a6l-upd-chunk').exists(), 'chunk left on the phone'
+        left = sorted(x.name for x in (root / 'tmp').glob('a6l-upd-chunk*'))
+        assert left == [], 'chunk left on the phone: %s' % left
+        pushed = [l.split()[-1] for l in (root / 'adb.log').read_text().splitlines() if l.startswith('push ')]
+        assert pushed and set(pushed) == {dev.remote_chunk}, 'chunks go to this device object\'s own name: %s' % set(pushed)
+        assert dev.remote_chunk.startswith('/tmp/a6l-upd-chunk-') and len(dev.remote_chunk) == len('/tmp/a6l-upd-chunk-') + 32
+        assert A.AdbRecoveryDevice('HLTE730T-PROBE', adb=str(adb)).remote_chunk != dev.remote_chunk, 'chunk name is not unique'
         # several chunks: shrink CHUNK below the payload (must stay MiB aligned -> emulate with MIB = 4 KiB)
         old_mib = A.MIB
         A.MIB, A.CHUNK = 4096, 16384
@@ -569,9 +626,12 @@ def t_adb_geometry_refused():
 
 def t_worker_dry_run():
     kit = work / 'kit'; (kit / 'images').mkdir(parents=True); (kit / 'update').mkdir()
+    (kit / 'layouts').mkdir()
+    shared = ('RomIdentityV1.py', 'RomModelLayoutV1.py', 'layouts/' + M.MODEL_FILE.name)
     for t in ('RomFlashLayoutV1.py', 'RomFlashEngineV1.py', 'Write-LaptopRomV1.py', 'RomUpdateLayoutV1.py', 'RomUpdateEngineV1.py',
-              'RomUpdateAdbV1.py', 'Write-LaptopRomUpdateV1.py'):
-        shutil.copyfile(TOOLS / t, kit / t)
+              'RomUpdateAdbV1.py', 'Write-LaptopRomUpdateV1.py') + shared:
+        src = Path(BASE) / t if BASE and (Path(BASE) / t).is_file() else TOOLS / t      # old kit base: its own engine + layout
+        shutil.copyfile(src, kit / t)
     def pins(imgs, tag):
         return {'rom': tag, 'images': {n: {'file': Path(p).name, 'bytes': b, 'sha256': s} for n, (p, b, s) in imgs.items()}}
     for n, (p, _, _) in NEW.items():
@@ -581,11 +641,34 @@ def t_worker_dry_run():
     (kit / 'update/rom-update-compat.json').write_text(json.dumps(dict(NEW_C, images={n: v[2] for n, v in NEW.items()})))
     (kit / 'update/prev-rom-update-compat.json').write_text(json.dumps(dict(PREV_C, images={n: v[2] for n, v in PREV.items()})))
     sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-    (kit / 'update/rom-update-tools.json').write_text(json.dumps({'files': {t: sha(kit / t) for t in os.listdir(kit) if t.endswith('.py')}}))
-    (kit / 'update/SHA256SUMS').write_text(''.join(f'{sha(kit / "update" / f)}  {f}\n' for f in sorted(os.listdir(kit / 'update'))))
-    r = subprocess.run([sys.executable, str(kit / 'Write-LaptopRomUpdateV1.py'), '--mode', 'update', '--dry-run'], capture_output=True, text=True)
+    pinned = {t: sha(kit / t) for t in [x for x in os.listdir(kit) if x.endswith('.py')] + [shared[2]]}
+
+    def write_pins(files):
+        (kit / 'update/rom-update-tools.json').write_text(json.dumps({'files': files}))
+        (kit / 'update/SHA256SUMS').write_text(''.join(f'{sha(kit / "update" / f)}  {f}\n' for f in sorted(os.listdir(kit / 'update'))
+                                                       if f != 'SHA256SUMS'))
+
+    def dry():
+        return subprocess.run([sys.executable, str(kit / 'Write-LaptopRomUpdateV1.py'), '--mode', 'update', '--dry-run'],
+                              capture_output=True, text=True, env={k: v for k, v in os.environ.items() if not k.startswith('A6L_ROM_')})
+
+    # 11 Dec: a kit that does not pin the identity module, the model checks or the model table is refused
+    for name in shared:
+        write_pins({t: d for t, d in pinned.items() if t != name})
+        r = dry()
+        assert r.returncode == 1 and 'does not pin ' + name in r.stdout, (name, r.stdout, r.stderr)
+    write_pins(pinned)
+    r = dry()
     out = json.loads(r.stdout)
     assert r.returncode == 0 and out['passed'] and [p[0] for p in out['plan']] == ['boot', 'dtbo', 'vendor', 'system'], (r.stdout, r.stderr)
+    assert out['model_table']['partitions'] == 59 and out['model_table']['model'] == 'HLTE730T', out['model_table']
+    # a changed model table file -> refused (it is pinned like a tool)
+    keep = (kit / shared[2]).read_bytes()
+    (kit / shared[2]).write_bytes(keep.replace(b'"sectors": 131072', b'"sectors": 131073', 1))
+    assert (kit / shared[2]).read_bytes() != keep
+    r = dry()
+    assert r.returncode == 1 and 'tool differs' in r.stdout and shared[2] in r.stdout, r.stdout
+    (kit / shared[2]).write_bytes(keep)
     # tampered tool -> refused
     with open(kit / 'RomUpdateLayoutV1.py', 'a') as f:
         f.write('\n# tamper\n')
@@ -715,6 +798,447 @@ def t_image_replacement_after_validation():
     assert snap(disk) == before
 
 
+# ---- 11 Dec 2026: identity (work plan steps 1-2) and model table (step 3) -----------------------------------------------
+SERIAL_PATH = '/sys/class/block/mmcblk1/device/serial'
+
+
+def load_tool(name, tag):
+    spec = importlib.util.spec_from_file_location(tag, TOOLS / name); m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def adb_log(root):
+    return (root / 'adb.log').read_text().splitlines() if (root / 'adb.log').exists() else []
+
+
+def recovery_untouched(root, before, dev=None, nodes=False):
+    """'refused' = zero writes over adb: no chunk pushed, no dd to a block node, the backing files identical; and,
+    unless nodes=True, not even the block nodes were made."""
+    log = adb_log(root)
+    assert not [l for l in log if l.startswith('push ') or 'of=/dev/block' in l], log
+    assert before is None or fake_snap(root) == before, 'the phone changed'
+    assert dev is None or F.writes(dev) == 0, dev.log
+    assert nodes or not (root / 'dev/block/a6lupd').exists(), 'block nodes were made before the phone was identified'
+
+
+def must_stop(fn, *expect):
+    try:
+        fn()
+    except E.StopRun as e:
+        assert all(x in str(e) for x in expect), (expect, str(e))
+        return str(e)
+    raise AssertionError('accepted; expected a refusal with %s' % (expect,))
+
+
+def no_write(dev, disk, before):
+    """'refused' = zero writes on the file device: nothing programmed, no byte written, no power command, same disk."""
+    assert F.writes(dev) == 0 and getattr(dev, 'written_bytes', 0) == 0, dev.log
+    assert not [x for x in dev.log if x[0] == 'power'], dev.log
+    assert snap(disk) == before, 'the disk changed'
+
+
+def other(disk, serial=F.SERIAL_B):
+    return E.FileDevice(disk, identity=F.identity(serial))
+
+
+def t_adb_identity():
+    """Good case: one device, the eMMC serial is read AFTER the driver is loaded and BEFORE any node is made; what was
+    read is in the report (path, shape, masked value) and the record is in the update's report and manifest."""
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_id')
+    root, adb = fake_recovery(installed_disk('adbid'))
+    rep = {}
+    dev = WU.adb_recovery_device(rep, lambda: None, F.SERIAL_A, adb=str(adb))
+    want = {'version': 1, 'source': 'recovery-sysfs', 'emmc_serial': F.SERIAL_A, 'recovery_image': 'v74'}
+    assert dev.identity == want and rep['identity'] == want and rep['adb_disk'] == 'mmcblk1', rep
+    assert rep['identity_probe'] == {'path': SERIAL_PATH, 'present': True, 'length': 10, 'shape': '0xhhhhhhhh',
+                                     'masked': '0x..01'}, rep['identity_probe']
+    assert rep['adb_devices'] == [['HLTE730T-PROBE', 'recovery']], rep['adb_devices']
+    log = adb_log(root)
+    at = lambda text: next(i for i, l in enumerate(log) if text in l)
+    assert log[0] == 'devices' and at('insmod /sdhci-msm.ko') < at(SERIAL_PATH) < at('mknod'), log
+    for same in (F.SERIAL_A.upper(), '0x' + F.SERIAL_A, '0X' + F.SERIAL_A.upper()):      # as the bootloader / as sysfs writes it
+        I.require_expected(dev.identity['emmc_serial'], same, 'test')
+    c = cap('adbid-upd')
+    r = upd(dev, c, backup_policy='hash-only')
+    assert r['readback_verified'] and r['invariants_unchanged'] and r['identity'] == want and F.writes(dev) > 0, r
+    assert r['gpt_verified'] and r['gpt_model']['matches_model'], r
+    assert json.loads((c / 'backup-manifest.json').read_text())['identity'] == want
+
+
+def t_adb_wrong_phone_refused():
+    """A keep-data update did not check which phone was in the recovery (its adb serial is the same on every phone)."""
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_wrong')
+    root, adb = fake_recovery(installed_disk('adbwrong'), serial=F.SERIAL_B, loaded=True)
+    before = fake_snap(root); rep = {}
+    msg = must_stop(lambda: WU.adb_recovery_device(rep, lambda: None, F.SERIAL_A, adb=str(adb)), 'not the expected phone')
+    assert F.SERIAL_A not in msg and F.SERIAL_B not in msg, 'serials are masked in messages: ' + msg
+    assert 'identity' not in rep and rep['identity_probe']['present'] and rep['identity_probe']['masked'] == '0x..02', rep
+    recovery_untouched(root, before, nodes=True)
+    # the engine refuses a device object that carries no record (a transport whose identification was skipped)
+    dev = A.AdbRecoveryDevice('HLTE730T-PROBE', adb=str(adb))
+    must_stop(lambda: upd(dev, cap('adbwrong-noid'), backup_policy='hash-only'), 'identity of the connected phone', 'nothing read')
+    recovery_untouched(root, before, dev, nodes=True)
+    for bad in ({}, {'version': 1, 'source': 'recovery-sysfs'}, {'version': 1, 'source': 'recovery-sysfs', 'emmc_serial': ''}):
+        dev.identity = bad
+        must_stop(lambda: upd(dev, cap('adbwrong-bad-%d' % len(os.listdir(work))), backup_policy='hash-only'), 'nothing read')
+        must_stop(lambda: UE.run_rollback(dev, cap('adbwrong-rb-%d' % len(os.listdir(work))), work, KIT, {}, lambda: None), 'nothing read')
+    recovery_untouched(root, before, dev, nodes=True)
+
+
+def t_adb_serial_unreadable_refused():
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_noserial')
+    cases = [('none', dict(serial=None), 'has no readable ' + SERIAL_PATH),
+             ('empty', dict(serial_file=''), 'the serial is empty'),
+             ('zero', dict(serial_file='0x00000000\n'), 'placeholder'),
+             ('ones', dict(serial_file='0xffffffff\n'), 'placeholder'),
+             ('text', dict(serial_file='serialnumber\n'), 'not a 32-bit hexadecimal eMMC serial'),
+             ('long', dict(serial_file='0x1234567890\n'), 'not a 32-bit hexadecimal eMMC serial')]
+    for name, how, expect in cases:
+        root, adb = fake_recovery(installed_disk('adbser-' + name), loaded=True, **how)
+        before = fake_snap(root); rep = {}
+        try:
+            WU.adb_recovery_device(rep, lambda: None, F.SERIAL_A, adb=str(adb)); raise AssertionError('accepted: ' + name)
+        except A.AdbStop as e:
+            assert 'phone identity' in str(e) and expect in str(e), (name, str(e))
+            if name == 'none':
+                assert 'manfid' in str(e) and 'name' in str(e), 'the message says what the directory holds: %s' % e
+        probe = rep['identity_probe']
+        assert probe['path'] == SERIAL_PATH and probe['present'] is (name != 'none'), probe
+        assert 'identity' not in rep and 'adb_disk' not in rep, rep
+        recovery_untouched(root, before)                       # not even the block nodes
+
+
+def t_adb_no_emmc_refused():
+    """This recovery's kernel has no eMMC until /sdhci-msm.ko has found the card: a clear refusal, not a crash."""
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_noemmc')
+    root, adb = fake_recovery(work / 'noemmc.img', emmc=False)
+    rep = {}
+    try:
+        WU.adb_recovery_device(rep, lambda: None, F.SERIAL_A, adb=str(adb)); raise AssertionError('accepted without an eMMC')
+    except A.AdbStop as e:
+        assert 'no eMMC in the diagnostic recovery' in str(e) and '/sdhci-msm.ko' in str(e) and 'ram0' in str(e), e
+    assert 'sdhci_msm' in (root / 'proc/modules').read_text(), 'the driver load was not attempted before giving up'
+    assert rep['identity_probe'] is None and 'identity' not in rep, rep
+    recovery_untouched(root, None)
+    for disk in (None, '', 'ram0', 'sda', 'mmcblk1p3'):       # the serial read itself refuses anything but an eMMC disk
+        try:
+            I.recovery_emmc_serial(lambda cmd: 'A6L_EMMC_SERIAL|0x%s|\n' % F.SERIAL_A, disk); raise AssertionError(disk)
+        except I.IdentityStop as e:
+            assert 'no eMMC disk' in str(e), e
+
+
+def t_adb_device_list_refused():
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_list')
+    root, adb = fake_recovery(installed_disk('adblist'), loaded=True)
+    before = fake_snap(root)
+
+    def refused(env, *expect, serial=F.SERIAL_A):
+        (root / 'adb.log').unlink(missing_ok=True)
+        os.environ.update(env)
+        try:
+            msg = must_stop(lambda: WU.adb_recovery_device({}, lambda: None, serial, adb=str(adb)), *expect)
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+        assert all(l == 'devices' for l in adb_log(root)), 'a device was addressed: %s' % adb_log(root)
+        recovery_untouched(root, before)
+        return msg
+
+    refused({'FAKE_SERIAL': ''}, 'EMPTY serial')
+    msg = refused({'FAKE_DEVICES': 'HLTE730T-PROBE\trecovery;A6LTEST0001\tdevice'}, 'exactly one phone must be attached, found 2')
+    assert 'A6LTEST0001' not in msg and 'A6..01' in msg, msg
+    refused({'FAKE_DEVICES': 'HLTE730T-PROBE\trecovery;HLTE730T-PROBE\trecovery'}, 'found 2')
+    refused({'FAKE_DEVICES': 'HLTE730T-PROBE\trecovery;\tdevice'}, 'EMPTY serial')
+    refused({'FAKE_DEVICES': ''}, 'found 0')
+    for row in ('A6LTEST0001\tdevice', 'A6LTEST0001\trecovery', 'HLTE730T-PROBE\tunauthorized', 'HLTE730T-PROBE\toffline'):
+        refused({'FAKE_DEVICES': row}, 'not the expected one in the expected mode')
+    for missing in (None, '', '   '):
+        refused({}, 'needs --expect-serial', serial=missing)
+        assert adb_log(root) == [], 'adb was started without an expected serial'
+    for placeholder in ('00000000', 'unknown', 'HLTE730T-PROBE'):      # an expected serial that names no phone
+        (root / 'adb.log').unlink(missing_ok=True)
+        try:
+            WU.adb_recovery_device({}, lambda: None, placeholder, adb=str(adb)); raise AssertionError(placeholder)
+        except E.StopRun as e:
+            assert 'placeholder' in str(e) or 'hexadecimal' in str(e), e
+        recovery_untouched(root, before, nodes=True)
+    # the same parser, on what adb prints when its server starts, and on no list at all
+    rows = I.parse_adb_devices('* daemon not running; starting now at tcp:5037\n* daemon started successfully\n'
+                               'List of devices attached\nA6LTEST0001\tdevice\n\n')
+    assert rows == [('A6LTEST0001', 'device')], rows
+    for text in ('', 'error: cannot connect to daemon\n'):
+        try:
+            I.parse_adb_devices(text); raise AssertionError('no device list accepted')
+        except I.IdentityStop:
+            pass
+    # one phone in every mode: an EDL or fastboot device counts like an adb row
+    rec = [('adb', 'HLTE730T-PROBE', 'recovery')]
+    assert I.require_one_phone([('HLTE730T-PROBE', 'recovery')], rec) == rec[0]
+    assert I.require_one_phone([], [('edl', '3-2', '')], edl=['3-2']) == ('edl', '3-2', '')
+    for k in (dict(edl=['3-2']), dict(fastboot=['3-1']), dict(edl=['3-2'], fastboot=['3-1'])):
+        try:
+            I.require_one_phone([('HLTE730T-PROBE', 'recovery')], rec, **k); raise AssertionError(k)
+        except I.IdentityStop as e:
+            assert 'exactly one phone' in str(e), e
+    for k in (dict(edl=['3-2', '3-4']), dict(edl=['3-4']), dict(fastboot=['3-2'])):
+        try:
+            I.require_one_phone([], [('edl', '3-2', '')], **k); raise AssertionError(k)
+        except I.IdentityStop:
+            pass
+    # worker command line: the option for old captures is refused where no earlier capture is used
+    r = subprocess.run([sys.executable, str(TOOLS / 'Write-LaptopRomUpdateV1.py'), '--mode', 'update',
+                        '--legacy-capture-serial', F.SERIAL_A], capture_output=True, text=True)
+    assert r.returncode == 2 and 'rollback or a resume' in r.stderr, r.stderr
+
+
+def t_coordinator_worker_argv():
+    """The coordinator hands the worker the serial the phone in the recovery must have, in every adb-recovery mode."""
+    RU = load_tool('Run-LaptopRomUpdate-v1.py', 'ru_argv')
+
+    def ns(**k):
+        base = dict(mode='update', transport='adb-recovery', backup_policy='hash-only', wipe_data=False, resume_rollback=None,
+                    resume_update=None, legacy_capture_serial=None, update_capture=None, userdata_full=False, reflash=False)
+        base.update(k)
+        return argparse.Namespace(**base)
+
+    out = Path('capture-x/edl')
+    for a in (ns(), ns(wipe_data=True), ns(mode='backup-only', backup_policy=None), ns(reflash=True),
+              ns(mode='rollback', backup_policy=None, update_capture=Path('u/edl'))):
+        argv = RU.worker_argv(a, out)
+        assert argv[argv.index('--expect-serial') + 1] == RU.LINEAGE_SERIAL
+        assert argv[2:4] == ['--mode', a.mode] and argv[1].endswith('Write-LaptopRomUpdateV1.py')   # per-round scripts look for this
+    # the constant is a serial the recovery check can compare (8 hexadecimal digits, no placeholder)
+    assert I.emmc_serial(RU.LINEAGE_SERIAL, 'constant') == RU.LINEAGE_SERIAL.lower(), 'constant is not a comparable serial'
+    assert '--expect-serial' not in RU.worker_argv(ns(transport='edl'), out)
+    assert '--expect-serial' not in RU.worker_argv(ns(), dry=True)
+    argv = RU.worker_argv(ns(mode='rollback', legacy_capture_serial=F.SERIAL_A, update_capture=Path('u/edl')), out)
+    assert argv[argv.index('--legacy-capture-serial') + 1] == F.SERIAL_A
+    assert '--legacy-capture-serial' not in RU.worker_argv(ns(), out)
+
+
+def t_rollback_other_phone_refused():
+    disk, c, before = t_update_keeps_data()
+    mid = snap(disk)
+    mine = E.FileDevice(disk).identity
+    assert json.loads((c / 'backup-manifest.json').read_text())['identity'] == mine
+    assert json.loads((c / 'report.json').read_text())['identity'] == mine
+    dev = other(disk); r = {}
+    msg = must_stop(lambda: UE.run_rollback(dev, cap('rb-other'), c, KIT, r, lambda: None),
+                    'the update snapshot belongs to ANOTHER phone', 'nothing is written')
+    assert F.SERIAL_B not in msg and mine['emmc_serial'] not in msg, 'serials are masked in messages: ' + msg
+    assert dev.log == [] and r['identity']['emmc_serial'] == F.SERIAL_B, (dev.log, r)
+    no_write(dev, disk, mid)
+    dev = other(disk)        # the option for old captures does not overrule a record that names another phone
+    must_stop(lambda: UE.run_rollback(dev, cap('rb-other-legacy'), c, KIT, {}, lambda: None, legacy_serial=F.SERIAL_B),
+              'ANOTHER phone')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    # the phone on another connection (EDL shows the chip serial, the capture holds the eMMC serial): they share no
+    # serial, so the rollback needs the explicit option naming the CONNECTED phone's serial
+    edl = I.edl_identity({'serial': '0xabc12345', 'hwid': '0x0', 'pkhash': 'ab' * 32})
+    dev = E.FileDevice(disk, identity=edl)
+    must_stop(lambda: UE.run_rollback(dev, cap('rb-edl'), c, KIT, {}, lambda: None), 'share no serial', '--legacy-capture-serial')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    for wrong in (mine['emmc_serial'], F.SERIAL_B, '0xabc12346', ''):
+        dev = E.FileDevice(disk, identity=edl)
+        must_stop(lambda: UE.run_rollback(dev, cap('rb-edl-%d' % len(os.listdir(work))), c, KIT, {}, lambda: None,
+                                          legacy_serial=wrong), '--legacy-capture-serial')
+        assert dev.log == []
+        no_write(dev, disk, mid)
+    assert 'accepted by --legacy-capture-serial' in I.check_capture(mine, edl, 'snapshot', legacy_serial='0xABC12345')
+    rp = c / 'report.json'; keep = rp.read_text()       # report and manifest of one capture must name the same phone
+    rp.write_text(json.dumps(dict(json.loads(keep), identity=F.identity(F.SERIAL_C))))
+    dev = E.FileDevice(disk)
+    must_stop(lambda: UE.run_rollback(dev, cap('rb-mixed'), c, KIT, {}, lambda: None), 'do not name the same phone')
+    no_write(dev, disk, mid)
+    rp.write_text(keep)
+    r = {}; UE.run_rollback(E.FileDevice(disk), cap('rb-own'), c, KIT, r, lambda: None)      # the phone's own snapshot
+    assert r['readback_verified'] and r['snapshot_identity'].startswith('same phone'), r
+    assert all(snap(disk)[n] == before[n] for n in U.UPDATE_WRITABLE)
+
+
+class PartialVendorWrite(E.FileDevice):
+    def program(self, start, sectors, stream):
+        if start == L.PARTITIONS['vendor'][0]:
+            first = next(iter(stream))[:L.SECTOR]
+            super().program(start, 1, iter([first]))
+            raise E.StopRun('injected partial update write')
+        return super().program(start, sectors, stream)
+
+
+def t_resume_other_phone_refused():
+    """An interrupted hash-only update of phone A is not resumed on phone B; a capture without a record needs the option."""
+    disk = installed_disk('resume-other'); interrupted = cap('resume-other-interrupted'); report = {}
+    must_stop(lambda: UE.run_update(PartialVendorWrite(disk), interrupted, NEW, PREV, PREV_C, NEW_C, KIT, report, lambda: None,
+                                    backup_policy='hash-only'), 'injected')
+    (interrupted / 'report.json').write_text(json.dumps(report))
+    mid = snap(disk)
+    dev = other(disk)
+    must_stop(lambda: upd(dev, cap('resume-other-b'), backup_policy='hash-only', resume_update=interrupted),
+              'the interrupted update capture belongs to ANOTHER phone')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    legacy = dict(report); legacy.pop('identity')
+    (interrupted / 'report.json').write_text(json.dumps(legacy))
+    dev = E.FileDevice(disk)
+    must_stop(lambda: upd(dev, cap('resume-legacy-none'), backup_policy='hash-only', resume_update=interrupted),
+              'the interrupted update capture has no identity record', 'older than 11 Dec 2026', '--legacy-capture-serial')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    for wrong in (F.SERIAL_C, '', 'unknown'):
+        dev = E.FileDevice(disk)
+        must_stop(lambda: upd(dev, cap('resume-legacy-wrong-%d' % len(os.listdir(work))), backup_policy='hash-only',
+                              resume_update=interrupted, legacy_serial=wrong), '--legacy-capture-serial')
+        assert dev.log == []
+        no_write(dev, disk, mid)
+    dev = E.FileDevice(disk)
+    r = upd(dev, cap('resume-legacy-ok'), backup_policy='hash-only', resume_update=interrupted,
+            legacy_serial=dev.identity['emmc_serial'])
+    assert r['readback_verified'] and r['predecessor']['vendor'] == 'interrupted-write', r
+    assert 'accepted by --legacy-capture-serial' in r['resume_identity'], r['resume_identity']
+
+
+def t_resume_rollback_other_phone_refused():
+    disk, source, before = t_update_keeps_data()
+    interrupted = cap('rbo-interrupted'); report = {}
+
+    class InterruptedDevice(E.FileDevice):
+        def program(self, start, sectors, stream):
+            first = next(iter(stream))[:L.SECTOR]
+            super().program(start, 1, iter([first]))
+            raise E.StopRun('injected partial rollback write')
+
+    must_stop(lambda: UE.run_rollback(InterruptedDevice(disk), interrupted, source, KIT, report, lambda: None), 'injected')
+    mid = snap(disk)
+    # the interrupted rollback's own record names another phone than the one connected now
+    (interrupted / 'report.json').write_text(json.dumps(dict(report, identity=F.identity(F.SERIAL_C))))
+    dev = E.FileDevice(disk)
+    must_stop(lambda: UE.run_rollback(dev, cap('rbo-mixed'), source, KIT, {}, lambda: None, resume_rollback=interrupted),
+              'the interrupted rollback capture belongs to ANOTHER phone')
+    no_write(dev, disk, mid)
+    (interrupted / 'report.json').write_text(json.dumps(report))
+    dev = other(disk)                                   # phone B with phone A's captures
+    must_stop(lambda: UE.run_rollback(dev, cap('rbo-b'), source, KIT, {}, lambda: None, resume_rollback=interrupted),
+              'ANOTHER phone')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    r = {}; UE.run_rollback(E.FileDevice(disk), cap('rbo-resumed'), source, KIT, r, lambda: None, resume_rollback=interrupted)
+    assert r['readback_verified'] and r['resume_identity'].startswith('same phone') and snap(disk) == before, r
+
+
+def t_legacy_update_capture_needs_option():
+    """An update capture made before 11 Dec 2026 has no identity record: rollback refused, the message names the option."""
+    disk, c, before = t_update_keeps_data()
+    mid = snap(disk)
+    for f in ('backup-manifest.json', 'report.json'):
+        d = json.loads((c / f).read_text()); d.pop('identity'); (c / f).write_text(json.dumps(d))
+    dev = E.FileDevice(disk)
+    must_stop(lambda: UE.run_rollback(dev, cap('rb-legacy-none'), c, KIT, {}, lambda: None),
+              'the update snapshot has no identity record', 'older than 11 Dec 2026', '--legacy-capture-serial')
+    assert dev.log == []
+    no_write(dev, disk, mid)
+    for wrong in (F.SERIAL_C, '', 'unknown', 'HLTE730T-PROBE', '0x00000000'):
+        dev = E.FileDevice(disk)
+        must_stop(lambda: UE.run_rollback(dev, cap('rb-legacy-wrong-%d' % len(os.listdir(work))), c, KIT, {}, lambda: None,
+                                          legacy_serial=wrong), '--legacy-capture-serial')
+        assert dev.log == []
+        no_write(dev, disk, mid)
+    dev = E.FileDevice(disk); r = {}
+    UE.run_rollback(dev, cap('rb-legacy-ok'), c, KIT, r, lambda: None, legacy_serial='0x' + dev.identity['emmc_serial'].upper())
+    assert r['readback_verified'] and 'accepted by --legacy-capture-serial' in r['snapshot_identity'], r
+    assert all(snap(disk)[n] == before[n] for n in U.UPDATE_WRITABLE)
+
+
+def t_update_table_not_the_model_refused():
+    """Step 3 through the update engine: the kit's expected bytes EQUAL the phone's and the 15 partitions the tools use
+    are in place, yet the table is not the model's -> refused after reading the two table regions, nothing else."""
+    def refused(name, expect, **k):
+        k.setdefault('disk_sectors', TOTAL); k.setdefault('layout', TABLE)
+        ph = F.make_phone(work / ('tbl-%s.img' % name), **k)
+        sha = hashlib.sha256(Path(ph['path']).read_bytes()).hexdigest()
+        dev = E.FileDevice(ph['path'], identity=ph['identity']); r = {}
+        must_stop(lambda: UE.run_update(dev, cap('tbl-' + name), NEW, PREV, PREV_C, NEW_C, ph['kit'], r, lambda: None,
+                                        backup_policy='hash-only'), 'partition table check', expect)
+        assert [x[0] for x in dev.log] == ['read', 'read'], dev.log
+        assert F.writes(dev) == 0 and hashlib.sha256(Path(ph['path']).read_bytes()).hexdigest() == sha
+
+    refused('moved', 'moved or resized: cache', layout=[(n, s + (8 if n == 'cache' else 0), c) for n, s, c in TABLE])
+    refused('extra', 'extra: oem', layout=TABLE + [('oem', EXTRA[0][1] + 80, 64)])
+    refused('missing', 'missing: grow', layout=TABLE[:-1])
+    refused('nobackup', 'no partition table header in the backup copy', backup=False)
+    big = TOTAL + 4096
+    ph = F.make_phone(work / 'tbl-bigger.img', disk_sectors=big, layout=TABLE[:-1] + [('grow', big - 44, 10)])
+    with open(ph['path'], 'rb') as f:
+        f.seek(L.GPT_TAIL[0] * 512); tail_as_read = f.read(L.GPT_TAIL[1] * 512)
+    dev = E.FileDevice(ph['path'], identity=ph['identity'])
+    must_stop(lambda: UE.run_update(dev, cap('tbl-bigger'), NEW, PREV, PREV_C, NEW_C, dict(ph['kit'], tail=tail_as_read), {},
+                                    lambda: None, backup_policy='hash-only'), 'partition table check', 'another disk size')
+    assert F.writes(dev) == 0
+    # another unit of the model (other identifiers) passes the table checks with a kit made from itself; with the first
+    # phone's kit the byte comparison still refuses it (in addition, never instead)
+    ph = F.make_phone(work / 'tbl-unit-b.img', serial=F.SERIAL_B, guid_seed=3, disk_sectors=TOTAL, layout=TABLE)
+    dev = E.FileDevice(ph['path'], identity=ph['identity']); r = {}
+    msg = must_stop(lambda: UE.run_update(dev, cap('tbl-unit-b'), NEW, PREV, PREV_C, NEW_C, ph['kit'], r, lambda: None,
+                                          backup_policy='hash-only'))
+    assert 'partition table check' not in msg and r['gpt_verified'] and r['gpt_model']['matches_model'], (msg, r)
+    assert F.writes(dev) == 0
+    dev = E.FileDevice(ph['path'], identity=ph['identity'])
+    must_stop(lambda: UE.run_update(dev, cap('tbl-unit-b-kit-a'), NEW, PREV, PREV_C, NEW_C, KIT, {}, lambda: None,
+                                    backup_policy='hash-only'), 'GPT differs')
+    assert F.writes(dev) == 0
+
+
+def t_adb_wipe_data_update_identified():
+    """A wipe-data update over the diagnostic recovery (the next kind of run on the test phone): the phone is identified
+    first, the record is in the report and the manifest, and only the two heads are zeroed besides the four images."""
+    WU = load_tool('Write-LaptopRomUpdateV1.py', 'wu_wipe')
+    disk = installed_disk('adbwipe')          # the fake recovery works on copies: this file keeps the state before the run
+    root, adb = fake_recovery(disk, loaded=True)
+    before = fake_snap(root); rep = {}
+    dev = WU.adb_recovery_device(rep, lambda: None, F.SERIAL_A, wipe_data=True, adb=str(adb))
+    new_c = dict(NEW_C, platform_cert_sha256='ab12' * 16, build_type='user', build_tags='release-keys',
+                 data_formattable=True, metadata_formattable=True)
+    c = cap('adbwipe-upd')
+    r = upd(dev, c, new_compat=new_c, backup_policy='hash-only', wipe_data=True)
+    assert r['readback_verified'] and r['wipe_zero_verified'] and r['invariants_unchanged'] and r['power'] == 'off', r
+    assert r['identity'] == rep['identity'] and r['identity']['emmc_serial'] == F.SERIAL_A, r['identity']
+    m = json.loads((c / 'backup-manifest.json').read_text())
+    assert m['identity'] == rep['identity'] and m['wipe_data'] is True, m
+    after = fake_snap(root)
+    for name, sectors in (('metadata', L.METADATA_HEAD_ZERO), ('userdata', L.USERDATA_HEAD_ZERO)):
+        data = (root / f'backing/179_{NAMES.index(name) + 1}').read_bytes()
+        assert data[:sectors * 512] == bytes(sectors * 512) and after[name] != before[name], name + ' head not zeroed'
+        with open(disk, 'rb') as f:                                       # the rest of the partition is untouched
+            f.seek(parts[name][0] * 512 + sectors * 512)
+            assert data[sectors * 512:] == f.read((parts[name][1] - sectors) * 512), name + ' changed beyond its head'
+    for n in NAMES:
+        if n not in U.UPDATE_WRITABLE and n not in ('metadata', 'userdata'):
+            assert after[n] == before[n], 'wipe-data update changed ' + n
+    # the same run with another phone in the recovery never starts
+    root2, adb2 = fake_recovery(installed_disk('adbwipe-b'), serial=F.SERIAL_B, loaded=True)
+    before2 = fake_snap(root2)
+    must_stop(lambda: WU.adb_recovery_device({}, lambda: None, F.SERIAL_A, wipe_data=True, adb=str(adb2)), 'not the expected phone')
+    recovery_untouched(root2, before2, nodes=True)
+
+
+def t_old_kit_base():
+    """The per-round kits keep the RomFlashLayoutV1/RomFlashEngineV1 of their template kit (copied from kit to kit since
+    2 Oct 2026, not taken from the repository): everything above must hold with THAT engine under the update tools."""
+    base = Path(__file__).resolve().parent / 'fixtures' / 'kit-base-20261002'
+    pinned = {'RomFlashEngineV1.py': '487a429e06128c3ba3084fbd311e20632493c2704f08965cd7c1d955d0b27184',
+              'RomFlashLayoutV1.py': 'ff884880bbf5d0023ea6306fba7a4f76c81c79926e3c06a7f66ad83f5cfa0ea2'}
+    for name, digest in pinned.items():      # the hashes the kits staged up to 11 Dec 2026 pin for these two files
+        assert hashlib.sha256((base / name).read_bytes().replace(b'\r\n', b'\n')).hexdigest() == digest, 'fixture changed: ' + name
+    r = subprocess.run([sys.executable, str(Path(__file__).resolve())], capture_output=True, text=True, timeout=1800,
+                       env=dict(os.environ, A6L_ROM_BASE=str(base)))
+    lines = r.stdout.splitlines() or ['']
+    assert r.returncode == 0 and lines[-1].startswith('ROM_UPDATE_TESTS PASS '), (lines[-1][:1500], r.stderr[-800:])
+    child = json.loads(lines[-1].split(' ', 2)[2])
+    assert set(child) == set(results) and all(v == 'pass' for v in child.values()), sorted(set(child) ^ set(results))
+
+
 check('hash_only_update_keeps_data_without_snapshots', t_hash_only_update)
 check('hash_only_unknown_image_refused', t_hash_only_unknown_refused)
 check('update_keeps_data_and_protected_regions', lambda: t_update_keeps_data() and None)
@@ -736,6 +1260,19 @@ check('adb_read_deadline', t_adb_read_deadline)
 check('hash_only_update_resumes_partial_write', t_resume_hash_only_update)
 check('image_replacement_after_validation_refused', t_image_replacement_after_validation)
 check('worker_dry_run', t_worker_dry_run)
+check('adb_identity_read_after_driver_and_reported', t_adb_identity)
+check('adb_wrong_phone_in_recovery_refused_no_write', t_adb_wrong_phone_refused)
+check('adb_serial_missing_or_placeholder_refused_no_write', t_adb_serial_unreadable_refused)
+check('adb_no_emmc_refused_no_write', t_adb_no_emmc_refused)
+check('adb_empty_serial_or_two_devices_refused_no_write', t_adb_device_list_refused)
+check('coordinator_passes_expected_serial', t_coordinator_worker_argv)
+check('rollback_of_another_phones_snapshot_refused_no_write', t_rollback_other_phone_refused)
+check('resume_update_on_another_phone_refused_no_write', t_resume_other_phone_refused)
+check('resume_rollback_on_another_phone_refused_no_write', t_resume_rollback_other_phone_refused)
+check('legacy_update_capture_needs_explicit_option', t_legacy_update_capture_needs_option)
+check('update_table_not_the_model_refused_no_write', t_update_table_not_the_model_refused)
+check('adb_wipe_data_update_identified', t_adb_wipe_data_update_identified)
+check('old_kit_base_whole_suite', t_old_kit_base)
 shutil.rmtree(work, ignore_errors=True)
 print('ROM_UPDATE_TESTS', 'PASS' if all(v == 'pass' for v in results.values()) else 'FAIL', json.dumps(results))
 sys.exit(0 if all(v == 'pass' for v in results.values()) else 1)

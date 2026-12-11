@@ -17,6 +17,19 @@ Never written in any mode: userdata, metadata, persist, modemst1/2, fsg, fsc, mi
                        (RomUpdateLayoutV1.wipe_compat) and, after the images are written and read back, zeroes the first
                        MiB of metadata and of userdata (readback = zero hash) so the first boot formats both. update is
                        hash-only. Exception to the line above: exactly those two MiB, nothing else of metadata/userdata.
+Identity (review of 11 Dec 2026, work plan steps 1-3; RomIdentityV1, RomModelLayoutV1):
+  --expect-serial S    adb-recovery, REQUIRED for a real run (the coordinator passes it): exactly one adb device may be
+                       attached, the diagnostic recovery; after the preflight has loaded the eMMC driver the eMMC's own
+                       serial is read from /sys/class/block/<disk>/device/serial and must be S. The path, the value's
+                       shape and its masked form go into report.json ('identity_probe'), the record into 'identity'.
+  --legacy-capture-serial S   rollback / --resume-rollback / --resume-update of a capture that has NO identity record
+                       (made by tools older than 11 Dec 2026): without it such a capture is refused, because nothing
+                       shows whose it is; with it the connected phone must have serial S. A capture WITH a record is
+                       compared with the connected phone and refused when it names another one, option or not. The
+                       option is also what a capture made over the OTHER transport needs (a snapshot taken in the
+                       recovery holds the eMMC serial, EDL shows the chip serial: nothing to compare).
+  Both table copies must also be self-consistent and equal the model table (layouts/hlte730t-125074145280.json, all
+  59 partitions), in addition to the byte comparison with the kit's expected-primary.bin / expected-tail.bin.
 """
 import argparse
 from datetime import datetime, timezone
@@ -34,10 +47,15 @@ import RomFlashLayoutV1 as L
 import RomFlashEngineV1 as E
 import RomUpdateLayoutV1 as U
 import RomUpdateEngineV1 as UE
+import RomIdentityV1 as I
+import RomModelLayoutV1 as M
 
 ROM = HOME / 'images'
 UPD = HOME / 'update'
 ADB_RECOVERY_SERIAL = 'HLTE730T-PROBE'
+# The identity and model-table files are part of the pinned tool set: a kit whose rom-update-tools.json does not list
+# them is refused (they would otherwise be the only unpinned code and data of a run).
+PINNED_WITH_THE_TOOLS = ('RomIdentityV1.py', 'RomModelLayoutV1.py', 'layouts/' + M.MODEL_FILE.name)
 
 
 def load_worker():
@@ -103,6 +121,10 @@ def load_kit(verify_files=True, wipe_data=False):
     wipe_data: the kit must have been staged for it (update/wipe-data.json, pinned in update/SHA256SUMS)."""
     if verify_files:
         tools = json.loads((UPD / 'rom-update-tools.json').read_text())
+        unpinned = [name for name in PINNED_WITH_THE_TOOLS if name not in tools['files']]
+        if unpinned:
+            raise E.StopRun('rom-update-tools.json does not pin %s (stage the kit with the current '
+                            'Prepare-RomUpdateStage.py)' % ', '.join(unpinned))
         for name, digest in tools['files'].items():
             if sha_big(HOME / name) != digest:
                 raise E.StopRun('tool differs from rom-update-tools.json: ' + name)
@@ -156,6 +178,55 @@ def wipe_transport_selftest():
     return True
 
 
+def model_table_selftest():
+    """Offline: the model table file loads, agrees with the layout module, and - when the kit's copy of the expected
+    table regions is beside the kit, as on the laptop - that copy passes the same checks a phone's table must pass.
+    (At a real run the phone's own table is checked; this only shows early that the files belong together.)"""
+    m = M.model()
+    M.check_model_against_layout(m)
+    out = {'model': m['model'], 'partitions': len(m['partitions']), 'file': M.MODEL_FILE.name}
+    kit = HOME.parent / 'a6l-recovery-kit'
+    if (kit / 'expected-primary.bin').is_file() and (kit / 'expected-tail.bin').is_file():
+        M.check_tables((kit / 'expected-primary.bin').read_bytes(), (kit / 'expected-tail.bin').read_bytes())
+        out['kit_expected_tables'] = 'self-consistent, equal to the model table'
+    else:
+        out['kit_expected_tables'] = 'not beside this kit (the phone\'s table is checked at the run)'
+    return out
+
+
+def adb_recovery_device(report, save, expect_serial, wipe_data=False, adb='/usr/bin/adb'):
+    """adb-recovery bring-up; reads only. Exactly one adb device may be attached and it must be the diagnostic recovery
+    (its adb serial is the same on every phone: with two of them `adb -s` could not tell them apart). The preflight
+    loads the eMMC driver, verifies the geometry and reads the eMMC's own serial from sysfs (required); that serial
+    must be expect_serial. -> the device, carrying its identity record. What was read goes into the report even when
+    the bring-up is refused."""
+    import RomUpdateAdbV1 as A
+    try:
+        if not isinstance(expect_serial, str) or not expect_serial.strip():
+            raise I.IdentityStop('adb-recovery needs --expect-serial: without it the phone in the recovery cannot be '
+                                 'compared with anything (its adb serial %s is the same on every phone)' % ADB_RECOVERY_SERIAL)
+        rows = I.adb_devices(adb)
+        report['adb_devices'] = [[I.mask(s) if s != ADB_RECOVERY_SERIAL else s, state] for s, state in rows]
+        save()
+        I.require_one_phone(rows, [('adb', ADB_RECOVERY_SERIAL, 'recovery'), ('adb', ADB_RECOVERY_SERIAL, 'device')],
+                            what='adb-recovery transport')
+    except I.IdentityStop as e:
+        raise E.StopRun(str(e))
+    dev = A.AdbRecoveryDevice(ADB_RECOVERY_SERIAL, adb=adb, wipe_data=wipe_data)
+    try:
+        report['adb_disk'] = dev.preflight()
+    finally:
+        report['identity_probe'] = dev.identity_probe
+        save()
+    try:
+        I.require_expected(dev.identity['emmc_serial'], expect_serial, 'diagnostic recovery')
+    except I.IdentityStop as e:
+        raise E.StopRun(str(e))
+    report['identity'] = dev.identity
+    save()
+    return dev
+
+
 def dry_run(mode, backup_policy=None, wipe_data=False, transport='edl'):
     backup_policy = backup_policy or ('hash-only' if mode == 'update' else 'snapshot')
     result = {'dry_run': True, 'mode': mode, 'backup_policy': backup_policy, 'passed': False}
@@ -168,6 +239,7 @@ def dry_run(mode, backup_policy=None, wipe_data=False, transport='edl'):
             wipe_args_check(mode, transport, backup_policy)
         images, prev_images, prev_compat, new_compat = load_kit(wipe_data=wipe_data)
         UE.load_payloads(images)
+        result['model_table'] = model_table_selftest()
         result['compat_problems'] = U.compat_problems(prev_compat, new_compat)
         if wipe_data:
             result['compat_problems'], result['waived_by_wipe'] = U.wipe_compat(prev_compat, new_compat)
@@ -284,7 +356,11 @@ def edl_device(report, save, extra_reads):
     fh = app.fh.firehose
     if fh.cfg.SECTOR_SIZE_IN_BYTES != 512 or fh.cfg.MemoryName.lower() != 'emmc':
         raise ValueError('Unexpected storage geometry')
-    return W.FirehoseDevice(fh, guard, last, report, save), guard, kit_expected, app
+    dev = W.FirehoseDevice(fh, guard, last, report, save)
+    dev.identity = I.edl_identity(report.get('sahara'))     # chip serial read (and compared) before the programmer was sent
+    report['identity'] = dev.identity
+    save()
+    return dev, guard, kit_expected, app
 
 
 def main():
@@ -302,7 +378,13 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--wipe-data', action='store_true',
                     help='test-keys <-> release-keys switch: zero the first MiB of metadata+userdata (see the docstring)')
+    ap.add_argument('--expect-serial', metavar='SERIAL',
+                    help='adb-recovery: the serial the phone in the recovery must have (required for a real run)')
+    ap.add_argument('--legacy-capture-serial', metavar='SERIAL',
+                    help='use a capture that has no identity record: the connected phone must have this serial')
     args = ap.parse_args()
+    if args.legacy_capture_serial is not None and args.mode != 'rollback' and not args.resume_update:
+        ap.error('--legacy-capture-serial is for a rollback or a resume (the modes that use an earlier capture)')
     if args.resume_rollback and (args.mode != 'rollback' or args.resume_rollback.name != 'edl'
                                 or not args.resume_rollback.resolve().parent.name.startswith('capture-rom-update-rollback-')):
         ap.error('--resume-rollback requires --mode rollback and capture-rom-update-rollback-*/edl')
@@ -369,18 +451,17 @@ def main():
             import RomUpdateAdbV1 as A
             kit = HOME.parent / 'a6l-recovery-kit'
             kit_expected = {'primary': (kit / 'expected-primary.bin').read_bytes(), 'tail': (kit / 'expected-tail.bin').read_bytes()}
-            dev = A.AdbRecoveryDevice(ADB_RECOVERY_SERIAL, wipe_data=args.wipe_data)
-            report['adb_disk'] = dev.preflight()
-            save()
+            dev = adb_recovery_device(report, save, args.expect_serial, wipe_data=args.wipe_data)
         if args.mode == 'rollback':
             if args.update_capture is None or not args.update_capture.resolve().parent.name.startswith('capture-rom-update-update-'):
                 raise ValueError('--update-capture must be capture-rom-update-update-*/edl')
             UE.run_rollback(dev, args.output, args.update_capture, kit_expected, report, save,
-                            resume_rollback=args.resume_rollback)
+                            resume_rollback=args.resume_rollback, legacy_serial=args.legacy_capture_serial)
         else:
             UE.run_update(dev, args.output, images, prev_images, prev_compat, new_compat, kit_expected, report, save,
                           mode=args.mode, userdata_full=args.userdata_full, reflash=args.reflash, backup_policy=policy,
-                          wipe_data=args.wipe_data, resume_update=args.resume_update)
+                          wipe_data=args.wipe_data, resume_update=args.resume_update,
+                          legacy_serial=args.legacy_capture_serial)
     except (Exception, SystemExit) as error:
         report['error'] = repr(error)
         print('rom-update stopped: ' + repr(error), flush=True)

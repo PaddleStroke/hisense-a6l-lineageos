@@ -6,8 +6,11 @@ usage: Prepare-RomUpdateStage.py <new kit dir> <previous kit dir> [--wipe-data]
 Adds (never overwrites: refuses when <new kit>/update exists):
   <kit>/{RomUpdateLayoutV1,RomUpdateEngineV1,RomUpdateAdbV1}.py, Write-LaptopRomUpdateV1.py, Run-LaptopRomUpdate-v1.py,
   Launch-RomUpdateV1.py
+  <kit>/RomIdentityV1.py, RomModelLayoutV1.py, layouts/hlte730t-125074145280.json (11 Dec 2026: phone identity and the
+  model partition table, used by the update tools above; a copy already in the kit is kept when it is byte-identical
+  to this repository's and refused otherwise - a per-round script that copies a template kit must not carry them over)
   <kit>/update/rom-update-compat.json (new build), prev-rom-v1-pins.json + prev-rom-update-compat.json (installed build),
-  rom-update-tools.json (hashes of the 9 tools the update uses), SHA256SUMS
+  rom-update-tools.json (hashes of the 12 files the update uses), SHA256SUMS
 Then runs the worker dry run for backup-only and update. Prints A6L_UPDATE_STAGE_PASS / A6L_UPDATE_STAGE_FAIL.
 stage-rom-v2-kit-laptop.sh copies the whole kit dir (update/ included) and checks every file on the laptop.
 --wipe-data (user-build-20261012/wipe-mode): also writes update/wipe-data.json (pinned in SHA256SUMS; the worker refuses
@@ -20,6 +23,8 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 NEW_TOOLS = ['RomUpdateLayoutV1.py', 'RomUpdateEngineV1.py', 'RomUpdateAdbV1.py', 'Write-LaptopRomUpdateV1.py',
              'Run-LaptopRomUpdate-v1.py', 'Launch-RomUpdateV1.py']
+# Shared with the rom-v1 tools of a kit (the newer RomFlashEngineV1 imports them too): always this repository's version.
+SHARED = ['RomIdentityV1.py', 'RomModelLayoutV1.py', 'layouts/hlte730t-125074145280.json']
 USED_V1 = ['RomFlashLayoutV1.py', 'RomFlashEngineV1.py', 'Write-LaptopRomV1.py']
 
 
@@ -51,16 +56,25 @@ def main():
     c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
     new_c = c.describe(kit / 'images')
     prev_c = c.describe(prev_images)
+    shared = {t: (TOOLS / t).read_bytes().replace(b'\r\n', b'\n') for t in SHARED}
+    for t, data in shared.items():      # checked before anything is written into the kit
+        if (kit / t).exists() and (kit / t).read_bytes() != data:
+            sys.exit('A6L_UPDATE_STAGE_FAIL %s exists and differs from tools/%s (an older copy from a template kit? '
+                     'do not carry it over)' % (kit / t, t))
     for t in NEW_TOOLS:
         dst = kit / t
         if dst.exists():
             sys.exit('A6L_UPDATE_STAGE_FAIL %s exists' % dst)
         dst.write_bytes((TOOLS / t).read_bytes().replace(b'\r\n', b'\n'))
+    for t, data in shared.items():
+        if not (kit / t).exists():
+            (kit / t).parent.mkdir(parents=True, exist_ok=True)
+            (kit / t).write_bytes(data)
     upd.mkdir()
     (upd / 'rom-update-compat.json').write_text(json.dumps(new_c, indent=2) + '\n')
     (upd / 'prev-rom-update-compat.json').write_text(json.dumps(prev_c, indent=2) + '\n')
     shutil.copyfile(prev_images / 'rom-v1-pins.json', upd / 'prev-rom-v1-pins.json')
-    (upd / 'rom-update-tools.json').write_text(json.dumps({'files': {t: sha(kit / t) for t in NEW_TOOLS + USED_V1}}, indent=2) + '\n')
+    (upd / 'rom-update-tools.json').write_text(json.dumps({'files': {t: sha(kit / t) for t in NEW_TOOLS + SHARED + USED_V1}}, indent=2) + '\n')
     if wipe:
         (upd / 'wipe-data.json').write_text(json.dumps({
             'wipe_data': True, 'prev': prev_c['system_fingerprint'], 'new': new_c['system_fingerprint'],

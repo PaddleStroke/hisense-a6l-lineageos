@@ -3,12 +3,17 @@
 From stock Android (Magisk-rooted stock, V74 diagnostic recovery): checks, host pause, adb reboot edl, EDL worker
 (backup everything it writes + ROM-writable regions, write boot/dtbo/vendor/system, zero userdata head, full readback,
 power off), host resume. Does NOT boot the phone: Pierre presses Power afterwards.
+Identity (review of 11 Dec 2026, RomIdentityV1.py): exactly one phone may be attached (adb rows of any state, EDL and
+fastboot devices counted together; an adb row with an empty serial is refused), at the start and again once the phone
+is in EDL. The worker writes the phone's identity record into its report and into the backup manifest.
 """
 from datetime import datetime, timezone
-import fcntl, json, os, pwd, re, socket, subprocess, time
+import fcntl, json, os, pwd, re, socket, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import RomIdentityV1 as I
 CAPTURE = ROOT / 'capture-rom-v1-install'
 SERIAL = '1e529013'
 EXPECTED = {'ro.build.fingerprint': 'Hisense/HLTE730T/HLTE730T:9/PKQ1.190723.001/L1632.6.01.04:user/release-keys',
@@ -52,6 +57,21 @@ def main():
             raise RuntimeError('command failed: ' + ' '.join(argv))
         return e
 
+    def one_phone(allowed, what, settle=0):
+        """Exactly one phone attached (adb rows + EDL + fastboot devices), and it is one of `allowed`. settle: seconds
+        to let the adb list catch up after the phone changed mode (its old row may linger for a moment)."""
+        deadline = time.monotonic() + settle
+        while True:
+            rows = I.parse_adb_devices(run(['/usr/bin/adb', 'devices'], required=False)['stdout'])
+            report['adb_devices_all'] = [list(r) for r in rows]
+            save()
+            try:
+                return I.require_one_phone(rows, allowed, edl=usb('05c6', '9008'), fastboot=usb('18d1', 'd00d'), what=what)
+            except I.IdentityStop:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.5)
+
     coordination_lock = None
     try:
         coordination_lock = os.open(Path.home() / '.a6l-rom-coordinator.lock',
@@ -64,6 +84,7 @@ def main():
         report['free_gb'] = free_gb
         if free_gb < 12:
             raise RuntimeError('need >= 12 GB free for the backup (system 6 GiB + vendor 1.1 GiB + small regions)')
+        one_phone([('adb', I.require_serial(SERIAL, 'expected phone'), 'device')], 'start of the install')
         values = {}
         for prop in EXPECTED:
             r = run(['/usr/bin/adb', '-s', SERIAL, 'shell', 'getprop', prop], required=False, timeout=4)
@@ -90,11 +111,17 @@ def main():
             time.sleep(.25)
         if usb('05c6', '9008') != ['3-2']:
             raise RuntimeError('EDL device did not appear on the established port')
+        one_phone([('edl', '3-2', '')], 'before the EDL worker', settle=5)
         with (CAPTURE / 'worker.log').open('x') as log:
             r = subprocess.run(['/usr/bin/timeout', '--signal=TERM', '--kill-after=5s', str(WORKER_TIMEOUT) + 's', '/usr/bin/python3',
                                 str(ROOT / 'Write-LaptopRomV1.py'), '--mode', 'install', '--output', str(CAPTURE / 'edl')],
                                stdout=log, stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT + 20)
         report['worker_exit'] = r.returncode; save()
+        try:      # the identity record the worker read from the phone, also in this session report
+            report['identity'] = json.loads((CAPTURE / 'edl' / 'report.json').read_text()).get('identity')
+        except (OSError, ValueError):
+            report['identity'] = None
+        save()
         if r.returncode:
             raise RuntimeError('install stopped: keep USB connected, do not retry; inspect capture-rom-v1-install/edl/report.json')
         print('rom-v1 written and read back. Phone powered off. Press Power to boot LineageOS.', flush=True)

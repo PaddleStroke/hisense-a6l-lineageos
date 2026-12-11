@@ -3,6 +3,10 @@
 Checks: every file in rom-v1/SHA256SUMS; image pins; tool pins (rom-v1-tools.json); recovery kit hashes; engine/guard
 self-test against a small in-memory model; edl library import in imported mode with USB disabled.
 usage: python3 Verify-RomV1Stage.py [--restore]   (--restore also verifies capture-rom-v1-install/edl backup files)
+11 Dec 2026 (review, work plan steps 1-3): the kit must hold and pin RomIdentityV1.py, RomModelLayoutV1.py and the model
+partition table (layouts/hlte730t-125074145280.json); the kit's expected table regions must be self-consistent and
+equal that model table; --restore also says whether the backup carries an identity record (without one the restore
+needs --legacy-capture-serial=<chip serial of the connected phone>).
 """
 import hashlib, importlib.util, json, sys
 from pathlib import Path
@@ -26,6 +30,9 @@ def sha_big(p):
 result = {'passed': False}
 try:
     tools = json.loads((root / 'rom-v1-tools.json').read_text())
+    for name in ('RomIdentityV1.py', 'RomModelLayoutV1.py', 'layouts/hlte730t-125074145280.json'):
+        assert (root / name).is_file(), 'kit lacks ' + name + ' (the engine and the worker need it)'
+        assert name in tools['files'], 'rom-v1-tools.json does not pin ' + name
     for name, digest in tools['files'].items():
         assert sha(root / name) == digest, 'tool differs: ' + name
     for line in (rom / 'SHA256SUMS').read_text().splitlines():
@@ -40,8 +47,10 @@ try:
         assert sha(kit / name) == digest, 'kit: ' + name
     sys.path.insert(0, str(root))
     import RomFlashLayoutV1 as L
+    import RomModelLayoutV1 as M
     L.check_layout_against_gpt((kit / 'expected-primary.bin').read_bytes())
     assert (kit / 'expected-tail.bin').stat().st_size == L.GPT_TAIL[1] * 512
+    result['model_table'] = M.check_tables((kit / 'expected-primary.bin').read_bytes(), (kit / 'expected-tail.bin').read_bytes())
     sys.path[:0] = [str(kit / 'deps'), str(kit / 'edl')]
     import usb.core
     def no_usb(*a, **k):
@@ -76,6 +85,13 @@ try:
                 continue
             assert sha_big(b / f'{label}.bin') == digest, 'backup differs: ' + label
         result['backup_verified'] = sorted(m['backups'])
+        import RomIdentityV1 as I
+        if m.get('identity') is None:
+            result['backup_identity'] = ('none (backup made by older tools): the restore is refused unless %s=<chip '
+                                         'serial of the connected phone> is passed' % I.LEGACY_OPTION)
+        else:
+            I.validate(m['identity'], 'identity record of the backup')
+            result['backup_identity'] = 'record present (%s); the restore compares it with the phone' % m['identity']['source']
     result.update(passed=True, images={n: p['sha256'] for n, p in pins['images'].items()})
 except Exception as e:
     result['error'] = repr(e)

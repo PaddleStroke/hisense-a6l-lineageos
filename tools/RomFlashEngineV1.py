@@ -7,6 +7,14 @@ install: GPT/identity checks -> backup (read) every region it writes + the regio
          userdata head zero -> full readback of every written range -> power off.
 restore: backup manifest hash check -> GPT check -> write back boot, dtbo, vendor, system (full partitions) and the
          ROM-writable regions that changed -> zero userdata head + stock FDE footer -> full readback -> reset.
+
+Identity (review of 11 Dec 2026, work plan steps 1-2): every device object carries the identity record its transport
+read from the phone (RomIdentityV1); a device without one is refused. The record goes into the report and into
+backup-manifest.json. restore refuses a backup whose record names another phone; a backup without a record (made by
+older tools) is used only when the caller passes legacy_serial = the connected phone's own serial (the workers' option
+--legacy-capture-serial).
+Partition table (step 3): after the byte-for-byte comparison with the kit's copy and the 15-partition layout check,
+both table copies must be self-consistent and equal to the model table of all 59 partitions (RomModelLayoutV1).
 """
 import hashlib
 import json
@@ -14,8 +22,11 @@ import os
 from pathlib import Path
 
 import RomFlashLayoutV1 as L
+import RomIdentityV1 as I
+import RomModelLayoutV1 as M
 
 CHUNK = 1 << 20
+FILE_DEVICE_SERIAL = 'f11e0001'    # made-up eMMC serial of a virtual eMMC file that was given no identity
 
 
 class StopRun(Exception):
@@ -23,11 +34,17 @@ class StopRun(Exception):
 
 
 class FileDevice:
-    """Offline stand-in for the phone: a (sparse) file with the real eMMC geometry."""
-    def __init__(self, path, fail_program_at=None):
+    """Offline stand-in for the phone: a (sparse) file with the real eMMC geometry.
+    identity: the record a real transport would have read from the phone (default: a made-up serial, the same for
+    every file). writes / written_bytes: how often the file was opened for programming and how many bytes reached
+    it, so that a test can assert a refusal as "zero writes"."""
+    def __init__(self, path, fail_program_at=None, identity=None):
         self.path = Path(path)
         self.log = []
         self.fail_program_at = fail_program_at
+        self.identity = identity if identity is not None else I.record('file-device', emmc=FILE_DEVICE_SERIAL)
+        self.writes = 0
+        self.written_bytes = 0
 
     def read(self, start, sectors, out_path):
         self.log.append(('read', start, sectors))
@@ -46,12 +63,14 @@ class FileDevice:
         if self.fail_program_at is not None and len([x for x in self.log if x[0] == 'program']) == self.fail_program_at:
             raise StopRun('injected transfer failure')
         with open(self.path, 'r+b') as dst:
+            self.writes += 1
             dst.seek(start * L.SECTOR)
             left = sectors * L.SECTOR
             for b in stream:
                 if len(b) > left:
                     raise StopRun('payload longer than the programmed range')
                 dst.write(b)
+                self.written_bytes += len(b)
                 left -= len(b)
             if left:
                 raise StopRun('payload shorter than the programmed range')
@@ -148,14 +167,41 @@ def checked_plan(writes):
         raise StopRun(str(e))
 
 
+def device_identity(dev):
+    """The identity record of the connected phone, or StopRun: no run starts on a phone that nobody identified."""
+    try:
+        return I.device_identity(dev)
+    except I.IdentityStop as e:
+        raise StopRun('%s (nothing read, nothing written)' % e)
+
+
+def check_capture_identity(found, identity, what, legacy_serial=None):
+    """A capture may only go back to the phone it came from (RomIdentityV1.check_capture). StopRun otherwise."""
+    try:
+        return I.check_capture(found, identity, what, legacy_serial)
+    except I.IdentityStop as e:
+        raise StopRun(str(e))
+
+
+def check_model_table(primary, tail, report):
+    """Work plan step 3, IN ADDITION to the byte comparison: both table copies self-consistent and equal to the model
+    table of all partitions (RomModelLayoutV1.check_tables)."""
+    try:
+        report['gpt_model'] = M.check_tables(primary, tail)
+    except ValueError as e:
+        raise StopRun('partition table check: %s' % e)
+
+
 def check_disk_identity(s, kit_expected):
-    """GPT primary+tail must equal the verified spare backup; layout parsed from the GPT must match the plan."""
+    """GPT primary+tail must equal the verified spare backup; layout parsed from the GPT must match the plan; and
+    (11 Dec 2026, in addition) both copies must be self-consistent and equal to the model table of all partitions."""
     p, _ = s.read_region('gpt-primary', *L.GPT_PRIMARY)
     t, _ = s.read_region('gpt-tail', *L.GPT_TAIL)
     if kit_expected is not None:
         if p.read_bytes() != kit_expected['primary'] or t.read_bytes() != kit_expected['tail']:
             raise StopRun('GPT differs from the verified spare backup')
     L.check_layout_against_gpt(p.read_bytes())
+    check_model_table(p.read_bytes(), t.read_bytes(), s.report)
     s.report['gpt_verified'] = True
     s.save()
 
@@ -164,6 +210,9 @@ def run_install(dev, capture, images, pins, kit_expected, report, save, allow_no
     """images: {'boot','dtbo','system','vendor'} -> (path, nbytes, sha256). pins: expected stock hashes for
     system/vendor/dtbo (full partitions)."""
     s = Session(dev, capture, report, save)
+    identity = device_identity(dev)
+    report['identity'] = identity
+    save()
     for name, (path, nbytes, digest) in images.items():
         if payload_sha(path, nbytes) != digest:
             raise StopRun('payload hash differs before any USB write: ' + name)
@@ -211,7 +260,8 @@ def run_install(dev, capture, images, pins, kit_expected, report, save, allow_no
     report['predecessor'] = state
     if not allow_nonstock and set(state.values()) != {'stock'}:
         raise StopRun('system/vendor/dtbo are not the verified stock contents: %s (use --allow-nonstock only after review)' % state)
-    manifest = {'backups': backups, 'layout': {k: list(v) for k, v in L.backup_regions().items()}, 'predecessor': state}
+    manifest = {'backups': backups, 'layout': {k: list(v) for k, v in L.backup_regions().items()}, 'predecessor': state,
+                'identity': identity}
     (Path(capture) / 'backup-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     report['backup_complete'] = True
     save()
@@ -236,11 +286,17 @@ def run_install(dev, capture, images, pins, kit_expected, report, save, allow_no
     save()
 
 
-def run_restore(dev, capture, backup_dir, kit_expected, report, save, userdata='zero'):
-    """backup_dir: the install capture's edl directory (backup-manifest.json + <label>.bin)."""
+def run_restore(dev, capture, backup_dir, kit_expected, report, save, userdata='zero', legacy_serial=None):
+    """backup_dir: the install capture's edl directory (backup-manifest.json + <label>.bin). The backup must be the
+    connected phone's own: its manifest's identity record is compared first (legacy_serial: see the module docstring)."""
     s = Session(dev, capture, report, save)
     backup_dir = Path(backup_dir)
+    identity = device_identity(dev)
+    report['identity'] = identity
+    save()
     manifest = json.loads((backup_dir / 'backup-manifest.json').read_text())
+    report['backup_identity'] = check_capture_identity(manifest.get('identity'), identity, 'the install backup', legacy_serial)
+    save()
     for label, digest in manifest['backups'].items():
         if label in ('vbmeta', 'devinfo'):
             continue

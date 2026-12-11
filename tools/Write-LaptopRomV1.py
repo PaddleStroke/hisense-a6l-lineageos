@@ -5,6 +5,12 @@ Every Firehose XML is checked against the fixed plan (reads of known regions, pr
 power off/reset only after all readbacks). No retry after any failure.
   --mode install   backup + write boot/dtbo/vendor/system + zero userdata head, readback, power off
   --mode restore   write back the install backup (see docs/flash-20260924.md), readback, reset
+Identity (review of 11 Dec 2026, work plan steps 1-3; RomIdentityV1, RomModelLayoutV1): the Sahara answer that was
+compared with the constant becomes the phone's identity record (chip serial required), written into report.json and
+into the install's backup-manifest.json. restore refuses a backup whose record names another phone. A backup without
+a record (made by older tools) is refused unless --legacy-capture-serial <chip serial of the connected phone> is given;
+if that old backup's own report.json holds the Sahara answer of its install, it must name the connected phone too.
+Both partition table copies must be self-consistent and equal the model table, besides the byte comparison.
 """
 import argparse
 import fcntl
@@ -24,6 +30,7 @@ HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME))
 import RomFlashLayoutV1 as L
 import RomFlashEngineV1 as E
+import RomIdentityV1 as I
 
 LOADER_HASH = '6003242582a610712c6b32c8f09475fb78a166e4bb3b018e9f01a7b9bb083642'
 PKHASH = '06a0604b3069cca35fd538f8ca5a8fc5d07c90a6e755f8cfacc1426cb9d75d22'
@@ -153,6 +160,22 @@ def plan_for_mode(mode, images, userdata='zero'):
     return plan
 
 
+def legacy_backup_names_phone(backup, identity):
+    """A backup made by older tools has no identity record, but the report.json beside it may hold the Sahara answer of
+    its install. When it does, that chip serial must be the connected phone's: --legacy-capture-serial cannot overrule
+    what the capture itself says. Raises E.StopRun; -> what was found, for the report."""
+    try:
+        old = json.loads((Path(backup) / 'report.json').read_text()).get('sahara')
+    except (OSError, ValueError):
+        return 'the backup has no readable report.json'
+    if not isinstance(old, dict) or not isinstance(old.get('serial'), str) or not old['serial'].strip():
+        return 'the backup\'s report.json holds no Sahara answer'
+    if old['serial'].lower() != identity.get('chip_serial'):
+        raise E.StopRun('the backup\'s own report.json names another chip (%s) than the connected phone (%s); nothing is '
+                        'written' % (I.mask(old['serial']), I.mask(identity.get('chip_serial'))))
+    return 'the backup\'s report.json names the connected phone\'s chip'
+
+
 def load_images():
     pins = json.loads((ROM / 'rom-v1-pins.json').read_text())
     images = {}
@@ -169,7 +192,11 @@ def main():
     parser.add_argument('--backup', type=Path, help='restore: the install capture edl directory')
     parser.add_argument('--userdata', choices=('zero', 'original'), default='zero')
     parser.add_argument('--allow-nonstock', action='store_true')
+    parser.add_argument('--legacy-capture-serial', metavar='SERIAL',
+                        help='restore from a backup without an identity record: the chip serial of the connected phone')
     args = parser.parse_args()
+    if args.legacy_capture_serial is not None and args.mode != 'restore':
+        parser.error('--legacy-capture-serial is for --mode restore')
     if os.geteuid() != pwd.getpwnam('pierrelouis').pw_uid or socket.gethostname().split('.')[0] != 'system76-pc':
         parser.error('This bounded worker requires the configured user on the established laptop')
     capture = 'capture-rom-v1-install' if args.mode == 'install' else 'capture-rom-v1-restore'
@@ -264,6 +291,9 @@ def main():
         if fh.cfg.SECTOR_SIZE_IN_BYTES != 512 or fh.cfg.MemoryName.lower() != 'emmc':
             raise ValueError('Unexpected storage geometry')
         dev = FirehoseDevice(fh, guard, last, report, save)
+        dev.identity = I.edl_identity(report.get('sahara'))     # chip serial read (and compared) before the programmer was sent
+        report['identity'] = dev.identity
+        save()
         # readbacks re-read exactly the programmed ranges: allow those reads too
         guard.reads |= {(st, n) for _, st, n in L.install_writes({k: v[1] for k, v in images.items()})}
         guard.reads |= {(st, n) for _, st, n in L.restore_writes(set(L.ROM_MAY_WRITE))}
@@ -276,7 +306,11 @@ def main():
         else:
             if args.backup is None or args.backup.resolve().parent.name != 'capture-rom-v1-install':
                 raise ValueError('--backup must be capture-rom-v1-install/edl')
-            E.run_restore(dev, args.output, args.backup, kit_expected, report, save, userdata=args.userdata)
+            if args.legacy_capture_serial is not None:
+                report['legacy_backup_report'] = legacy_backup_names_phone(args.backup, dev.identity)
+                save()
+            E.run_restore(dev, args.output, args.backup, kit_expected, report, save, userdata=args.userdata,
+                          legacy_serial=args.legacy_capture_serial)
     except (Exception, SystemExit) as error:
         report['error'] = repr(error)
         print('rom-v1 operation stopped: ' + repr(error), flush=True)

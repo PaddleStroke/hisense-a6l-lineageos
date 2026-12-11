@@ -26,6 +26,15 @@ The engine API keeps its snapshot default for existing callers. Explicit snapsho
 retain partition copies; snapshot rollback requires such a capture. Reverse a hash-only development
 update by staging the retained old images against the installed build. Each mode writes its records
 into its own capture directory; nothing is ever overwritten.
+
+Identity (review of 11 Dec 2026, work plan steps 1-2): the device object must carry the identity record its transport
+read from the phone (RomIdentityV1: eMMC serial in the diagnostic recovery, chip serial in EDL); without one no mode
+starts. The record is written into report.json and backup-manifest.json. A rollback, a resumed rollback and a resumed
+update refuse a capture whose record names another phone; a capture without a record (older tools) needs
+legacy_serial = the connected phone's own serial (the worker's --legacy-capture-serial).
+Partition table (step 3): besides the byte comparison with the kit's copy, both table copies must be self-consistent
+and equal to the model table of all 59 partitions (RomModelLayoutV1). Done here when the kit's RomFlashEngineV1 is
+the older one that stops at the byte comparison (the per-round kits keep their 2 Oct copy of it).
 """
 import hashlib
 import json
@@ -35,8 +44,28 @@ from pathlib import Path
 import RomFlashLayoutV1 as L
 import RomFlashEngineV1 as E
 import RomUpdateLayoutV1 as U
+import RomIdentityV1 as I
+import RomModelLayoutV1 as M
 
 StopRun = E.StopRun
+
+
+def _identity(dev, report, save):
+    """The connected phone's identity record into the report, or StopRun (no device access yet, nothing written)."""
+    try:
+        identity = I.device_identity(dev)
+    except I.IdentityStop as e:
+        raise StopRun('%s (nothing read, nothing written)' % e)
+    report['identity'] = identity
+    save()
+    return identity
+
+
+def _same_phone(found, identity, what, legacy_serial):
+    try:
+        return I.check_capture(found, identity, what, legacy_serial)
+    except I.IdentityStop as e:
+        raise StopRun(str(e))
 
 
 def _checked(writes, wipe=False):
@@ -91,6 +120,13 @@ def identify(backup_files, prev_images, new_images):
 
 def _pre_checks(s, kit_expected):
     E.check_disk_identity(s, kit_expected)
+    if 'gpt_model' not in s.report:      # older RomFlashEngineV1 in the kit: it compared the bytes and the 15 partitions only
+        try:
+            s.report['gpt_model'] = M.check_tables((s.capture / 'gpt-primary.bin').read_bytes(),
+                                                   (s.capture / 'gpt-tail.bin').read_bytes())
+        except ValueError as e:
+            raise StopRun('partition table check: %s' % e)
+        s.save()
     _, vb = s.read_region('vbmeta-check', *L.PARTITIONS['vbmeta'])
     if vb != L.VBMETA_STOCK:
         raise StopRun('vbmeta differs from the bootloader-tested stock vbmeta')
@@ -114,9 +150,10 @@ def hash_invariants(s, suffix, wipe=False):
 
 def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_expected, report, save, mode='update',
                userdata_full=False, reflash=False, power_after=None, backup_policy='snapshot', wipe_data=False,
-               resume_update=None):
+               resume_update=None, legacy_serial=None):
     """images/prev_images: {'boot','dtbo','system','vendor'} -> (path, nbytes, sha256) of the new kit / of the build that
-    must be on the phone (prev_images paths are only used for their (nbytes, sha256); the files need not exist)."""
+    must be on the phone (prev_images paths are only used for their (nbytes, sha256); the files need not exist).
+    legacy_serial: only for resume_update of a capture without an identity record (see the module docstring)."""
     if mode not in ('update', 'backup-only'):
         raise StopRun('unknown mode ' + repr(mode))
     if backup_policy not in ('snapshot', 'hash-only'):
@@ -134,6 +171,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     report['backup_policy'] = backup_policy
     if wipe_data:
         report['wipe_data'] = True
+    phone = _identity(dev, report, save)     # the connected phone's identity record ('identity' below is the image kit's)
     # ---- offline checks (no device access) ----
     pinned_chunks = load_payloads(images)
     if wipe_data:
@@ -156,6 +194,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     interrupted = set()
     if resume_update is not None:
         prior = json.loads((Path(resume_update) / 'report.json').read_text())
+        report['resume_identity'] = _same_phone(prior.get('identity'), phone, 'the interrupted update capture', legacy_serial)
         if (prior.get('mode') != 'update' or prior.get('backup_policy') != 'hash-only'
                 or bool(prior.get('wipe_data')) != wipe_data or prior.get('update_images') != identity
                 or not prior.get('predecessor_verified') or not prior.get('gpt_verified')
@@ -239,7 +278,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
                 'backup_policy': backup_policy, 'backups': backups, 'image_head_hashes': head_hashes,
                 'layout': {n: list(L.PARTITIONS[n]) for n in U.UPDATE_BACKUP},
                 'predecessor': state, 'prev_compat': prev_compat, 'new_compat': new_compat,
-                'invariants_before': inv_before}
+                'invariants_before': inv_before, 'identity': phone}
     if wipe_data:
         manifest['wipe_data'] = True
         manifest['wipe_heads_before'] = wipe_heads_before
@@ -303,12 +342,15 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     save()
 
 
-def run_rollback(dev, capture, update_capture, kit_expected, report, save, power_after=None, resume_rollback=None):
+def run_rollback(dev, capture, update_capture, kit_expected, report, save, power_after=None, resume_rollback=None,
+                 legacy_serial=None):
     """Write back the four partitions saved by an `update` run (keeps data). Allowed only when every partition holds
     either the update's new image (readback-verified) or the saved bytes, or it was attempted but not verified by that
-    update (failed transfer)."""
+    update (failed transfer). The snapshot must be the connected phone's own (identity record; legacy_serial: see the
+    module docstring)."""
     s = E.Session(dev, capture, report, save)
     report['mode'] = 'rollback'
+    identity = _identity(dev, report, save)
     src = Path(update_capture)
     manifest_path, update_report_path = src / 'backup-manifest.json', src / 'report.json'
     manifest = json.loads(manifest_path.read_text())
@@ -317,6 +359,10 @@ def run_rollback(dev, capture, update_capture, kit_expected, report, save, power
     urep = json.loads(update_report_path.read_text())
     if manifest.get('kind') != 'rom-update' or urep.get('mode') != 'update':
         raise StopRun('not an update capture')
+    report['snapshot_identity'] = _same_phone(manifest.get('identity'), identity, 'the update snapshot', legacy_serial)
+    if urep.get('identity') != manifest.get('identity'):
+        raise StopRun('the update capture\'s report and manifest do not name the same phone; not rolling back')
+    save()
     if manifest.get('wipe_data') or urep.get('wipe_data'):
         raise StopRun('wipe-data capture: an image-only rollback cannot boot the wiped /data; flash the previous kit with --wipe-data')
     if manifest.get('layout', {}).get('boot') is None or any(manifest['layout'][n] != list(L.PARTITIONS[n]) for n in U.UPDATE_BACKUP):
@@ -334,6 +380,7 @@ def run_rollback(dev, capture, update_capture, kit_expected, report, save, power
     attempted = set()
     if resume_rollback is not None:
         prior = json.loads((Path(resume_rollback) / 'report.json').read_text())
+        report['resume_identity'] = _same_phone(prior.get('identity'), identity, 'the interrupted rollback capture', legacy_serial)
         if (prior.get('mode') != 'rollback' or prior.get('rollback_source') != source
                 or not prior.get('gpt_verified') or prior.get('invariants_before') is None
                 or prior.get('readback_verified')):

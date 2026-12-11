@@ -25,6 +25,17 @@ wipe-data (user-build-20261012/wipe-mode; test-keys <-> release-keys switch, ERA
   ... --wipe-data --confirm-wipe <serial> --reflash --from-recovery (instead of --enter-recovery). Then exactly one adb
   device must be connected, the diagnostic recovery, and its cmdline serialno and battery capacity become REQUIRED
   (present, = serial, >= 50 %); the worker's --reflash only accepts partitions holding the previous or the new images.
+
+identity (review of 11 Dec 2026, work plan steps 1-2; RomIdentityV1.py), in EVERY mode, keep-data updates included:
+  * exactly one phone may be attached: adb rows of any state, EDL devices and fastboot devices are counted together;
+    an adb row with an empty serial is refused; checked at the start and again right before the worker starts;
+  * the worker gets --expect-serial <the expected LineageOS serial>: in the diagnostic recovery it reads the eMMC's own
+    serial from sysfs (after loading the eMMC driver) and refuses another phone, or a phone whose serial it cannot read.
+    The androidboot.serialno checks of the wipe and resume modes above are unchanged;
+  * rollback, --resume-rollback and --resume-update refuse a capture that names another phone. A capture made by tools
+    older than 11 Dec 2026 has no identity record and is refused unless --legacy-capture-serial <serial of the
+    connected phone> is passed (the worker then requires the connected phone to have that serial). The same option is
+    needed for a capture made over the other transport (recovery capture, EDL rollback): they share no serial.
 """
 import argparse
 from datetime import datetime, timezone
@@ -32,6 +43,8 @@ import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import RomIdentityV1 as I
 LINEAGE_SERIAL = '1e529013'          # ro.serialno from the ABL (same as stock; confirm at the first attended run)
 RECOVERY_SERIAL = 'HLTE730T-PROBE'   # V74 diagnostic recovery adbd
 ADB = '/usr/bin/adb'
@@ -61,6 +74,10 @@ def worker_argv(a, output=None, dry=False):
     if dry:
         return argv + ['--dry-run']
     argv += ['--output', str(output)]
+    if a.transport == 'adb-recovery':
+        argv += ['--expect-serial', LINEAGE_SERIAL]      # compared with the eMMC serial read in the recovery
+    if a.legacy_capture_serial:
+        argv += ['--legacy-capture-serial', a.legacy_capture_serial]
     if a.update_capture:
         argv += ['--update-capture', str(a.update_capture)]
     if a.userdata_full:
@@ -105,7 +122,11 @@ def main():
     ap.add_argument('--wipe-data', action='store_true', help='ERASES /data: see the docstring (wipe-data)')
     ap.add_argument('--confirm-wipe', metavar='SERIAL', help='with --wipe-data --mode update: the expected phone serial')
     ap.add_argument('--from-recovery', action='store_true', help='with --wipe-data --reflash: resume a stopped wipe run')
+    ap.add_argument('--legacy-capture-serial', metavar='SERIAL',
+                    help='rollback/resume from a capture without an identity record: the serial of the connected phone')
     a = ap.parse_args()
+    if a.legacy_capture_serial is not None and a.mode != 'rollback' and not a.resume_update:
+        ap.error('--legacy-capture-serial is for a rollback or a resume (the modes that use an earlier capture)')
     if a.resume_update and (a.mode != 'update' or a.transport != 'adb-recovery' or a.enter_recovery
                             or a.backup_policy == 'snapshot' or a.userdata_full):
         ap.error('--resume-update requires an interrupted hash-only update with the phone already in adb-recovery')
@@ -149,10 +170,31 @@ def main():
             raise RuntimeError('command failed: ' + ' '.join(argv))
         return e
 
+    def adb_rows():
+        """Every row of `adb devices` as (serial, state); a row with an empty serial is kept (and refused later)."""
+        return I.parse_adb_devices(run([ADB, 'devices'], required=False)['stdout'])
+
     def adb_serials():
-        out = run([ADB, 'devices'], required=False)['stdout']
         # adb lists the V74/V75 diagnostic recovery as state 'recovery', LineageOS as 'device' (fix 30 Sep: 'recovery' was ignored)
-        return [l.split()[0] for l in out.splitlines()[1:] if len(l.split()) >= 2 and l.split()[1] in ('device', 'recovery')]
+        return [s for s, state in adb_rows() if s and state in ('device', 'recovery')]
+
+    lineage = ('adb', LINEAGE_SERIAL, 'device')
+    recovery = [('adb', RECOVERY_SERIAL, 'recovery'), ('adb', RECOVERY_SERIAL, 'device')]
+
+    def one_phone(allowed, what, settle=0):
+        """Exactly one phone attached (adb rows + EDL + fastboot devices), and it is one of `allowed`. settle: seconds
+        to let the adb list catch up after the phone changed mode (its old row may linger for a moment)."""
+        deadline = time.monotonic() + settle
+        while True:
+            rows = adb_rows()
+            report['adb_devices_all'] = [list(r) for r in rows]
+            save()
+            try:
+                return I.require_one_phone(rows, allowed, edl=usb('05c6', '9008'), fastboot=usb('18d1', 'd00d'), what=what)
+            except I.IdentityStop:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.5)
 
     coordination_lock = None
     try:
@@ -171,6 +213,10 @@ def main():
         if free < need:
             raise RuntimeError(f'need >= {need} GB free for the backup')
         compat = {k: json.loads((ROOT / 'update' / f).read_text()) for k, f in (('prev', 'prev-rom-update-compat.json'), ('new', 'rom-update-compat.json'))}
+        if a.transport == 'edl':
+            one_phone([('edl', None, '')] if a.already_in_edl else [lineage], 'start of the run')
+        else:
+            one_phone([lineage] + recovery, 'start of the run')
         serials = adb_serials()
         report['adb_serials'] = serials
         in_lineage = LINEAGE_SERIAL in serials
@@ -215,6 +261,7 @@ def main():
             if usb('05c6', '9008') != ['3-2']:
                 raise RuntimeError('no EDL device on port 3-2 (EDL entry from LineageOS is unproven: the kernel may have '
                                    'rebooted normally). Use --transport adb-recovery, or --already-in-edl after a hardware EDL entry')
+            one_phone([('edl', '3-2', '')], 'before the EDL worker', settle=5)
         else:
             if RECOVERY_SERIAL not in serials:
                 if not (a.enter_recovery and in_lineage):
@@ -226,6 +273,7 @@ def main():
                     time.sleep(2)
                 if RECOVERY_SERIAL not in adb_serials():
                     raise RuntimeError('V74 recovery adb did not appear within 150 s')
+            one_phone(recovery, 'before the adb-recovery worker', settle=5)
             img = run([ADB, '-s', RECOVERY_SERIAL, 'shell', "/system/bin/toybox cat /proc/device-tree/chosen/hisense,a6l-image"],
                       required=False)['stdout'].strip('\x00\r\n ')
             report['recovery_image'] = img
@@ -252,6 +300,11 @@ def main():
             r = subprocess.run(['/usr/bin/timeout', '--signal=TERM', '--kill-after=5s', f'{bound}s'] + worker_argv(a, capture / 'edl'),
                                stdout=log, stderr=subprocess.STDOUT, timeout=bound + 20)
         report['worker_exit'] = r.returncode; save()
+        try:      # the identity record the worker read from the phone, also in this session report
+            report['identity'] = json.loads((capture / 'edl' / 'report.json').read_text()).get('identity')
+        except (OSError, ValueError):
+            report['identity'] = None
+        save()
         if r.returncode:
             raise RuntimeError(f'{a.mode} stopped: keep USB connected, do not retry; inspect {capture.name}/edl/report.json')
         print({'backup-only': 'Rehearsal passed, nothing written. Phone reset.',
