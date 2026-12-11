@@ -2082,6 +2082,36 @@ State of the spare: **boot `7bf19e79`** (`v18-combined`, since 11:25), **vendor 
       - Next: sign, ota, images; independent look at the signed image; kits `rel4` + `rel4-revert`; flash by
         kit with the owner's yes; then `lineage`, restart into the recovery, "Apply from ADB" (USB and saved
         logs), local update.
+      - **rel4 signed and staged, 11 Dec 11:53-12:04.** The owner cleared their Downloads folder (C: 179.5
+        GiB free), so sign, ota and images ran under the normal disk check (`run-rel4-sign.out`, all PASS;
+        no override). Images: system `fe62ccf2`, vendor `508aac62`, boot `903db5a0` and dtbo `69251122`
+        unchanged, recovery.img `23b2607a`; slot content the switch must report for the rel4 Lineage
+        recovery = `6f2a7192f357cb05ca559df85b3acd75efe2731efcd5b0e4eda15fbc55bb1e1b` (diag stays
+        `8ecb8e9e`). Update package `lineage-24.0-20261210-UNOFFICIAL-gsi_a6l-signed.zip`, 1,735,931,386
+        bytes (same build date as rel3: the tree's date stamp did not move; post-timestamp 1796936555).
+      - Independent look at the signed images (`rel4-image-look.sh`, PASS): the recovery inside the vendor
+        image is the release's; unpacked, its compiled policy holds both rules (mount on `cache_file`,
+        init write on `sysfs_udc`); same kernel as the rel3 recovery, same three modules, rc as in the
+        repository, user/release-keys, update certificate = the package's. Switch simulation on the
+        image's own files: 26 checks pass. Against the rel3 vendor image: no file added or removed;
+        Android's vendor policy and file contexts identical; 22 files differ = 17 kernel modules (build
+        id), `etc/recovery.img`, `bin/install-recovery.sh`, three build.prop. (One check line of mine was
+        wrong on its first run: the recovery's prop file lists build type and tags twice.)
+      - Kits `kit-r7c-rel4-20261211` and `kit-r7c-rel4-revert-20261211` (back to rel3: system `984c910d`,
+        vendor `95305c25`) staged in WSL (`stage-kits-rel4.py`, stage PASS both ways, keep-data, system and
+        vendor only) and copied to the laptop and verified there (`transfer-kits-rel4.py`, 14 MB sent, the
+        rest hard-linked). Laptop: `flash-rel4.sh` / `flash-rel4-revert.sh` written by
+        `mk-flash-rel4.sh 20261211` (syntax ok; one write outside the kit tool = the 4 KiB bootloader
+        message repair). **Not flashed.**
+      - C: space, measured 11 Dec at the owner's request (before the Downloads clean-up: 1862 GiB, 48
+        free): `ext4.vhdx` 890.3 GiB but 676 GiB used inside, so about 214 GiB of the file is slack that
+        only a compaction returns (owner's decision; not done). Inside WSL: `out` 132G (8 Oct debug output,
+        owner keeps), `out-user` 133G, prebuilts 61G, .repo 32G, kernel 27G, release-build 16G. A6L on C:
+        outside WSL: 39.8 GiB. The sign phase's 40 GiB "possible growth" has measured zero in six runs;
+        the check could subtract the slack the file already holds (not changed: owner's yes needed).
+      - **Reviews started 11 Dec 12:10 at the owner's request** (four read-only agents; reports to
+        `docs/review-20261211/`: `sleep-drain.md`, `camera-isp.md` (picture quality against stock first),
+        `eink.md` (speed and clarity), `general.md`).
       - C: during these builds: Windows' page file grew from 3.9 to 24.1 GiB while soong regenerated
         (C: free 54 -> 31 GiB at 09:54) and was back at 8.2 GiB by 10:13 (C: 47.4) without a restart.
         `ext4.vhdx` stayed at 890.3 GiB through rel1, rel2 and all three runs today. Other sessions on
