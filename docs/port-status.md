@@ -2551,7 +2551,7 @@ not yet exercised · **OPEN** = not working / not started.
 | Google apps / Play Store | OK (owner,16Oct) | Access restored; cause unknown. Earlier controlled comparison remained blocked. | Preserve current account/registration state. |
 | **Stability** | **OPEN** | SMPL resets under load on 9 Oct and 12 Oct, with no BCL/LMh current limiting. On 13 Oct, on the user build, two hard resets (`powerup_reason=HRST`, FSCK at next boot) during heavy use: an app crash loop, and the Play Store. The user build keeps no kernel log, so the cause is unknown. Round 29b was not soak-tested. | Soak 29b (userdebug keeps kmsg in /data via a6l_bootlog_data). Ramoops/pstore. BCL register path. |
 | USB while asleep | OPEN | adb drops at every suspend (dwc3 not kept in L2). | Keep the link in L2 like stock. |
-| /data encryption | OPEN | /data is plain ext4 (no FBE/metadata encryption). | — |
+| /data encryption | WIRED, NOT BOOTED | 11 Dec 2026: releases from rel5 on use `fstab.qcom.fbe` (file-based encryption v2 on /data, software keys, no metadata encryption). Needs a data wipe on a phone installed unencrypted. | 405cdc7 |
 
 ---
 
@@ -2648,3 +2648,45 @@ Legend: **Works** = shown on the phone by the user or by read-back; **Partial** 
 7. Cameras, fingerprint, release engineering.
 
 After each meaningful test: update this chart, link the report, and separate "command succeeded" from "user saw it".
+
+## 11 Dec 2026 (afternoon): owner's decisions after the four reviews
+
+- **Branch.** `main` fast-forwarded to `review-20261120` (168 commits) and checked out; work continues on `main`.
+  Pushed to origin at the owner's request ("make sure everything is committed and on GitHub"): origin/main = main.
+  Before the push the 30,186 added lines were scanned: no key blocks, tokens, private addresses, Wi-Fi name, MAC or
+  serial among them. NOT new, and still public from earlier pushes: the spare's USB serial (316 lines in 237 files),
+  private LAN addresses (54 lines), a Wi-Fi name (2 lines), MAC addresses (36 lines), one phone number that sent a
+  test SMS (docs/misc-20260924.md and a radio test), IMEI-like values in radio tests (real or not: not checked).
+  Removing them from the history needs a rewrite and a forced push: the owner's decision, not done.
+- **Camera hardware-ISP sources were never lost**, only never committed. Now in git (8b8dcf8):
+  `device/hisense/a6l/kernel/camera/hwisp` (kernel m4 + the four patches) and
+  `device/hisense/a6l/camera/libcamera/hwisp` (29 patches, the r14 core source). Provenance: rel4's `qcom-camss.ko`
+  has exactly the eight `a6l_isp*` parameters of the m4 source; the tracked `libcamera.so` carries strings that exist
+  only in r14. Not verified: that the patches on libcamera v0.7.2 reproduce the r14 tree.
+- **Kernel work trees.** The two git checkouts of Linux 7.2.3 in WSL had uncommitted A6L changes (14 and 19 files);
+  saved as patches in `device/hisense/a6l/kernel/local-trees` (394127a). Whether upstream 7.2.3 plus the tracked
+  patches gives the shipped kernel is not checked (audit running: docs/review-20261211/outside-git.md).
+- **Signing keys** backed up (owner's instruction) to the owner's Dropbox folder `A6L`:
+  `a6l-release-signing-keys-20261211.tar`, 268 files, compared identical with the originals. Not encrypted further.
+- **Charge guard N1** (81838f6): an unreadable fuel gauge no longer suspends charging. Owner: no protections that are
+  unnecessary and can strand the phone. The charger chip keeps its own limits whatever Linux reads (`jeita_hard`
+  0/55 C, `jeita_soft`, float 4.40 V; fcc-jeita patch). New rule: 5 V at once; the last decision is kept for
+  `ND_GRACE` = 4 evaluations (about a minute; a glitch does not undo a hot/cold/warm hold); then charging at 5 V with
+  the source's input limit. `A6L_POWER_SIM PASS` (9 new or changed checks). Not on a phone before rel5.
+  What stock does was not measured; the statement about the chip's own limits is from our driver patch.
+- **Encryption** (405cdc7): `build-release.sh` sets `A6L_FSTAB=fbe`; `fstab.qcom.fbe` = `fstab.qcom` + the
+  `fileencryption=aes-256-xts:aes-256-cts:v2` flag on /data, nothing else (release check phase + static test FBE-1..3);
+  recovery fstab same flag. Checked: installed kernel config has FS_ENCRYPTION, XTS, CTS, SHA512, HMAC; rel4 already
+  ships KeyMint nonsecure + Gatekeeper nonsecure + keystore2; uncrypt and the Updater handle an encrypted /data
+  (the Updater copies the package before uncrypt rewrites it); init restarts into the recovery asking for a wipe if
+  an unencrypted /data meets this fstab. The boot image stays the pinned one (its ramdisk fstab is read for system
+  and vendor only). Limits: software keys (no TEE), so a short PIN can be searched offline from a copy of the flash;
+  no metadata encryption. The step rel4 -> rel5 needs `--wipe-data` (the tool refuses keep-data: "encryption
+  differs"). rel4 on the spare today: `ro.crypto.state` = unsupported.
+- **rel5** = rel4 + encryption + charge guard N1: build started 11 Dec (check prep build).
+- **Flashing tools for any A6L**: audit agent running (docs/review-20261211/flashing-tools-generic.md). The tools' own
+  tests pass on the tree that is now main (ROM_FLASH_GUARDS PASS, ROM_UPDATE_TESTS PASS).
+- **E-ink**: the three proposals of the review are complementary (3 builds on 1). Owner: 1 and 2 for the first release,
+  3 later. Implementation of proposal 1 (streamed scan-out, rail hold) started in an agent; nothing committed yet.
+- Review item still open: the release cmdline has `panic=0` and only the shutdown path sets `kernel.panic=5`
+  (init.a6l-rebootguard.rc), so a kernel panic while running halts the phone. Not changed.
