@@ -2689,3 +2689,13 @@ After each meaningful test: update this chart, link the report, and separate "co
   3 later. Implementation of proposal 1 (streamed scan-out, rail hold) started in an agent; nothing committed yet.
 - Review item still open: the release cmdline has `panic=0` and only the shutdown path sets `kernel.panic=5`
   (init.a6l-rebootguard.rc), so a kernel panic while running halts the phone. Not changed.
+- **Switch wrote the rel4 Lineage recovery** (owner's yes, 11 Dec 13:40): slot = `6f2a7192...`, the hash the build
+  recorded, written and read back at the first try; 131072 sectors written; Android not restarted, Enforcing, no
+  denial for the switch. Next: restart into it (owner at the phone; owner's yes).
+- **rel5 build, first pass** (13:34-13:41, not signed): the built vendor fstab is `fstab.qcom.fbe`, the recovery
+  fstab carries the flag, the charge guard is the N1 one. It will be rebuilt with the general fixes before signing.
+- Owner (13:45): also do the camera improvements and all the general fixes. Agents started: camera (ABF session bug,
+  video colour tag, lens shading from stock meshes, stock noise profiles, white balance; stock tuning tables stay
+  out of git until the owner decides) and general fixes (panic=5 at boot, radio start retry, factory Wi-Fi address
+  under enforcing, checks that cannot fail, reboot guard sync; low-battery analysis). Camera and e-ink changes are
+  planned for rel6, which then serves as the update-from-Settings test from rel5.
