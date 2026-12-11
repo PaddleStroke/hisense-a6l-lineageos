@@ -179,14 +179,19 @@ def compat_problems(prev, new):
 # missing field, an SDK or security-patch downgrade, any problem text not listed here.
 WIPE_ACCEPTED_PROBLEMS = ('platform signing certificate differs ', '/data filesystem or encryption differs: ')
 WIPE_BUILD_TYPES = ('user', 'userdebug')
+# 11 Dec 2026 (owner's decision: encrypt /data from rel5 on): besides plain ext4, the ONE file-based encryption mode the
+# release fstab wires (fstab.qcom.fbe). The wipe is the same either way: the zeroed heads make fs_mgr format both
+# partitions at the first boot, and it is the first boot that sets the encryption up on the fresh filesystem. Metadata
+# encryption (needs dm-default-key, absent from this kernel) and every other mode stay refused. Not yet run on a phone.
+WIPE_DATA_ENCRYPTIONS = ('none', 'fileencryption=aes-256-xts:aes-256-cts:v2')
 
 
 def wipe_compat(prev, new):
     """-> (refusals, waived). waived = the compat_problems() accepted because /data is wiped, plus the informational
     build type / tags change (user <-> userdebug, release-keys <-> test-keys). Refusals besides the remaining
-    compat_problems(): the new build must be user or userdebug, plain ext4 without FBE (the wipe only zeroes heads;
-    FBE was never trialled) and its fstab must mark /data and /metadata 'formattable' (else nothing would format the
-    zeroed partitions and the first boot would fail to mount them)."""
+    compat_problems(): the new build must be user or userdebug, its /data ext4 and either plain or in the one wired
+    file-based encryption mode (WIPE_DATA_ENCRYPTIONS), and its fstab must mark /data and /metadata 'formattable'
+    (else nothing would format the zeroed partitions and the first boot would fail to mount them)."""
     refusals, waived = [], []
     for p in compat_problems(prev, new):
         (waived if p.startswith(WIPE_ACCEPTED_PROBLEMS) else refusals).append(p)
@@ -195,9 +200,9 @@ def wipe_compat(prev, new):
             waived.append('%s differs: %s -> %s' % (k, prev.get(k), new.get(k)))
     if new.get('build_type') not in WIPE_BUILD_TYPES:
         refusals.append('wipe-data: new build type %r is not one of %s' % (new.get('build_type'), WIPE_BUILD_TYPES))
-    if (new.get('data_fs'), new.get('data_encryption')) != ('ext4', 'none'):
-        refusals.append('wipe-data: new /data must be plain ext4 without encryption (got %s/%s)'
-                        % (new.get('data_fs'), new.get('data_encryption')))
+    if new.get('data_fs') != 'ext4' or new.get('data_encryption') not in WIPE_DATA_ENCRYPTIONS:
+        refusals.append('wipe-data: new /data must be plain ext4 without encryption, or ext4 with %s (got %s/%s)'
+                        % (WIPE_DATA_ENCRYPTIONS[1], new.get('data_fs'), new.get('data_encryption')))
     if new.get('data_formattable') is not True or new.get('metadata_formattable') is not True:
         refusals.append('wipe-data: the new fstab does not mark both /data and /metadata formattable '
                         '(data_formattable=%r metadata_formattable=%r)' % (new.get('data_formattable'), new.get('metadata_formattable')))
