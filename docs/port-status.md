@@ -2740,4 +2740,15 @@ After each meaningful test: update this chart, link the report, and separate "co
   of metadata and of userdata zeroed; the keep-data dry run refuses "encryption differs", as it must). Not flashed.
   Before the flash: the diagnostic recovery must be back in the recovery slot (switch, owner's yes), and the flash
   itself erases the spare's data (owner's yes naming the wipe).
+- **Camera D and E** (branch `camera-iq-abf-lsc`, second commit; not on main, not run on a phone): D = ABF noise
+  profile per sensor gain from the stock tuning (kernel 0007, libcamera 0123; stock selects by sensor gain on all
+  three cameras; host tests kernel 156, abf 55, extract 551). E = white balance estimate held to the line of stock's
+  reference illuminants (IPA patch 0124, 28 host tests): the rebuilt IPA module is built but NOT SIGNED. The
+  libcamera IPA signing key of the earlier build rounds is readable by root only and build steps run as a6l, so
+  signing it is the owner's decision; unsigned, it is not installed and the hold is absent. The camera module's
+  EEPROM is not usable (no driver, no dump). `libcamera-vendor.mk` copies the stock tables from
+  `A6L_STOCK_TUNING_DIR` when present; the release prep does not put them there yet. Built binaries (A-D) are in
+  WSL, outside git, until integrated for rel6.
+- rel5 kits verified on the laptop (wipe dry run passes; waived: "/data filesystem or encryption differs"); laptop
+  scripts `flash-rel5.sh` and `flash-rel5-revert.sh` written, not run.
 - Still not done on the spare: the first start of the rel4 Lineage recovery (in the slot since 13:40).
