@@ -1,0 +1,212 @@
+From: A6L camera round 3
+Subject: [PATCH] software_isp: debayer_cpu: optional NV12 chroma denoise (second worker phase)
+
+When DebayerParams.chromaDenoise > 0 and the output is NV12, the workers write the unfiltered CbCr
+plane to a scratch plane, then a second parallel phase writes a 5x5 binomial low-pass of it to the
+output, blended by chromaDenoise and clipped to +-chromaDenoiseLimit codes (edge protection). Luma is
+untouched. DebayerParams gains two trailing fields (defaults: off), so an IPA built without them keeps
+the filter off. CORE change: libcamera.so (and the IPA must be rebuilt against the new header to use it).
+---
+diff -urN a/include/libcamera/internal/a6l_chroma_denoise.h b/include/libcamera/internal/a6l_chroma_denoise.h
+--- a/include/libcamera/internal/a6l_chroma_denoise.h
++++ b/include/libcamera/internal/a6l_chroma_denoise.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <stdint.h>
++
++/*
++ * A6L round 3: chroma denoise of one interleaved CbCr (NV12 UV) row.
++ *
++ * 5x5 binomial low-pass ([1 4 6 4 1] x [1 4 6 4 1] / 256, i.e. two 3x3 binomial passes) per chroma channel on the
++ * half-resolution plane (about 10x10 luma pixels of support), then out = c + clamp(strength * (lowpass - c),
++ * +-limit). The clamp keeps saturated colour edges from bleeding: chroma noise is a few codes, real colour edges
++ * are tens of codes. Rows r[0..4] are the input rows y-2..y+2 (the caller replicates the plane border rows);
++ * columns are replicated per channel at the left/right border. width = bytes per row (even). tmp holds width
++ * uint16_t. strength256: 0..256, limit: 0..255. Luma is not touched.
++ *
++ * Integer only and branch-free in the inner loops, so clang auto-vectorises both passes for AArch64 NEON
++ * (vertical sum <= 16 * 255 = 4080, horizontal sum <= 16 * 4080 = 65280: uint16_t never overflows).
++ */
++static inline void a6l_chroma_denoise_row(const uint8_t *const r[5], uint8_t *out, unsigned int width,
++					  uint16_t *tmp, int strength256, int limit)
++{
++	const uint8_t *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3], *r4 = r[4];
++	for (unsigned int x = 0; x < width; x++)
++		tmp[x] = static_cast<uint16_t>(r0[x] + 4 * r1[x] + 6 * r2[x] + 4 * r3[x] + r4[x]);
++
++	auto px = [&](unsigned int x) {
++		const unsigned int a = x >= 4 ? x - 4 : (x & 1);
++		const unsigned int b = x >= 2 ? x - 2 : (x & 1);
++		const unsigned int d = x + 2 < width ? x + 2 : width - 2 + (x & 1);
++		const unsigned int e = x + 4 < width ? x + 4 : width - 2 + (x & 1);
++		return static_cast<unsigned int>(tmp[a] + 4 * tmp[b] + 6 * tmp[x] + 4 * tmp[d] + tmp[e]);
++	};
++	auto apply = [&](unsigned int x, unsigned int sum) {
++		const int c = r2[x];
++		const int f = static_cast<int>((sum + 128) >> 8);
++		int dlt = (f - c) * strength256 / 256;
++		dlt = dlt < -limit ? -limit : (dlt > limit ? limit : dlt);
++		out[x] = static_cast<uint8_t>(c + dlt);
++	};
++
++	const unsigned int edge = width < 8 ? width : 4;
++	for (unsigned int x = 0; x < edge; x++)
++		apply(x, px(x));
++	if (width >= 8) {
++		for (unsigned int x = 4; x < width - 4; x++) {
++			const unsigned int sum = static_cast<unsigned int>(tmp[x - 4] + 4 * tmp[x - 2] + 6 * tmp[x] +
++									    4 * tmp[x + 2] + tmp[x + 4]);
++			apply(x, sum);
++		}
++		for (unsigned int x = width - 4; x < width; x++)
++			apply(x, px(x));
++	}
++}
+diff -urN a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -25,6 +25,12 @@
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++	/*
++	 * A6L round 3: NV12 chroma denoise, set by the IPA. Appended last: an older IPA leaves the defaults (off).
++	 * chromaDenoise = blend strength 0..1 (0 = off), chromaDenoiseLimit = maximum change in 8-bit codes.
++	 */
++	float chromaDenoise = 0.0f;
++	float chromaDenoiseLimit = 6.0f;
+ };
+ 
+ } /* namespace libcamera */
+diff -urN a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -29,6 +29,7 @@
+ #include "libcamera/internal/a6l_quality_debug.h"
+ #include "libcamera/internal/a6l_stage_profile.h"
+ #include "libcamera/internal/a6l_nv12_pair.h"
++#include "libcamera/internal/a6l_chroma_denoise.h"
+ #include "libcamera/internal/a6l_raw10_bgr.h"
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+@@ -48,6 +49,7 @@
+ 
+ 	void configure(unsigned int yStart, unsigned int yEnd);
+ 	void process(uint32_t frame, const uint8_t *src, uint8_t *dst, uint8_t *dstUV);
++	void chromaPass(const uint8_t *srcUV, uint8_t *dstUV);
+ 
+ private:
+ 	void setupInputMemcpy(const uint8_t *linePointers[]);
+@@ -74,6 +76,7 @@
+ 	unsigned int lineBufferIndex_;
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	std::vector<uint8_t> rgbLines_[2];
++	std::vector<uint16_t> chromaTmp_; /* A6L round 3 */
+ 	bool enableInputMemcpy_;
+ 	A6LStageProfile stageProfile_{ false };
+ };
+@@ -1007,6 +1010,42 @@
+ 			<< " nv12_sample_calls=" << stageProfile_.calls(A6LStageProfile::Nv12);
+ }
+ 
++/*
++ * A6L round 3: second worker phase, filter the staged (unfiltered) CbCr plane into the output plane. Rows are
++ * claimed in chunks from nextRow_ (reset by DebayerCpu::process), every row reads only the complete staged
++ * plane, so chunk borders are seamless. Border rows/columns are replicated.
++ */
++void DebayerCpuThread::chromaPass(const uint8_t *srcUV, uint8_t *dstUV)
++{
++	const unsigned int stride = debayer_->outputConfig_.stride;
++	const unsigned int width = debayer_->window_.width;
++	const unsigned int rows = debayer_->window_.height / 2;
++	if (chromaTmp_.size() < width)
++		chromaTmp_.resize(width);
++
++	for (;;) {
++		const unsigned int begin = debayer_->nextRow_.fetch_add(DebayerCpu::kChromaChunkRows,
++								     std::memory_order_relaxed);
++		if (begin >= rows)
++			break;
++		const unsigned int end = std::min(begin + DebayerCpu::kChromaChunkRows, rows);
++		for (unsigned int y = begin; y < end; y++) {
++			const uint8_t *r[5];
++			for (int k = -2; k <= 2; k++) {
++				const int yy = std::clamp(static_cast<int>(y) + k, 0, static_cast<int>(rows) - 1);
++				r[k + 2] = srcUV + static_cast<size_t>(yy) * stride;
++			}
++			a6l_chroma_denoise_row(r, dstUV + static_cast<size_t>(y) * stride, width,
++					       chromaTmp_.data(), debayer_->chromaStrength_, debayer_->chromaLimit_);
++		}
++	}
++
++	debayer_->workPendingMutex_.lock();
++	debayer_->workPending_ &= ~(1 << threadIndex_);
++	debayer_->workPendingMutex_.unlock();
++	debayer_->workPendingCv_.notify_one();
++}
++
+ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst, uint8_t *dstUV)
+ {
+ 	unsigned int outputStride = debayer_->outputConfig_.stride;
+@@ -1360,17 +1399,43 @@
+ 		}
+ 	}
+ 
++	/* A6L round 3: chroma denoise stages the unfiltered CbCr plane, a second worker phase filters it */
++	chromaStrength_ = std::clamp(static_cast<int>(std::lround(params.chromaDenoise * 256.0f)), 0, 256);
++	chromaLimit_ = std::clamp(static_cast<int>(std::lround(params.chromaDenoiseLimit)), 0, 255);
++	const bool chromaPass = outUV && chromaStrength_ > 0 && chromaLimit_ > 0 && window_.height >= 4;
++	uint8_t *phase1UV = outUV;
++	if (chromaPass) {
++		const size_t uvBytes = static_cast<size_t>(outputConfig_.stride) * (window_.height / 2);
++		if (uvScratch_.size() < uvBytes)
++			uvScratch_.resize(uvBytes);
++		phase1UV = uvScratch_.data();
++	}
++
+ 	nextRow_.store(0, std::memory_order_relaxed);
+ 	const uint64_t workerStart = stage.start();
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     rawInput, out.planes()[0].data(), outUV);
++				     rawInput, out.planes()[0].data(), phase1UV);
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+ 		workPendingCv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(workPendingMutex_) {
+ 			return workPending_ == 0;
++		});
++	}
++
++	if (chromaPass) {
++		workPendingMutex_.lock();
++		workPending_ = (1 << threads_.size()) - 1;
++		workPendingMutex_.unlock();
++		nextRow_.store(0, std::memory_order_relaxed);
++		for (auto &thread : threads_)
++			thread->invokeMethod(&DebayerCpuThread::chromaPass, ConnectionTypeQueued,
++					     static_cast<const uint8_t *>(uvScratch_.data()), outUV);
++		MutexLocker locker(workPendingMutex_);
++		workPendingCv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(workPendingMutex_) {
++			return workPending_ == 0;
+ 		});
+ 	}
+ 
+diff -urN a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -152,6 +152,11 @@
+ 	LookupTable gammaLut_;
+ 	bool ccmEnabled_;
+ 	bool yuvOutput_ = false; /* A6L: NV12 output (RGB888 debayer + per line-pair conversion) */
++	/* A6L round 3: NV12 chroma denoise (second worker phase, unfiltered CbCr staged in uvScratch_) */
++	std::vector<uint8_t> uvScratch_;
++	int chromaStrength_ = 0;
++	int chromaLimit_ = 0;
++	static constexpr unsigned int kChromaChunkRows = 32;
+ 	DebayerParams params_;
+ 
+ 	debayerFn debayer0_;

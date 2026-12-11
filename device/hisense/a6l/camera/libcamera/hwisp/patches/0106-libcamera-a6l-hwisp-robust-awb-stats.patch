@@ -1,0 +1,127 @@
+diff -ruN a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+--- a/src/libcamera/software_isp/swstats_cpu.cpp	2026-10-06 23:02:24.000000000 +0200
++++ b/src/libcamera/software_isp/swstats_cpu.cpp	2026-10-09 08:46:56.069726099 +0200
+@@ -19,7 +19,12 @@
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <stdlib.h>
+ #include <libcamera/formats.h>
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
+ 
+ namespace libcamera {
+ 
+@@ -675,6 +680,22 @@
+  * statistics (8-bit RAW including the black level; Y histogram of 0.299R + 0.587G + 0.114B).
+  * The focus statistic (round 4) is computed in the linear RAW-green domain (see below), like the Bayer one.
+  */
++/* A6L camera-iq 0106: chromaticity grey world for the hw-ISP NV12 statistics (0 = legacy RAW sums) */
++static bool a6lRobustAwb()
++{
++	static const bool on = [] {
++		if (const char *e = getenv("LIBCAMERA_A6L_HWISP_AWB"); e && e[0])
++			return e[0] != '0';
++#if defined(__ANDROID__)
++		char prop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.awb", prop) > 0 && prop[0])
++			return prop[0] != '0';
++#endif
++		return false;	/* opt-in: colour after 0105 is close to stock warmth */
++	}();
++	return on;
++}
++
+ void SwStatsCpu::processNv12Frame(MappedFrameBuffer &in)
+ {
+ 	if (!yuvInverseValid_ || stats_.empty())
+@@ -687,6 +708,11 @@
+ 	const unsigned int step = window_.width > 2000 ? 8 : 4;
+ 	const float range = 255.0f - yuvBlack8_;
+ 	uint64_t sumR = 0, sumG = 0, sumB = 0;
++	/* A6L 0106: per-sample chromaticity sums, all usable samples (a*) and grey-zone samples (z*) */
++	constexpr float kGreyZone = 0.9f;
++	const bool robust = a6lRobustAwb();
++	double aR = 0, aG = 0, aB = 0, zR = 0, zG = 0, zB = 0;
++	uint64_t nAll = 0, nUse = 0, nZone = 0;
+ 
+ 	for (unsigned int y = window_.y; y < static_cast<unsigned int>(window_.y + window_.height); y += step) {
+ 		const uint8_t *row = yPlane + static_cast<size_t>(y) * stride_;
+@@ -697,15 +723,37 @@
+ 			const int U = uvRow[x & ~1U] - 128;
+ 			const int V = uvRow[(x & ~1U) + 1] - 128;
+ 			const float disp[3] = { Y + 1.402f * V, Y - 0.344136f * U - 0.714136f * V, Y + 1.772f * U };
+-			float lin[3], raw[3];
++			float lin[3], raw[3], wb[3];
+ 
+ 			for (unsigned int k = 0; k < 3; k++)
+ 				lin[k] = yuvLin_[std::clamp(static_cast<int>(disp[k] + 0.5f), 0, 255)];
+ 			for (unsigned int k = 0; k < 3; k++) {
+ 				const float pre = yuvInvCcm_[k][0] * lin[0] + yuvInvCcm_[k][1] * lin[1] +
+ 						  yuvInvCcm_[k][2] * lin[2];
++				wb[k] = pre;
+ 				raw[k] = std::clamp(pre * yuvInvGains_[k], 0.0f, 1.0f);
+ 			}
++			if (robust) {
++				nAll++;
++				const float dmax = std::max({ disp[0], disp[1], disp[2] });
++				const float s = raw[0] + raw[1] + raw[2];
++				if (dmax < 245.0f && dmax > 6.0f && s > 1e-4f) {
++					const float inv = 1.0f / s;
++					aR += raw[0] * inv;
++					aG += raw[1] * inv;
++					aB += raw[2] * inv;
++					nUse++;
++					const float g = std::max(wb[1], 1e-4f);
++					const float lr = std::log(std::max(wb[0], 1e-4f) / g);
++					const float lb = std::log(std::max(wb[2], 1e-4f) / g);
++					if (std::abs(lr) < kGreyZone && std::abs(lb) < kGreyZone) {
++						zR += raw[0] * inv;
++						zG += raw[1] * inv;
++						zB += raw[2] * inv;
++						nZone++;
++					}
++				}
++			}
+ 			const uint64_t r = static_cast<uint64_t>(yuvBlack8_ + raw[0] * range + 0.5f);
+ 			const uint64_t g = static_cast<uint64_t>(yuvBlack8_ + raw[1] * range + 0.5f);
+ 			const uint64_t b = static_cast<uint64_t>(yuvBlack8_ + raw[2] * range + 0.5f);
+@@ -756,6 +804,25 @@
+ 		}
+ 	}
+ 
++	/*
++	 * A6L 0106: keep sumG (AF / quality log use it); give R and B the sums whose ratios to the black-subtracted G
++	 * sum are the chromaticity grey-world ratios. The IPA subtracts black * samples from each sum.
++	 */
++	if (robust && nAll) {
++		const bool zone = nZone * 4 >= nAll;
++		const double cR = zone ? zR : aR, cG = zone ? zG : aG, cB = zone ? zB : aB;
++		if ((zone || nUse * 10 >= nAll) && cR > 0 && cG > 0 && cB > 0) {
++			const double blackSum = static_cast<double>(yuvBlack8_) * static_cast<double>(nAll);
++			const double gNet = std::max(static_cast<double>(sumG) - blackSum, 1.0);
++			sumR = static_cast<uint64_t>(blackSum + gNet * cR / cG + 0.5);
++			sumB = static_cast<uint64_t>(blackSum + gNet * cB / cG + 0.5);
++		}
++		if (!(logCount_++ % 75))
++			LOG(SwStatsCpu, Info) << "A6L_AWBSTATS samples " << nAll << " usable " << nUse << " grey-zone "
++					      << nZone << (zone ? " (zone)" : " (no zone)") << " chroma r/g "
++					      << (cG > 0 ? cR / cG : 0) << " b/g " << (cG > 0 ? cB / cG : 0);
++	}
++
+ 	stats.sum_.r() += sumR;
+ 	stats.sum_.g() += sumG;
+ 	stats.sum_.b() += sumB;
+diff -ruN a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h	2026-10-06 23:02:24.000000000 +0200
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h	2026-10-09 08:46:56.069826076 +0200
+@@ -130,6 +130,7 @@
+ 	float yuvBlack8_ = 16.0f;
+ 	unsigned int yuvHeight_ = 0;
+ 	bool yuvInverseValid_ = false;
++	unsigned int logCount_ = 0;	/* A6L 0106: A6L_AWBSTATS log rate */
+ 
+ 	processFrameFn processFrame_;
+ 

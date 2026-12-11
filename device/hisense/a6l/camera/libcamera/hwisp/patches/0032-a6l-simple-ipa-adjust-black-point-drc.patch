@@ -1,0 +1,106 @@
+From: A6L camera round 2
+Subject: [PATCH] ipa: simple: adjust: tuning-file black point and global DRC gamma
+
+Optional Adjust keys blackPoint (extra debayer black offset = tone-curve toe)
+and drcStrength/drcPivot (raise the gamma exponent by the Agc highlight cut).
+Requires 0030 and 0031 (activeState.agc.drcGain). Without the new keys the
+behaviour equals 0030+0031.
+---
+diff -urN a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -42,6 +42,26 @@
+ 				      0.0f, 2.0f);
+ 	defaultSaturation_ = std::clamp(tuningData["saturation"].get<float>().value_or(kDefaultSaturation),
+ 					0.0f, 2.0f);
++	/*
++	 * A6L tone extensions (patch 0032), all default off:
++	 *   blackPoint: 0.008  extra black offset, as a fraction of the
++	 *                      black-subtracted, white-balanced range, applied
++	 *                      to the debayer black level only (AWB/AGC
++	 *                      statistics keep the sensor black level).
++	 *                      Crushes the lowest levels (a toe, less noise).
++	 *   drcStrength: 0.6   fraction of the Agc highlight cut that is given
++	 *                      back to the midtones by raising the gamma
++	 *                      exponent (global DRC; needs Agc highlightQuantile).
++	 *   drcPivot: 0.18     linear level whose output the DRC tries to keep.
++	 * Adjust must come after BlackLevel in the tuning file (it adjusts the
++	 * black level BlackLevel::prepare() wrote).
++	 */
++	blackPoint_ = std::clamp(tuningData["blackPoint"].get<float>().value_or(0.0f),
++				 0.0f, 0.1f);
++	drcStrength_ = std::clamp(tuningData["drcStrength"].get<float>().value_or(0.0f),
++				  0.0f, 1.0f);
++	drcPivot_ = std::clamp(tuningData["drcPivot"].get<float>().value_or(0.18f),
++			       0.02f, 0.5f);
+ 
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, defaultGamma_);
+@@ -55,7 +75,9 @@
+ 		<< "Defaults: gamma " << defaultGamma_
+ 		<< ", contrast " << defaultContrast_
+ 		<< ", saturation " << defaultSaturation_
+-		<< (context.ccmEnabled ? "" : " (saturation inactive: no Ccm)");
++		<< (context.ccmEnabled ? "" : " (saturation inactive: no Ccm)")
++		<< ", blackPoint " << blackPoint_
++		<< ", drcStrength " << drcStrength_ << " (pivot " << drcPivot_ << ")";
+ 	return 0;
+ }
+ 
+@@ -130,9 +152,40 @@
+ 		frameContext.saturation = saturation;
+ 	}
+ 
+-	params->gamma = 1.0 / context.activeState.knobs.gamma;
++	/*
++	 * A6L global DRC: when Agc holds the exposure drcGain below its mean
++	 * target to protect highlights, raise the gamma exponent so that the
++	 * drcPivot level keeps (drcStrength of) its nominal output:
++	 *   (pivot / drc)^(1 / g') = pivot^(1 / g)  =>  g' = g * ln(pivot / drc) / ln(pivot)
++	 * Quantised to 0.01 so small drc changes do not rebuild the LUTs.
++	 */
++	float gamma = context.activeState.knobs.gamma;
++	const double drc = context.activeState.agc.drcGain;
++	if (drcStrength_ > 0.0f && std::isfinite(drc) && drc > 1.0) {
++		const double k = std::log(drcPivot_ / std::min(drc, 8.0)) / std::log(drcPivot_);
++		gamma = std::clamp(static_cast<float>(gamma * std::pow(k, drcStrength_)), 0.1f, 10.0f);
++		gamma = std::round(gamma * 100.0f) / 100.0f;
++		frameContext.gamma = gamma;
++	}
++
++	params->gamma = 1.0 / gamma;
+ 	const float contrast = context.activeState.knobs.contrast.value_or(defaultContrast_);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
++
++	/*
++	 * A6L black point: extra offset on the debayer black level only. The
++	 * debayer subtracts the black level before the AWB gains, so divide
++	 * the offset by each channel gain to make it equal for all channels
++	 * after white balance (a common raw offset would tint shadows green).
++	 */
++	if (blackPoint_ > 0.0f) {
++		const RGB<float> &gains = context.activeState.awb.gains;
++		for (unsigned int i = 0; i < 3; i++) {
++			const float gain = std::max(gains[i], 0.25f);
++			params->blackLevel[i] +=
++				blackPoint_ / gain * (1.0f - params->blackLevel[i]);
++		}
++	}
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff -urN a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -48,6 +48,11 @@
+ 	float defaultGamma_ = kDefaultGamma;
+ 	float defaultContrast_ = 1.0f;
+ 	float defaultSaturation_ = 1.0f;
++
++	/* A6L: tone-curve extensions from the tuning file (Adjust: blackPoint/drc*) */
++	float blackPoint_ = 0.0f;
++	float drcStrength_ = 0.0f;
++	float drcPivot_ = 0.18f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

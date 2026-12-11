@@ -1,0 +1,568 @@
+diff -ruN a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -14,6 +14,7 @@
+ #include <stdint.h>
+ #include <string>
+ #include <tuple>
++#include <utility>
+ #include <vector>
+ 
+ #include <libcamera/base/class.h>
+@@ -101,6 +102,21 @@
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+ 	void inputReady(FrameBuffer *input);
+ 	void outputReady(FrameBuffer *output);
++	/* A6L camera-iq 0109: tap to focus, AfWindows (sensor active-array pixels) -> statistics frame */
++	Rectangle afWindowToFrame(const Rectangle &window) const;
++	struct AfFrameMap {
++		Rectangle analogCrop;	/* sensor read-out area, active-array pixels */
++		Size compose;		/* sensor frame scaled (aspect kept) to cover the output */
++		Point crop;		/* top-left of the statistics frame in the scaled frame */
++		Size frame;		/* statistics frame */
++		bool valid = false;
++	} afMap_;
++	int32_t afMetering_ = 0;	/* controls::AfMeteringAuto */
++	Rectangle afRequested_;		/* AfWindows[0] of the last request that carried AfWindows */
++	Rectangle afQueued_;		/* statistics window of the last queued request (null = default) */
++	Rectangle afCurrent_;		/* statistics window of the frame being processed */
++	Rectangle afApplied_;		/* last window sent to the debayer */
++	std::deque<std::pair<uint32_t, Rectangle>> afChanges_;	/* (first frame, window) */
+ 	std::unique_ptr<Debayer> debayer_;
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+diff -ruN a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -56,6 +56,8 @@
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
++	/* A6L camera-iq 0109: AF sharpness window (statistics frame coordinates), null = centre half x half */
++	void setAfWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+@@ -142,6 +144,8 @@
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
++	/* A6L camera-iq 0109: AF sharpness window (NV12 statistics), null = centre half x half of window_ */
++	Rectangle afWindow_;
+ 
+ 	Size patternSize_;
+ 
+diff -ruN a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -1033,8 +1033,15 @@
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AWB_AVAILABLE_MODES,
+ 				  availableAwbModes);
+ 
++	/* A6L camera-iq 0109: one AF region (tap to focus) when the camera has AF and the IPA takes AfWindows */
++	const bool hasAfWindows = hasAf && controlsInfo.find(&controls::AfWindows) != controlsInfo.end() &&
++				  controlsInfo.find(&controls::AfMetering) != controlsInfo.end();
++	if (hasAfWindows) {
++		availableRequestKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
++		availableResultKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
++	}
+ 	std::vector<int32_t> availableMaxRegions = {
+-		0, 0, 0,
++		0, 0, hasAfWindows ? 1 : 0,
+ 	};
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_MAX_REGIONS,
+ 				  availableMaxRegions);
+@@ -1563,7 +1570,7 @@
+ 	 * CameraMetadata is capable of resizing the container on the fly, if
+ 	 * adding a new entry will exceed its capacity.
+ 	 */
+-	auto requestTemplate = std::make_unique<CameraMetadata>(22, 38);
++	auto requestTemplate = std::make_unique<CameraMetadata>(26, 72);	/* A6L camera-iq 0109: + AF regions, margin */
+ 	if (!requestTemplate->isValid()) {
+ 		return nullptr;
+ 	}
+@@ -1623,6 +1630,15 @@
+ 	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AF_TRIGGER, afTrigger);
+ 
++	/* A6L camera-iq 0109: default AF region = whole active array, weight 0 (no specific region) */
++	camera_metadata_ro_entry_t maxRegions, activeArray;
++	if (staticMetadata_->getEntry(ANDROID_CONTROL_MAX_REGIONS, &maxRegions) && maxRegions.count >= 3 &&
++	    maxRegions.data.i32[2] > 0 &&
++	    staticMetadata_->getEntry(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, &activeArray) && activeArray.count >= 4) {
++		const int32_t afRegion[] = { 0, 0, activeArray.data.i32[2], activeArray.data.i32[3], 0 };
++		requestTemplate->addEntry(ANDROID_CONTROL_AF_REGIONS, afRegion);
++	}
++
+ 	uint8_t awbMode = ANDROID_CONTROL_AWB_MODE_AUTO;
+ 	requestTemplate->addEntry(ANDROID_CONTROL_AWB_MODE, awbMode);
+ 
+diff -ruN a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <fstream>
++#include <optional>
+ #include <set>
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -1057,6 +1058,8 @@
+ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ {
+ 	const CameraMetadata &settings = descriptor->settings_;
++	descriptor->a6lAfLocked_ = afLocked_;	/* A6L camera-iq 0109 */
++	descriptor->a6lAfTriggered_ = afTriggered_;
+ 	if (!settings.isValid())
+ 		return 0;
+ 
+@@ -1099,14 +1102,21 @@
+ 		case ANDROID_CONTROL_AF_MODE_AUTO:
+ 		case ANDROID_CONTROL_AF_MODE_MACRO:
+ 			afLocked_ = false;
++			/* A6L camera-iq 0109: INACTIVE until a trigger after entering AUTO/MACRO */
++			if (afLastMode_ != ANDROID_CONTROL_AF_MODE_AUTO && afLastMode_ != ANDROID_CONTROL_AF_MODE_MACRO)
++				afTriggered_ = false;
+ 			controls.set(controls::AfMode, controls::AfModeAuto);
+-			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START)
++			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START) {
+ 				controls.set(controls::AfTrigger, controls::AfTriggerStart);
+-			else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
++				afTriggered_ = true;
++			} else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
+ 				controls.set(controls::AfTrigger, controls::AfTriggerCancel);
++				afTriggered_ = false;
++			}
+ 			break;
+ 		case ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO:
+ 		case ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE:
++			afTriggered_ = false;
+ 			if (trigger == ANDROID_CONTROL_AF_TRIGGER_START)
+ 				afLocked_ = true;
+ 			else if (trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
+@@ -1116,6 +1126,7 @@
+ 			break;
+ 		default: {
+ 			afLocked_ = false;
++			afTriggered_ = false;
+ 			controls.set(controls::AfMode, controls::AfModeManual);
+ 			camera_metadata_ro_entry_t dist;
+ 			if (settings.getEntry(ANDROID_LENS_FOCUS_DISTANCE, &dist))
+@@ -1123,9 +1134,40 @@
+ 			break;
+ 		}
+ 		}
++		afLastMode_ = afMode;
+ 	}
+ 
+ 	/*
++	 * A6L camera-iq 0109: tap to focus. ANDROID_CONTROL_AF_REGIONS (active-array coordinates, which are also the
++	 * libcamera ScalerCrop / AfWindows coordinates; xmax/ymax exclusive; weight 0 = ignored): the first weighted
++	 * region, clamped to the active array -> AfMetering Windows + AfWindows; no usable region -> AfMetering Auto
++	 * (the centre window). The pipeline maps the window into the statistics frame.
++	 */
++	if (camera_->controls().count(&controls::AfWindows) && camera_->controls().count(&controls::AfMetering)) {
++		std::optional<Rectangle> afWindow;
++		if (settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry)) {
++			const auto areas = camera_->properties().get(properties::PixelArrayActiveAreas);
++			const int32_t aw = areas && !areas->empty() ? static_cast<int32_t>((*areas)[0].width) : INT32_MAX;
++			const int32_t ah = areas && !areas->empty() ? static_cast<int32_t>((*areas)[0].height) : INT32_MAX;
++			for (size_t i = 0; i + 5 <= entry.count && !afWindow; i += 5) {
++				const int32_t *r = entry.data.i32 + i;
++				if (r[4] <= 0)
++					continue;
++				const int32_t x0 = std::clamp(r[0], 0, aw), x1 = std::clamp(r[2], 0, aw);
++				const int32_t y0 = std::clamp(r[1], 0, ah), y1 = std::clamp(r[3], 0, ah);
++				if (x1 > x0 && y1 > y0)
++					afWindow = Rectangle(x0, y0, static_cast<unsigned int>(x1 - x0),
++							     static_cast<unsigned int>(y1 - y0));
++			}
++		}
++		controls.set(controls::AfMetering, afWindow ? controls::AfMeteringWindows : controls::AfMeteringAuto);
++		if (afWindow)
++			controls.set(controls::AfWindows, Span<const Rectangle>(&*afWindow, 1));
++	}
++	descriptor->a6lAfLocked_ = afLocked_;
++	descriptor->a6lAfTriggered_ = afTriggered_;
++
++	/*
+ 	 * A6L round 7: the requested AE frame-rate range bounds the frame duration. The simple IPA lengthens frames
+ 	 * in low light only up to its maximum: [15,30] (preview/still templates) allows 15 fps, [30,30] (video
+ 	 * template, CameraX recording) keeps 30 fps.
+@@ -1817,7 +1859,7 @@
+ 	 * Total bytes for JPEG metadata: 82
+ 	 */
+ 	std::unique_ptr<CameraMetadata> resultMetadata =
+-		std::make_unique<CameraMetadata>(88, 166);
++		std::make_unique<CameraMetadata>(90, 200);	/* A6L camera-iq 0109: + AF regions (int32[5] = 24 aligned bytes), margin */
+ 	if (!resultMetadata->isValid()) {
+ 		LOG(HAL, Error) << "Failed to allocate result metadata";
+ 		return nullptr;
+@@ -1883,7 +1925,7 @@
+ 		if (!libAfState || afMode == ANDROID_CONTROL_AF_MODE_OFF ||
+ 		    afMode == ANDROID_CONTROL_AF_MODE_EDOF) {
+ 			afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+-		} else if (continuous && !afLocked_) {
++		} else if (continuous && !descriptor.a6lAfLocked_) {
+ 			afState = s == controls::AfStateScanning ? ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN
+ 				: s == controls::AfStateFocused ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
+ 				: s == controls::AfStateFailed ? ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED
+@@ -1892,11 +1934,14 @@
+ 			afState = s == controls::AfStateScanning ? ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN
+ 				: s == controls::AfStateFocused ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
+ 				: ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
++		} else if (!descriptor.a6lAfTriggered_) {
++			/* A6L camera-iq 0109: AUTO/MACRO before AF_TRIGGER_START, after CANCEL or a mode change */
++			afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+ 		} else {
++			/* after a trigger the scan always ends locked (focused or not) */
+ 			afState = s == controls::AfStateScanning ? ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN
+ 				: s == controls::AfStateFocused ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
+-				: s == controls::AfStateFailed ? ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+-				: ANDROID_CONTROL_AF_STATE_INACTIVE;
++				: ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+ 		}
+ 		if (libAfState && s == controls::AfStateScanning)
+ 			a6lLensState = ANDROID_LENS_STATE_MOVING;
+@@ -1908,6 +1953,11 @@
+ 			resultMetadata->addEntry(ANDROID_LENS_FOCUS_DISTANCE, *libLensPos);
+ 	}
+ 
++	/* A6L camera-iq 0109: the AF regions in use (as requested; the pipeline clamps them to the output) */
++	if (camera_->controls().count(&controls::AfWindows) &&
++	    settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry) && entry.count >= 5)
++		resultMetadata->addEntry(ANDROID_CONTROL_AF_REGIONS, entry.data.i32, entry.count - entry.count % 5);
++
+ 	value = ANDROID_CONTROL_AWB_MODE_AUTO;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AWB_MODE, value);
+ 
+diff -ruN a/src/android/camera_device.h b/src/android/camera_device.h
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -111,6 +111,9 @@
+ 
+ 	/* A6L AF: AF_TRIGGER_START received in a continuous AF mode (lock until CANCEL) */
+ 	std::atomic<bool> afLocked_{ false };
++	/* A6L camera-iq 0109: AF_TRIGGER_START seen in AUTO/MACRO since entering that mode or the last CANCEL */
++	std::atomic<bool> afTriggered_{ false };
++	uint8_t afLastMode_ = 0;	/* ANDROID_CONTROL_AF_MODE_OFF */
+ 
+ 	libcamera::Mutex stateMutex_; /* Protects access to the camera state. */
+ 	State state_ LIBCAMERA_TSA_GUARDED_BY(stateMutex_);
+diff -ruN a/src/android/camera_metadata.cpp b/src/android/camera_metadata.cpp
+--- a/src/android/camera_metadata.cpp
++++ b/src/android/camera_metadata.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "camera_metadata.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ using namespace libcamera;
+@@ -89,13 +91,14 @@
+ 
+ 	size_t currentEntryCount = get_camera_metadata_entry_count(metadata_);
+ 	size_t currentEntryCapacity = get_camera_metadata_entry_capacity(metadata_);
++	/* A6L camera-iq 0109: at least what is needed (2x alone fails from a 0 capacity or for a large entry) */
+ 	size_t newEntryCapacity = currentEntryCapacity < currentEntryCount + count ?
+-				  currentEntryCapacity * 2 : currentEntryCapacity;
++				  std::max(currentEntryCapacity * 2, currentEntryCount + count) : currentEntryCapacity;
+ 
+ 	size_t currentDataCount = get_camera_metadata_data_count(metadata_);
+ 	size_t currentDataCapacity = get_camera_metadata_data_capacity(metadata_);
+ 	size_t newDataCapacity = currentDataCapacity < currentDataCount + size ?
+-				 currentDataCapacity * 2 : currentDataCapacity;
++				 std::max(currentDataCapacity * 2, currentDataCount + size) : currentDataCapacity;
+ 
+ 	if (newEntryCapacity > currentEntryCapacity ||
+ 	    newDataCapacity > currentDataCapacity) {
+@@ -147,7 +150,14 @@
+ 	if (!valid_)
+ 		return false;
+ 
+-	if (!resize(1, count * elementSize)) {
++	/*
++	 * A6L camera-iq 0109: the data area really used by the entry (0 when it fits inline in 4 bytes, else rounded up
++	 * to the 8-byte data alignment), not count * elementSize.
++	 */
++	const int type = get_camera_metadata_tag_type(tag);
++	const size_t dataSize = type >= 0 ? calculate_camera_metadata_entry_data_size(static_cast<uint8_t>(type), count)
++					  : count * elementSize;
++	if (!resize(1, dataSize)) {
+ 		LOG(CameraMetadata, Error) << "Failed to resize";
+ 		valid_ = false;
+ 		return false;
+@@ -199,7 +209,7 @@
+ 	size_t newSize =
+ 		calculate_camera_metadata_entry_data_size(entry.type,
+ 							  count);
+-	size_t sizeIncrement = newSize - oldSize > 0 ? newSize - oldSize : 0;
++	size_t sizeIncrement = newSize > oldSize ? newSize - oldSize : 0;	/* A6L camera-iq 0109: no size_t wrap */
+ 	if (!resize(0, sizeIncrement)) {
+ 		LOG(CameraMetadata, Error) << "Failed to resize";
+ 		valid_ = false;
+diff -ruN a/src/android/camera_request.h b/src/android/camera_request.h
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -90,6 +90,10 @@
+ 	bool complete_ = false;
+ 	Status status_ = Status::Success;
+ 
++	/* A6L camera-iq 0109: CameraDevice AF lock / trigger state when this request was queued (for its result) */
++	bool a6lAfLocked_ = false;
++	bool a6lAfTriggered_ = false;
++
+ private:
+ 	LIBCAMERA_DISABLE_COPY(Camera3RequestDescriptor)
+ };
+diff -ruN a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -51,6 +51,8 @@
+ 	virtual uint32_t preferredInputStride([[maybe_unused]] const PixelFormat &inputFormat, [[maybe_unused]] const Size &size) { return 0; }
+ 
+ 	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) = 0;
++	/* A6L camera-iq 0109: AF statistics window for the next process() calls (frame coordinates, null = default) */
++	virtual void setAfWindow([[maybe_unused]] const Rectangle &window) {}
+ 	virtual int start() { return 0; }
+ 	virtual void stop() {}
+ 
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.h b/src/libcamera/software_isp/debayer_hwisp.h
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -81,6 +81,7 @@
+ 	std::tuple<unsigned int, unsigned int>
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
++	void setAfWindow(const Rectangle &window) override { stats_->setAfWindow(window); }	/* A6L camera-iq 0109 */
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
+diff -ruN a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -19,6 +19,7 @@
+ #include <libcamera/base/thread.h>
+ #include <libcamera/base/utils.h>
+ 
++#include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+ #include <libcamera/formats.h>
+ #include <libcamera/stream.h>
+@@ -337,6 +338,42 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * A6L camera-iq 0109: geometry from the sensor active array to the statistics frame. On the hw-ISP path (NV12
++	 * input) the VFE scales the sensor frame keeping its aspect ratio to cover the output and crops the centre (the
++	 * same computation as SimplePipelineHandler::configure() for the PIX subdev compose/crop); on the CPU path the
++	 * statistics frame is the sensor frame.
++	 */
++	afMap_ = {};
++	afMetering_ = controls::AfMeteringAuto;
++	afRequested_ = afQueued_ = afCurrent_ = afApplied_ = Rectangle();
++	afChanges_.clear();
++	{
++		const Rectangle &ac = configInfo.sensorInfo.analogCrop;
++		const Size &in = configInfo.sensorInfo.outputSize;
++		const Size &out = inputCfg.size;
++		if (!ac.isNull() && !in.isNull() && !out.isNull()) {
++			Size compose = in;
++			if (inputCfg.pixelFormat == formats::NV12) {
++				const uint64_t sx = static_cast<uint64_t>(out.width) * in.height;
++				const uint64_t sy = static_cast<uint64_t>(out.height) * in.width;
++				compose = sx >= sy
++					? Size(out.width, (in.height * out.width / in.width + 1) & ~1U)
++					: Size((in.width * out.height / in.height + 1) & ~1U, out.height);
++				compose.width = std::clamp(compose.width, out.width, std::max(out.width, in.width));
++				compose.height = std::clamp(compose.height, out.height, std::max(out.height, in.height));
++			}
++			afMap_.analogCrop = ac;
++			afMap_.compose = compose;
++			afMap_.crop = Point(compose.width > out.width ? ((compose.width - out.width) / 2) & ~1U : 0,
++					    compose.height > out.height ? ((compose.height - out.height) / 2) & ~1U : 0);
++			afMap_.frame = out;
++			afMap_.valid = true;
++			LOG(SoftwareIsp, Info) << "A6L_AFWIN map: analogue crop " << ac << ", sensor " << in
++					       << " -> " << compose << " -> crop " << afMap_.crop << "/" << out;
++		}
++	}
++
+ 	LOG(SoftwareIsp, Info) << "A6L statistics ownership proxy="
+ 		<< (dynamic_cast<ipa::soft::IPAProxySoftIsolated *>(ipa_.get())
+ 		    ? "isolated" : "trusted-threaded");
+@@ -377,9 +414,56 @@
+  */
+ void SoftwareIsp::queueRequest(const uint32_t frame, const ControlList &controls)
+ {
++	/*
++	 * A6L camera-iq 0109: AfMetering / AfWindows are sticky. The statistics of frame N use the window of the last
++	 * request <= N that changed it (processNext()); the IPA discards older AF statistics with the same rule.
++	 */
++	const auto metering = controls.get(controls::AfMetering);
++	const auto windows = controls.get(controls::AfWindows);
++	if (metering || windows) {
++		if (metering)
++			afMetering_ = *metering;
++		if (windows)
++			afRequested_ = windows->empty() ? Rectangle() : (*windows)[0];
++		const Rectangle win = afMetering_ == controls::AfMeteringWindows ? afWindowToFrame(afRequested_)
++										: Rectangle();
++		if (win != afQueued_) {
++			afQueued_ = win;
++			afChanges_.emplace_back(frame, win);
++			LOG(SoftwareIsp, Info) << "A6L_AFWIN frame " << frame << " metering " << afMetering_
++					       << " window " << afRequested_ << " -> stats " << win;
++		}
++	}
++
+ 	ipa_->queueRequest(frame, controls);
+ }
+ 
++/*
++ * A6L camera-iq 0109: AfWindows rectangle (active-array pixels, the Android active array and libcamera ScalerCrop
++ * coordinates) to the statistics frame, intersected with it; null if outside the output (the AfWindows rule: an empty
++ * window is ignored) or before configure().
++ */
++Rectangle SoftwareIsp::afWindowToFrame(const Rectangle &window) const
++{
++	if (!afMap_.valid || window.isNull())
++		return Rectangle();
++
++	const Rectangle &ac = afMap_.analogCrop;
++	const double kx = static_cast<double>(afMap_.compose.width) / ac.width;
++	const double ky = static_cast<double>(afMap_.compose.height) / ac.height;
++	const double fw = afMap_.frame.width, fh = afMap_.frame.height;
++	const double x0 = std::clamp((window.x - ac.x) * kx - afMap_.crop.x, 0.0, fw);
++	const double x1 = std::clamp((window.x + static_cast<double>(window.width) - ac.x) * kx - afMap_.crop.x, 0.0, fw);
++	const double y0 = std::clamp((window.y - ac.y) * ky - afMap_.crop.y, 0.0, fh);
++	const double y1 = std::clamp((window.y + static_cast<double>(window.height) - ac.y) * ky - afMap_.crop.y, 0.0, fh);
++	if (x1 - x0 < 2.0 || y1 - y0 < 2.0)
++		return Rectangle();
++
++	return Rectangle(static_cast<int>(std::lround(x0)), static_cast<int>(std::lround(y0)),
++			 static_cast<unsigned int>(std::lround(x1 - x0)),
++			 static_cast<unsigned int>(std::lround(y1 - y0)));
++}
++
+ /**
+  * \brief Queue buffers to Software ISP
+  * \param[in] frame The frame number
+@@ -476,6 +560,10 @@
+ 	Thread::current()->dispatchMessages(Message::Type::InvokeMessage, this);
+ 	statsOwnership_.clearAfterDrain();
+ 	pendingProcessing_.clear();
++	/* A6L camera-iq 0109: the newest window stays in force (frame numbers restart with the next session) */
++	if (!afChanges_.empty())
++		afCurrent_ = afChanges_.back().second;
++	afChanges_.clear();
+ 
+ 	for (auto buffer : queuedOutputBuffers_) {
+ 		buffer->_d()->cancel();
+@@ -514,6 +602,15 @@
+ 	const uint64_t begin = profile.start();
+ 	const unsigned int sequence = profile.enabled() ? job.input->metadata().sequence : 0;
+ 	ipa_->computeParams(job.frame);
++	/* A6L camera-iq 0109: AF statistics window of this frame (queued before process(): same thread, in order) */
++	while (!afChanges_.empty() && afChanges_.front().first <= job.frame) {
++		afCurrent_ = afChanges_.front().second;
++		afChanges_.pop_front();
++	}
++	if (afCurrent_ != afApplied_) {
++		afApplied_ = afCurrent_;
++		debayer_->invokeMethod(&Debayer::setAfWindow, ConnectionTypeQueued, afApplied_);
++	}
+ 	debayer_->invokeMethod(&Debayer::process, ConnectionTypeQueued,
+ 			       job.frame, job.input, job.output, debayerParams_);
+ 	profile.add(A6LStageProfile::Total, begin);
+diff -ruN a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -518,6 +518,7 @@
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
+ 	sharpRow_.assign(statsBufferCount, 0);
++	afWindow_ = Rectangle();	/* A6L camera-iq 0109 */
+ 
+ 	/* A6L hw-ISP: NV12 from the VFE PIX path, converted back to RAW-domain statistics */
+ 	if (inputCfg.pixelFormat == formats::NV12) {
+@@ -633,6 +634,37 @@
+ 	window_.height &= ~(patternSize_.height - 1);
+ }
+ 
++/**
++ * \brief A6L camera-iq 0109: set the AF sharpness window
++ * \param[in] window The window in statistics frame coordinates, a null rectangle for the default
++ *
++ * Used by the NV12 (hw-ISP) statistics only. The default is the centre half x half of the statistics window. A
++ * window is enlarged to at least 1/5 of the statistics window in each direction around its centre and moved inside
++ * it. Call after setWindow(); configure() restores the default.
++ */
++void SwStatsCpu::setAfWindow(const Rectangle &window)
++{
++	if (window.isNull() || window_.width < 10 || window_.height < 10) {
++		afWindow_ = Rectangle();
++		LOG(SwStatsCpu, Info) << "A6L_AFWIN stats window default (centre half)";
++		return;
++	}
++
++	const int64_t fx = window_.x, fy = window_.y;
++	const int64_t fw = window_.width, fh = window_.height;
++	const int64_t w = std::clamp<int64_t>(window.width, fw / 5, fw);
++	const int64_t h = std::clamp<int64_t>(window.height, fh / 5, fh);
++	const int64_t cx = static_cast<int64_t>(window.x) + window.width / 2;
++	const int64_t cy = static_cast<int64_t>(window.y) + window.height / 2;
++	const int64_t x = std::clamp<int64_t>(cx - w / 2, fx, fx + fw - w);
++	const int64_t y = std::clamp<int64_t>(cy - h / 2, fy, fy + fh - h);
++
++	afWindow_ = Rectangle(static_cast<int>(x & ~1LL), static_cast<int>(y & ~1LL),
++			      static_cast<unsigned int>(w & ~1LL), static_cast<unsigned int>(h & ~1LL));
++	LOG(SwStatsCpu, Info) << "A6L_AFWIN stats window " << afWindow_ << " (requested " << window
++			      << ", frame " << window_ << ")";
++}
++
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ {
+ 	const uint8_t *src = in.planes()[0].data();
+@@ -778,10 +810,24 @@
+ 	 */
+ 	const unsigned int dist = window_.width > 2000 ? 4 : 2;
+ 	const float linScale = range * yuvInvGains_[1];
+-	const unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
+-	const unsigned int sx1 = window_.x + window_.width * 3 / 4;
+-	const unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
+-	const unsigned int sy1 = window_.y + window_.height * 3 / 4;
++	unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
++	unsigned int sx1 = window_.x + window_.width * 3 / 4;
++	unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
++	unsigned int sy1 = window_.y + window_.height * 3 / 4;
++	unsigned int sharpStep = step;
++	/*
++	 * A6L camera-iq 0109: tap to focus: the AF window of this frame (clamped and at least 1/5 of the frame each way
++	 * by setAfWindow()). A window less than half the frame high samples twice as many rows, so the number of
++	 * differences stays close to the centre-window case.
++	 */
++	if (!afWindow_.isNull()) {
++		sx0 = static_cast<unsigned int>(afWindow_.x) & ~1U;
++		sx1 = afWindow_.x + afWindow_.width;
++		sy0 = static_cast<unsigned int>(afWindow_.y) & ~1U;
++		sy1 = afWindow_.y + afWindow_.height;
++		if (afWindow_.height * 2 < window_.height)
++			sharpStep = std::max(2U, step / 2);
++	}
+ 	const auto linY = [&](float code) {
+ 		const int i = std::clamp(static_cast<int>(code), 0, 254);
+ 		const float f = code - static_cast<float>(i);
+@@ -789,7 +835,7 @@
+ 	};
+ 	double sharpSum = 0.0;
+ 	uint32_t sharpCount = 0;
+-	for (unsigned int y = sy0; y + 1 < sy1; y += step) {
++	for (unsigned int y = sy0; y + 1 < sy1; y += sharpStep) {
+ 		const uint8_t *r0 = yPlane + static_cast<size_t>(y) * stride_;
+ 		const uint8_t *r1 = r0 + stride_;
+ 		float prev = -1.0f;

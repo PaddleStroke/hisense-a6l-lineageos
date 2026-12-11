@@ -1,0 +1,169 @@
+From: A6L camera round 3
+Subject: [PATCH] ipa: simple: agc: tuning-file convergence speed, one-step exposure+gain split, update spacing
+
+convergence (step exponent, default 0.5 = the deployed sqrt), maxStep (default 1.5),
+splitExposureGain (apply the whole factor in one update: exposure to its maximum, then gain, and the
+reverse when too bright; default off = exposure OR gain per update) and updateInterval (minimum
+frames between updates, default 0). Defaults reproduce the deployed behaviour. Applies on 0030-0033.
+---
+diff -urN a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -71,12 +71,28 @@
+ 				      0.1, 1.0);
+ 	highlightMaxCut_ = std::clamp(tuningData["highlightMaxCut"].get<double>().value_or(1.0),
+ 				      0.0, 3.0);
++	/*
++	 * A6L round 3: convergence speed, e.g.
++	 *   convergence: 0.9        # step = (target/mean)^convergence; 0.5 (sqrt) is the deployed damping
++	 *   maxStep: 4.0            # per-update factor limit (deployed 1.5 = 0.58 EV)
++	 *   splitExposureGain: true # one update applies the whole factor: exposure up to its
++	 *                           # maximum and the rest as gain (and the reverse when too bright);
++	 *                           # deployed: exposure OR gain per update
++	 *   updateInterval: 0       # minimum frames between updates (use 4 if stats come every
++	 *                           # 2 frames, so a decision never sees a not-yet-effective exposure)
++	 */
++	convergence_ = std::clamp(tuningData["convergence"].get<double>().value_or(0.5), 0.1, 1.0);
++	maxStep_ = std::clamp(tuningData["maxStep"].get<double>().value_or(kMaxFactor), 1.05, 8.0);
++	splitExposureGain_ = tuningData["splitExposureGain"].get<bool>().value_or(false);
++	updateInterval_ = std::clamp(tuningData["updateInterval"].get<uint32_t>().value_or(0u), 0u, 64u);
+ 
+ 	LOG(IPASoftExposure, Info)
+ 		<< "Target " << target_ << " (low light " << lowLightTarget_
+ 		<< " at gain " << lowLightGainStart_ << "-" << lowLightGainEnd_
+ 		<< "), highlight q" << highlightQuantile_ << " <= " << highlightTarget_
+-		<< " of white, max cut " << highlightMaxCut_ << " EV";
++		<< " of white, max cut " << highlightMaxCut_ << " EV"
++		<< ", convergence " << convergence_ << " max step " << maxStep_
++		<< " split " << splitExposureGain_ << " interval " << updateInterval_;
+ 	return 0;
+ }
+ 
+@@ -87,6 +103,8 @@
+ 	aeState_ = controls::AeStateSearching;
+ 	drcGain_ = 1.0;
+ 	context.activeState.agc.drcGain = 1.0;
++	updated_ = false;
++	lastUpdateFrame_ = 0;
+ 	return 0;
+ }
+ 
+@@ -133,7 +151,18 @@
+ 	 * No new tone target, cadence or exposure/gain ceiling is introduced. */
+ 	const double floor = 1.0 / (255.0 - context.activeState.blc.level);
+ 	const double ratio = target / std::max(exposureMSV, floor);
+-	const double factor = std::clamp(std::sqrt(ratio), 1.0 / kMaxFactor, kMaxFactor);
++	/* A6L round 3: ratio^convergence_ within maxStep_ (defaults: sqrt within 1.5 = deployed) */
++	const double factor = std::clamp(convergence_ == 0.5 ? std::sqrt(ratio)
++							     : std::pow(ratio, convergence_),
++					 1.0 / maxStep_, maxStep_);
++
++	if (splitExposureGain_) {
++		updateExposureSplit(context, frameContext, factor);
++		LOG(IPASoftExposure, Debug)
++			<< "exposureMSV " << exposureMSV << " error " << error << " factor " << factor
++			<< " exp " << exposure << " again " << again << " (split)";
++		return;
++	}
+ 
+ 	if (factor > 1.0f) {
+ 		/* Scene too dark: increase exposure first, then gain. */
+@@ -176,8 +205,56 @@
+ 		<< " exp " << exposure << " again " << again;
+ }
+ 
++/*
++ * A6L round 3: apply the whole factor in one update. Too dark: exposure up to its maximum, the remainder as
++ * analogue gain. Too bright: gain down to 1x (again10), the remainder as exposure. Same clamps, same minimum
++ * gain step and at least one exposure line of progress as the deployed code.
++ */
++void Agc::updateExposureSplit(IPAContext &context, IPAFrameContext &frameContext, double factor)
++{
++	int32_t &exposure = frameContext.sensor.exposure;
++	double &again = frameContext.sensor.gain;
++	const auto &cfg = context.configuration.agc;
++
++	if (factor > 1.0) {
++		double residual = factor;
++		if (exposure < cfg.exposureMax) {
++			const int32_t old = std::max(exposure, 1);
++			int32_t next = static_cast<int32_t>(std::min(old * factor, double(cfg.exposureMax)));
++			next = std::max(next, old + 1);
++			exposure = std::min(next, cfg.exposureMax);
++			residual = factor * old / exposure;
++		}
++		if (residual > 1.001 && again < cfg.againMax) {
++			double next = again * residual;
++			if (next - again < cfg.againMinStep)
++				next = again + cfg.againMinStep;
++			again = next;
++		}
++	} else {
++		double residual = factor;
++		if (again > cfg.again10) {
++			const double old = again;
++			double next = std::max(again * factor, cfg.again10);
++			if (old - next < cfg.againMinStep)
++				next = old - cfg.againMinStep;
++			again = std::max(next, cfg.againMin);
++			residual = factor * old / again;
++		}
++		if (residual < 0.999 && exposure > cfg.exposureMin) {
++			int32_t next = static_cast<int32_t>(exposure * residual);
++			exposure = std::min(next, exposure - 1);
++		}
++	}
++
++	exposure = std::clamp(exposure, cfg.exposureMin, cfg.exposureMax);
++	again = std::clamp(again, cfg.againMin, cfg.againMax);
++	context.activeState.agc.exposure = exposure;
++	context.activeState.agc.again = again;
++}
++
+ void Agc::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
++		  const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+@@ -289,6 +366,15 @@
+ 		<< " white " << white << " meanRatio " << meanRatio
+ 		<< " ratio " << ratio << " drc " << drcGain_;
+ 
++	/* A6L round 3: optional minimum spacing of updates (stats-period independent latency guard) */
++	if (updateInterval_ && updated_ && frame - lastUpdateFrame_ < updateInterval_) {
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
++		return;
++	}
++	updated_ = true;
++	lastUpdateFrame_ = frame;
++
+ 	updateExposure(context, frameContext, target, effective);
+ }
+ 
+diff -urN a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -36,6 +36,7 @@
+ 	int32_t aeState_ = controls::AeStateSearching;
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			    double target, double exposureMSV);
++	void updateExposureSplit(IPAContext &context, IPAFrameContext &frameContext, double factor);
+ 	double currentTarget(double gain) const;
+ 
+ 	/* A6L: tuning-file AE parameters (defaults = deployed behaviour) */
+@@ -47,6 +48,13 @@
+ 	double highlightTarget_ = 0.9;
+ 	double highlightMaxCut_ = 1.0;
+ 	double drcGain_ = 1.0;
++	/* A6L round 3: convergence speed (defaults = deployed behaviour) */
++	double convergence_ = 0.5;	/* step = ratio^convergence (0.5 = sqrt) */
++	double maxStep_ = 1.5;		/* per-update factor limit, both directions */
++	bool splitExposureGain_ = false;	/* apply the whole factor in one update (exposure, then gain) */
++	uint32_t updateInterval_ = 0;	/* minimum frames between updates (0 = every valid stats frame) */
++	uint32_t lastUpdateFrame_ = 0;
++	bool updated_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

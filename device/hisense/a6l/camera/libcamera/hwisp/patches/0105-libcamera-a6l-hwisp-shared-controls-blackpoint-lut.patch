@@ -1,0 +1,145 @@
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.cpp b/src/libcamera/software_isp/debayer_hwisp.cpp
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -142,6 +142,27 @@
+ 	return true;
+ }
+ 
++bool A6lVfeIspControls::readLut(std::array<uint16_t, 512> &lut, int &mode) const
++{
++	if (fd_ < 0 || !hasLut_)
++		return false;
++	struct v4l2_ext_control c[2] = {};
++	c[0].id = kCidIspGamma;
++	c[1].id = kCidIspLut;
++	c[1].size = sizeof(lut);
++	c[1].p_u16 = lut.data();
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = 2;
++	cs.controls = c;
++	if (ioctl(fd_, VIDIOC_G_EXT_CTRLS, &cs) < 0) {
++		LOG(Debayer, Warning) << "A6L_HWISP: reading the kernel LUT failed: " << strerror(errno);
++		return false;
++	}
++	mode = c[0].value;
++	return true;
++}
++
+ A6lVfeIspControls::~A6lVfeIspControls()
+ {
+ 	if (fd_ >= 0)
+@@ -294,6 +315,7 @@
+ 
+ 	if (!controls_)
+ 		controls_ = std::make_unique<A6lVfeIspControls>("msm_vfe0_pix");
++	controls_->invalidate();	/* A6L 0105: another camera may have written the shared controls since */
+ 
+ 	/*
+ 	 * Hardware state at stream start: the kernel re-programs the last control values. The RGB LUT written during
+@@ -306,10 +328,29 @@
+ 		fclose(f);
+ 	}
+ 	active_ = HwState();
+-	if (sessionLutValid_)
++	/* A6L 0105: use the LUT the kernel will actually program at this stream start (any camera/process wrote it) */
++	std::array<uint16_t, kLutEntries> klut;
++	int kmode = -1;
++	const char *lutSource = "assumed";
++	if (controls_->valid() && controls_->readLut(klut, kmode) && kmode >= 0 && kmode <= 2) {
++		if (kmode == 2) {
++			for (unsigned int i = 0; i < kLutEntries; i++)
++				active_.lutNorm[i] = klut[i] / 16383.0f;
++			sessionLut_ = active_.lutNorm;
++			sessionLutValid_ = true;
++		} else if (kmode == 1) {
++			srgbLut(active_.lutNorm);
++		} else {
++			for (unsigned int i = 0; i < kLutEntries; i++)
++				active_.lutNorm[i] = i / 512.0f;
++		}
++		lutSource = kmode == 2 ? "kernel custom" : kmode == 1 ? "kernel sRGB" : "kernel bypass";
++	} else if (sessionLutValid_) {
+ 		active_.lutNorm = sessionLut_;
+-	else
++	} else {
+ 		srgbLut(active_.lutNorm);
++	}
++	LOG(Debayer, Info) << "A6L_HWISP: stream-start LUT " << lutSource;
+ 	active_.valid = true;
+ 	pending_ = active_;
+ 	lastParams_.reset();
+@@ -357,7 +398,27 @@
+ 	lastParams_ = params;
+ 
+ 	HwState s;
+-	s.black8 = params.blackLevel.r() * 255.0f;
++	/*
++	 * A6L 0105: the IPA gives per-channel black levels bl_i = b + k / g_i (sensor black b, Adjust blackPoint
++	 * k = bp (1 - b), AWB gain g_i). The BLS has one offset for all channels, so programming bl_r there (as before)
++	 * made the black point a common pre-WB offset: post-WB losses bp, bp/g_r and bp g_b/g_r for R, G, B, i.e. blue
++	 * crushed under warm light. Solve for b and k, program b, and apply bp as an equal post-WB toe in the LUT
++	 * (the CCM rows sum to 1, so an equal offset before the CCM equals the same offset after it).
++	 */
++	{
++		const float blg = params.blackLevel.g(), gg = std::max(params.gains.g(), 0.25f);
++		const float dr = 1.0f / gg - 1.0f / std::max(params.gains.r(), 0.25f);
++		const float db = 1.0f / gg - 1.0f / std::max(params.gains.b(), 0.25f);
++		const bool useR = std::abs(dr) >= std::abs(db);
++		const float d = useR ? dr : db;
++		const float blx = useR ? params.blackLevel.r() : params.blackLevel.b();
++		float k = std::abs(d) > 1e-3f ? (blg - blx) / d : 0.0f;
++		k = std::clamp(k, 0.0f, 0.25f);
++		const float blMin = std::min({ params.blackLevel.r(), blg, params.blackLevel.b() });
++		const float b = std::clamp(blg - k / gg, 0.0f, blMin);
++		s.black8 = b * 255.0f;
++		s.toe = b < 0.99f ? std::clamp(k / (1.0f - b), 0.0f, 0.2f) : 0.0f;
++	}
+ 	s.gains = params.gains;
+ 	s.ccm = params.combinedMatrix;
+ 	s.valid = true;
+@@ -375,6 +436,7 @@
+ 	std::array<uint16_t, 512> lut;
+ 	for (unsigned int i = 0; i < kLutEntries; i++) {
+ 		double x = i / 512.0;
++		x = s.toe > 0.0f ? std::max(0.0, (x - s.toe) / (1.0 - s.toe)) : x;	/* A6L 0105 post-WB black point */
+ 		const double e = params.contrastExp;
+ 		x = x < 0.5 ? 0.5 * std::pow(x / 0.5, e) : 1.0 - 0.5 * std::pow((1.0 - x) / 0.5, e);
+ 		const double v = std::pow(x, static_cast<double>(params.gamma));
+@@ -397,7 +459,7 @@
+ 		pending_ = s;
+ 		if (frames_ <= 8)
+ 			LOG(Debayer, Info) << "A6L_HWISP: params applied at frame " << frames_ << ": black " << black14
+-					   << " wb " << wb[0] << "/" << wb[1] << "/" << wb[2];
++					   << " toe " << s.toe << " wb " << wb[0] << "/" << wb[1] << "/" << wb[2];
+ 	} else if (++ctrlFailures_ >= 3) {
+ 		LOG(Debayer, Error) << "A6L_HWISP: ISP controls failed 3 times, stopped writing them";
+ 	}
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.h b/src/libcamera/software_isp/debayer_hwisp.h
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -47,6 +47,14 @@
+ 	bool hasNoiseFilters() const { return hasNr_; }
+ 	bool applyNoise(int nr, int bpc);
+ 
++	/*
++	 * A6L camera-iq 0105: the VFE0 PIX controls are shared by every camera, so the cache of this camera's last
++	 * values says nothing about the hardware after another camera streamed: force a full write at the next apply.
++	 */
++	void invalidate() { first_ = true; nr_ = -1; bpc_ = -1; }
++	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
++	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
++
+ private:
+ 	int fd_ = -1;
+ 	bool hasLut_ = false;
+@@ -82,7 +90,8 @@
+ 	void applyParams(const DebayerParams &params);
+ 
+ 	struct HwState {
+-		float black8 = 16.0f;
++		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
++		float toe = 0.0f;	/* A6L 0105: post-WB black point, applied inside the LUT */
+ 		RGB<float> gains = RGB<float>({ 1.0f, 1.0f, 1.0f });
+ 		Matrix<float, 3, 3> ccm = { { 1, 0, 0, 0, 1, 0, 0, 0, 1 } };
+ 		std::array<float, 512> lutNorm{};	/* LUT output 0..1 for linear input i/512 */

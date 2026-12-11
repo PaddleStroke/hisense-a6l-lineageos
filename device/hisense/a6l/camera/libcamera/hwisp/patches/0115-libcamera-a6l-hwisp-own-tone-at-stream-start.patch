@@ -1,0 +1,365 @@
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -26,6 +26,7 @@
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include "a6l_lut_session.h"
+ #include "debayer.h"
+ 
+ namespace libcamera {
+@@ -87,6 +88,8 @@
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
+ 	void setAfWindow(const Rectangle &window) override { stats_->setAfWindow(window); }	/* A6L camera-iq 0109 */
+ 	void stop() override;
++	/* A6L camera-iq 0115: this camera's tuning file (its LUT before its first parameters in this process) */
++	void setA6lTuning(const std::string &tuningFile);
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+ 	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
+ 
+@@ -131,8 +134,9 @@
+ 	int64_t lagMaxNs_ = 0;
+ 	int64_t lagSumNs_ = 0;
+ 	std::optional<DebayerParams> lastParams_;
+-	std::array<float, 512> sessionLut_{};	/* LUT the kernel programs at the next stream start */
+-	bool sessionLutValid_ = false;
++	/* A6L camera-iq 0115: this camera's own state, written before each STREAMON (replaces 0105's sessionLut_) */
++	a6l_tone::OwnState own_;
++	a6l_tone::TuningTone tone_;
+ 	bool liveLut_ = false;
+ 	unsigned int ctrlFailures_ = 0;
+ 	unsigned int frames_ = 0;
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/system_properties.h>
+ #endif
+ 
++#include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+ #include <libcamera/formats.h>
+ 
+@@ -29,6 +30,7 @@
+ #include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
++#include "libcamera/internal/yaml_parser.h"
+ 
+ #include "a6l_hwstate_timing.h"
+ 
+@@ -595,6 +597,35 @@
+ 
+ DebayerHwIsp::~DebayerHwIsp() = default;
+ 
++void DebayerHwIsp::setA6lTuning(const std::string &tuningFile)
++{
++	/* A6L camera-iq 0115: the Adjust tone of the tuning file, with the IPA's defaults and clamps (adjust.cpp) */
++	tone_ = a6l_tone::TuningTone();
++	File file(tuningFile);
++	if (tuningFile.empty() || !file.open(File::OpenModeFlag::ReadOnly)) {
++		LOG(Debayer, Warning) << "A6L_HWISP: 0115 tuning '" << tuningFile
++				      << "' not readable: no own LUT before the first parameters";
++		return;
++	}
++	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++	if (!data || !data->contains("algorithms")) {
++		LOG(Debayer, Warning) << "A6L_HWISP: 0115 tuning '" << tuningFile
++				      << "' without algorithms: no own LUT before the first parameters";
++		return;
++	}
++	for (const ValueNode &algo : (*data)["algorithms"].asList()) {
++		if (!algo.contains("Adjust"))
++			continue;
++		const ValueNode &adj = algo["Adjust"];
++		tone_.gamma = std::clamp(adj["gamma"].get<float>().value_or(2.2f), 0.1f, 10.0f);
++		tone_.contrast = std::clamp(adj["contrast"].get<float>().value_or(1.0f), 0.0f, 2.0f);
++		tone_.blackPoint = std::clamp(adj["blackPoint"].get<float>().value_or(0.0f), 0.0f, 0.1f);
++	}
++	tone_.valid = true;
++	LOG(Debayer, Info) << "A6L_HWISP: 0115 tuning tone gamma " << tone_.gamma << " contrast " << tone_.contrast
++			   << " blackPoint " << tone_.blackPoint << " (" << tuningFile << ")";
++}
++
+ Size DebayerHwIsp::patternSize([[maybe_unused]] PixelFormat inputFormat)
+ {
+ 	return Size(2, 2);
+@@ -684,7 +715,24 @@
+ 		fclose(f);
+ 	}
+ 	active_ = HwState();
+-	/* A6L 0105: use the LUT the kernel will actually program at this stream start (any camera/process wrote it) */
++	/*
++	 * A6L camera-iq 0115: the kernel programs the RGB LUT only at STREAMON, from the value written last by ANY
++	 * camera (during a session a LUT write is stored for the next stream start), and process() writes only after
++	 * STREAMON: a session rendered with the previous session's LUT (main -> wide: main's toe and gamma for the whole
++	 * wide session). configure() runs before STREAMON: write this camera's own state now, i.e. its last LUT, black,
++	 * WB and CCM, or the LUT of its tuning file before its first parameters in this process.
++	 */
++	toeOverride_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_TOE", "persist.vendor.a6l.hwisp.toe", -1), -1, 1000);
++	softToe_ = a6lKnob("LIBCAMERA_A6L_HWISP_SOFTTOE", "persist.vendor.a6l.hwisp.softtoe", 1) != 0;
++	if ((!own_.lut || own_.boot) && tone_.valid && controls_->hasLut()) {
++		a6l_tone::tuningLut(tone_, toeOverride_, softToe_, own_.norm, own_.lut16);
++		own_.lut = own_.boot = true;
++	}
++	const a6l_tone::StartWrite ownWrite = a6l_tone::programOwnState(*controls_, own_);
++	/*
++	 * A6L 0105: model the LUT the kernel will actually program at this stream start (after the write above, this
++	 * camera's own). The read-back is never kept as this camera's LUT.
++	 */
+ 	std::array<uint16_t, kLutEntries> klut;
+ 	int kmode = -1;
+ 	const char *lutSource = "assumed";
+@@ -692,8 +740,6 @@
+ 		if (kmode == 2) {
+ 			for (unsigned int i = 0; i < kLutEntries; i++)
+ 				active_.lutNorm[i] = klut[i] / 16383.0f;
+-			sessionLut_ = active_.lutNorm;
+-			sessionLutValid_ = true;
+ 		} else if (kmode == 1) {
+ 			srgbLut(active_.lutNorm);
+ 		} else {
+@@ -701,12 +747,14 @@
+ 				active_.lutNorm[i] = i / 512.0f;
+ 		}
+ 		lutSource = kmode == 2 ? "kernel custom" : kmode == 1 ? "kernel sRGB" : "kernel bypass";
+-	} else if (sessionLutValid_) {
+-		active_.lutNorm = sessionLut_;
++	} else if (own_.lut) {
++		active_.lutNorm = own_.norm;
+ 	} else {
+ 		srgbLut(active_.lutNorm);
+ 	}
+-	LOG(Debayer, Info) << "A6L_HWISP: stream-start LUT " << lutSource;
++	LOG(Debayer, Info) << "A6L_HWISP: stream-start LUT " << lutSource << ", 0115 own state "
++			   << a6l_tone::startWriteName(ownWrite)
++			   << (!own_.lut ? " (no own LUT yet)" : own_.boot ? " (tuning LUT)" : " (last session's LUT)");
+ 	active_.valid = true;
+ 	/*
+ 	 * A6L camera-iq 0113: the kernel also replays the last black/WB/CCM written by any camera at stream start: the
+@@ -799,8 +847,6 @@
+ 	/* A6L 0112 */
+ 	lnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LNR", "persist.vendor.a6l.hwisp.lnr", 100), 0, 200);
+ 	cnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_CNR", "persist.vendor.a6l.hwisp.cnr", 100), 0, 200);
+-	toeOverride_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_TOE", "persist.vendor.a6l.hwisp.toe", -1), -1, 1000);
+-	softToe_ = a6lKnob("LIBCAMERA_A6L_HWISP_SOFTTOE", "persist.vendor.a6l.hwisp.softtoe", 1) != 0;
+ 	abfFix_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABFFIX", "persist.vendor.a6l.hwisp.abffix", 1) != 0;
+ 	noiseQ4_ = -1;
+ 	lastNoiseLog_ = -1;
+@@ -817,7 +863,7 @@
+ 		threads_ = std::clamp(atoi(env), 1, 8);
+ 
+ 	LOG(Debayer, Info) << "A6L_HWISP: " << size_ << " NV12, input stride " << inputStride_
+-			   << ", output stride " << stride << ", LUT " << (sessionLutValid_ ? "custom" : "sRGB")
++			   << ", output stride " << stride << ", LUT " << (own_.lut ? "custom" : "sRGB")
+ 			   << (liveLut_ ? " (live LUT updates)" : " (LUT updates at stream start)");
+ 	return 0;
+ }
+@@ -881,25 +927,8 @@
+ 	 * max(0, x - t), and a soft slope limit near black, v = (C^-4 + (kToeSlope u)^-4)^(-1/4): the power curve alone
+ 	 * has an infinite slope at 0 and turned the dark floor (veil, black plastic) into 25-35 codes.
+ 	 */
+-	constexpr double kToeSlope = 4.0;
+-	const double toe = s.toe;
+-	const bool softToe = softToe_ && toe > 0.0;
+ 	std::array<uint16_t, 512> lut;
+-	for (unsigned int i = 0; i < kLutEntries; i++) {
+-		double x = i / 512.0;
+-		if (softToe)
+-			x = (x < 2.0 * toe ? x * x / (4.0 * toe) : x - toe) / (1.0 - toe);
+-		else
+-			x = toe > 0.0 ? std::max(0.0, (x - toe) / (1.0 - toe)) : x;	/* A6L 0105 post-WB black point */
+-		const double u = x;
+-		const double e = params.contrastExp;
+-		x = x < 0.5 ? 0.5 * std::pow(x / 0.5, e) : 1.0 - 0.5 * std::pow((1.0 - x) / 0.5, e);
+-		double v = std::pow(x, static_cast<double>(params.gamma));
+-		if (softToe)
+-			v = u > 0.0 && v > 0.0 ? std::pow(std::pow(v, -4.0) + std::pow(kToeSlope * u, -4.0), -0.25) : 0.0;
+-		s.lutNorm[i] = static_cast<float>(v);
+-		lut[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(16383.0 * v), 0, 16383));
+-	}
++	a6l_tone::toneLut(static_cast<double>(params.gamma), params.contrastExp, s.toe, softToe_, s.lutNorm, lut);	/* A6L 0115 */
+ 
+ 	if (!controls_ || !controls_->valid() || ctrlFailures_ >= 3)
+ 		return;
+@@ -910,9 +939,16 @@
+ 		const int64_t t1 = a6lMonoNs();
+ 		ctrlFailures_ = 0;
+ 		if (controls_->hasLut()) {
+-			sessionLut_ = s.lutNorm;	/* programmed by the kernel at the next stream start */
+-			sessionLutValid_ = true;
+-		}
++			/* A6L 0115: this camera's own LUT, written again before its next STREAMON */
++			own_.norm = s.lutNorm;
++			own_.lut16 = lut;
++			own_.lut = true;
++			own_.boot = false;
++		}
++		own_.black14 = black14;
++		own_.wb = wb;
++		own_.ccm = ccm;
++		own_.hw = true;
+ 		if (!liveLut_)
+ 			s.lutNorm = active_.lutNorm;	/* this session keeps the LUT it started with */
+ 		pending_ = s;
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -177,6 +177,9 @@
+ 			ipaTuningFile = hw;
+ 		LOG(SoftwareIsp, Info) << "A6L_HWISP: tuning " << ipaTuningFile;
+ 	}
++	/* A6L camera-iq 0115: the hw-ISP backend builds this camera's first LUT from the same tuning file */
++	if (auto *hwIsp = dynamic_cast<DebayerHwIsp *>(debayer_.get()))
++		hwIsp->setA6lTuning(ipaTuningFile);
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+ 	int ret = sensor->sensorInfo(&sensorInfo);
+--- a/src/libcamera/software_isp/a6l_lut_session.h
++++ b/src/libcamera/software_isp/a6l_lut_session.h
+@@ -0,0 +1,147 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L camera-iq 0115: every camera session programs its OWN VFE tone state before its stream starts.
++ *
++ * The msm_vfe0_pix controls (black, WB, CCM, gamma mode, RGB LUT) are shared by the three cameras. The kernel
++ * (camss-vfe-4-8-isp.c) programs black/WB/CCM at once while streaming, but the RGB LUT only at STREAMON
++ * (vfe48_isp_configure; a6l_isp_live_lut=0): a LUT written while streaming is stored for the NEXT stream start. Up to
++ * r12 nothing wrote the LUT before STREAMON, so every session rendered with the LUT written last during the previous
++ * session, whichever camera that was (main -> wide: the wide kept main's toe and gamma for its whole session). 0105
++ * only made the statistics invert that foreign LUT, and adopted it as the camera's own "session LUT".
++ * Now configure() (called before STREAMON) writes this camera's own last state, or, before the camera has streamed in
++ * this process, the LUT its tuning file gives; the read-back only checks that write and is never taken as the
++ * camera's own. Header only: the host test (camera-iq-20261008/lut-session) compiles it against a fake kernel.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <stdint.h>
++
++namespace libcamera {
++
++namespace a6l_tone {
++
++constexpr unsigned int kToneLutSize = 512;
++using ToneLut16 = std::array<uint16_t, kToneLutSize>;
++using ToneLutNorm = std::array<float, kToneLutSize>;
++
++/*
++ * The 0105 + 0112 tone LUT, moved unchanged from DebayerHwIsp::applyParams(): debayer_cpu.cpp updateGammaTable()
++ * (S-curve with exponent contrastExp, then ^gammaExp) after the post-WB toe: 0112 soft toe (x^2 / 4t below 2t, x - t
++ * above, and the slope limit near black v = (C^-4 + (4 u)^-4)^(-1/4)) or 0105's hard max(0, x - t).
++ * norm = output 0..1 for linear input i/512, lut = the 14-bit control values.
++ */
++inline void toneLut(double gammaExp, double contrastExp, double toe, bool softToeKnob, ToneLutNorm &norm,
++		    ToneLut16 &lut)
++{
++	constexpr double kToeSlope = 4.0;
++	const bool softToe = softToeKnob && toe > 0.0;
++	for (unsigned int i = 0; i < kToneLutSize; i++) {
++		double x = i / 512.0;
++		if (softToe)
++			x = (x < 2.0 * toe ? x * x / (4.0 * toe) : x - toe) / (1.0 - toe);
++		else
++			x = toe > 0.0 ? std::max(0.0, (x - toe) / (1.0 - toe)) : x;	/* A6L 0105 post-WB black point */
++		const double u = x;
++		const double e = contrastExp;
++		x = x < 0.5 ? 0.5 * std::pow(x / 0.5, e) : 1.0 - 0.5 * std::pow((1.0 - x) / 0.5, e);
++		double v = std::pow(x, gammaExp);
++		if (softToe)
++			v = u > 0.0 && v > 0.0 ? std::pow(std::pow(v, -4.0) + std::pow(kToeSlope * u, -4.0), -0.25) : 0.0;
++		norm[i] = static_cast<float>(v);
++		lut[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(16383.0 * v), 0, 16383));
++	}
++}
++
++/* The Adjust tone of a tuning file, with the IPA's defaults and clamps (ipa/simple/algorithms/adjust.cpp) */
++struct TuningTone {
++	bool valid = false;
++	float gamma = 2.2f;
++	float contrast = 1.0f;
++	float blackPoint = 0.0f;
++};
++
++/*
++ * The LUT applyParams() builds from the IPA parameters of this tuning (DRC off): params.gamma = 1 / gamma,
++ * contrastExp = tan(contrast pi/4) (both stored as float, as in DebayerParams), and the 0105 toe k / (1 - b) with
++ * k = blackPoint (1 - b), i.e. blackPoint (clamped as in applyParams), or the toe override (1/10000).
++ */
++inline void tuningLut(const TuningTone &t, int toeOverride, bool softToe, ToneLutNorm &norm, ToneLut16 &lut)
++{
++	constexpr double kPi4 = 0.78539816339744830962;
++	constexpr double kPi2 = 1.57079632679489661923;
++	const float gammaExp = static_cast<float>(1.0 / t.gamma);
++	const float contrastExp = static_cast<float>(std::tan(std::clamp(t.contrast * kPi4, 0.0, kPi2 - 0.00001)));
++	float toe = std::clamp(t.blackPoint, 0.0f, 0.2f);
++	if (toeOverride >= 0)
++		toe = toeOverride / 10000.0f;
++	toneLut(gammaExp, contrastExp, toe, softToe, norm, lut);
++}
++
++/*
++ * This camera's own VFE state. Filled only from this camera's own parameters (applyParams) or its tuning file
++ * (bootstrap), never from a kernel read-back: after another camera streamed, the kernel holds THAT camera's values.
++ */
++struct OwnState {
++	bool lut = false;	/* lut16 / norm are valid */
++	bool boot = false;	/* lut16 / norm come from the tuning file (no parameters from this camera yet) */
++	bool hw = false;	/* black14 / wb / ccm hold this camera's last written values */
++	int black14 = 0;
++	std::array<int, 3> wb{};
++	std::array<int, 9> ccm{};
++	ToneLut16 lut16{};
++	ToneLutNorm norm{};
++};
++
++enum class StartWrite {
++	NotWritten,	/* no own LUT, no LUT control, or no way to keep black/WB/CCM: the r12 behaviour */
++	Written,	/* the kernel now stores this camera's LUT (gamma mode custom): STREAMON programs it */
++	WriteFailed,	/* S_EXT_CTRLS failed */
++	Mismatch,	/* written, but the read-back differs (another writer?): the caller models the read-back */
++};
++
++inline const char *startWriteName(StartWrite w)
++{
++	switch (w) {
++	case StartWrite::Written:
++		return "written";
++	case StartWrite::WriteFailed:
++		return "write FAILED";
++	case StartWrite::Mismatch:
++		return "read-back MISMATCH";
++	default:
++		return "not written";
++	}
++}
++
++/*
++ * Call before STREAMON with the write cache invalidated (Controls::apply() then writes every control): program this
++ * camera's own LUT and gamma mode, with its own last black/WB/CCM (before its first parameters, the values the kernel
++ * already holds are written back unchanged, so only the LUT and gamma mode change). Controls = A6lVfeIspControls
++ * (valid, hasLut, apply, readLut, readState).
++ */
++template<typename Controls>
++StartWrite programOwnState(Controls &c, const OwnState &own)
++{
++	if (!c.valid() || !c.hasLut() || !own.lut)
++		return StartWrite::NotWritten;
++	int black14 = own.black14;
++	std::array<int, 3> wb = own.wb;
++	std::array<int, 9> ccm = own.ccm;
++	if (!own.hw && !c.readState(black14, wb, ccm))
++		return StartWrite::NotWritten;
++	if (!c.apply(black14, wb, ccm, &own.lut16))
++		return StartWrite::WriteFailed;
++	ToneLut16 k;
++	int mode = -1;
++	if (!c.readLut(k, mode) || mode != 2 || k != own.lut16)
++		return StartWrite::Mismatch;
++	return StartWrite::Written;
++}
++
++} /* namespace a6l_tone */
++
++} /* namespace libcamera */

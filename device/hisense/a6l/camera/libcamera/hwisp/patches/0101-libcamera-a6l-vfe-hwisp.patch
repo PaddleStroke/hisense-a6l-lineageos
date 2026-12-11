@@ -1,0 +1,1119 @@
+diff -ruN a/include/libcamera/internal/a6l_hwisp.h b/include/libcamera/internal/a6l_hwisp.h
+--- a/include/libcamera/internal/a6l_hwisp.h
++++ b/include/libcamera/internal/a6l_hwisp.h
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L hardware ISP (SDM660 VFE 4.8 PIX path) selection.
++ *
++ * The camss kernel module exposes the PIX line only when loaded with qcom_camss.a6l_pix=1. When it is
++ * present the simple pipeline routes the sensor to msm_vfe0_pix (NV12 from the VFE Bayer pipeline) instead
++ * of an RDI line, and the SoftwareIsp runs DebayerHwIsp (statistics + V4L2 ISP controls, no CPU debayer).
++ * Override: LIBCAMERA_A6L_HWISP=0 (environment) or persist.vendor.a6l.hwisp=0 (property) keep the RDI +
++ * CPU soft ISP path even with a6l_pix=1.
++ */
++#pragma once
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
++
++namespace libcamera {
++
++inline bool a6lHwIspEnabled()
++{
++	static const bool enabled = [] {
++		const char *env = getenv("LIBCAMERA_A6L_HWISP");
++		if (env && env[0] == '0')
++			return false;
++#if defined(__ANDROID__)
++		char prop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp", prop) > 0 && prop[0] == '0')
++			return false;
++#endif
++		FILE *f = fopen("/sys/module/qcom_camss/parameters/a6l_pix", "re");
++		if (!f)
++			return false;
++		/* a6l_pix is a per-VFE bitmask since kernel patch 0003 ("1" = VFE0); older kernels print Y/N */
++		char v[8] = {};
++		const bool on = fgets(v, sizeof(v), f) &&
++				(v[0] == 'Y' || (atoi(v) & 1));
++		fclose(f);
++		return on;
++	}();
++	return enabled;
++}
++
++/*
++ * Per camera: only sensors in the list use the PIX path; the others keep RDI + the CPU soft ISP (the PIX line
++ * is skipped for them), so selecting the front or wide camera never depends on PIX support.
++ * List: LIBCAMERA_A6L_HWISP_SENSORS (environment) or persist.vendor.a6l.hwisp.sensors (property), comma
++ * separated sensor-name substrings, or "all". Default "imx576": the main camera, the one validated on VFE0
++ * PIX (the front S5K3T1 mode failed the VFE pixel-clock check on VFE1; neither secondary camera was streamed
++ * through PIX).
++ */
++inline bool a6lHwIspForSensor(const char *name)
++{
++	if (!a6lHwIspEnabled() || !name)
++		return false;
++
++	char list[96] = "imx576";
++	const char *env = getenv("LIBCAMERA_A6L_HWISP_SENSORS");
++	if (env && env[0]) {
++		strncpy(list, env, sizeof(list) - 1);
++	} else {
++#if defined(__ANDROID__)
++		char prop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.sensors", prop) > 0 && prop[0])
++			strncpy(list, prop, sizeof(list) - 1);
++#endif
++	}
++	if (!strcmp(list, "all"))
++		return true;
++
++	char *save = nullptr;
++	for (char *tok = strtok_r(list, ", ", &save); tok; tok = strtok_r(nullptr, ", ", &save))
++		if (tok[0] && strstr(name, tok))
++			return true;
++	return false;
++}
++
++} /* namespace libcamera */
+diff -ruN a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -20,6 +21,7 @@
+ #include <libcamera/geometry.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
++#include "libcamera/internal/matrix.h"
+ #include "libcamera/internal/shared_mem_object.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+@@ -57,6 +59,9 @@
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
++	/* A6L hw-ISP: NV12 input; inverse of the hardware transfer that produced it */
++	void setYuvInverse(const std::array<float, 256> &lin, const Matrix<float, 3, 3> &invCcm,
++			   const RGB<float> &invGains, float black8);
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+@@ -116,6 +121,15 @@
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
++	void processNv12Frame(MappedFrameBuffer &in);
++
++	/* A6L hw-ISP NV12 statistics state */
++	std::array<float, 256> yuvLin_{};
++	Matrix<float, 3, 3> yuvInvCcm_ = Matrix<float, 3, 3>::identity();
++	RGB<float> yuvInvGains_ = RGB<float>({ 1.0f, 1.0f, 1.0f });
++	float yuvBlack8_ = 16.0f;
++	unsigned int yuvHeight_ = 0;
++	bool yuvInverseValid_ = false;
+ 
+ 	processFrameFn processFrame_;
+ 
+diff -ruN a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "libcamera/internal/camera.h"
+ #include "libcamera/internal/a6l_quality_debug.h"
++#include "libcamera/internal/a6l_hwisp.h"
+ #include "libcamera/internal/a6l_stage_profile.h"
+ #include "libcamera/internal/a6l_sensor_control_guard.h"
+ #include "libcamera/internal/raw10_fov.h"
+@@ -351,6 +352,8 @@
+ 
+ 	std::vector<Stream> streams_;
+ 	Stream *rawStream_;
++	/* A6L: this camera uses the VFE PIX path (DebayerHwIsp) */
++	bool a6lHw_ = false;
+ 
+ 	/*
+ 	 * All entities in the pipeline, from the camera sensor to the video
+@@ -491,6 +494,10 @@
+ 				   MediaEntity *sensor)
+ 	: Camera::Private(pipe), streams_(numStreams), rawStream_(nullptr)
+ {
++	a6lHw_ = a6lHwIspForSensor(sensor->name().c_str());
++	if (a6lHwIspEnabled())
++		LOG(SimplePipeline, Info) << "A6L_HWISP: " << sensor->name() << " on the "
++					  << (a6lHw_ ? "VFE PIX path" : "RDI + CPU soft ISP path");
+ 	/*
+ 	 * Find the shortest path from the camera sensor to a video capture
+ 	 * device using the breadth-first search algorithm. This heuristic will
+@@ -516,6 +523,18 @@
+ 		std::tie(entity, sinkPad) = queue.front();
+ 		queue.pop();
+ 
++		/* A6L hw-ISP: route through the VFE PIX line, never an RDI line */
++		if (a6lHw_ && entity->name().find("_rdi") != std::string::npos) {
++			visited.insert(entity);
++			continue;
++		}
++		/* A6L: a camera on the CPU soft ISP path never uses a PIX line (YUV output, not Bayer) */
++		if (!a6lHw_ && entity->name().size() > 4 &&
++		    entity->name().compare(entity->name().size() - 4, 4, "_pix") == 0) {
++			visited.insert(entity);
++			continue;
++		}
++
+ 		/* Found the capture device. */
+ 		if (entity->function() == MEDIA_ENT_F_IO_V4L) {
+ 			LOG(SimplePipeline, Debug)
+@@ -666,6 +685,24 @@
+ 	 * media bus format and size supported by the sensor.
+ 	 */
+ 	for (unsigned int code : sensor_->mbusCodes()) {
++		/*
++		 * A6L hw-ISP: one sensor mode per camera, the full-FOV mode the PIX path was validated with: the
++		 * tallest mode no wider than 4096 (one VFE 4.8 pixel pipeline; wider modes are dual-VFE in stock).
++		 * This also keeps the high-frame-rate modes (e.g. IMX576 2880x1620@90, 837 Mpixel/s, beyond the VFE
++		 * clock) out of the PIX path.
++		 */
++		if (a6lHw_) {
++			Size best;
++			for (const Size &size : sensor_->sizes(code))
++				if (size.width <= 4096 && size.height > best.height)
++					best = size;
++			if (!best.isNull()) {
++				LOG(SimplePipeline, Info) << "A6L_HWISP: " << sensor_->model()
++							  << " sensor mode " << best << " only";
++				tryPipeline(code, best);
++			}
++			continue;
++		}
+ 		for (const Size &size : sensor_->sizes(code))
+ 			tryPipeline(code, size);
+ 	}
+@@ -765,6 +802,12 @@
+ 		} else if (swIsp_) {
+ 			config.outputFormats = swIsp_->formats(pixelFormat);
+ 			config.outputSizes = swIsp_->sizes(pixelFormat, format.size);
++			/* A6L hw-ISP: only capture formats DebayerHwIsp processes (NV12); no passthrough configs */
++			if (config.outputFormats.empty() && a6lHw_) {
++				LOG(SimplePipeline, Debug)
++					<< "A6L_HWISP: skipping capture format " << pixelFormat;
++				continue;
++			}
+ 			if (config.outputFormats.empty()) {
+ 				/* Do not use swIsp for unsupported pixelFormat's. */
+ 				config.outputFormats = { pixelFormat };
+@@ -1256,6 +1299,34 @@
+ 	if (config_.empty())
+ 		return Invalid;
+ 
++	/*
++	 * A6L hw-ISP: the PIX path produces processed NV12 only and DebayerHwIsp has one output. A raw
++	 * request alongside a processed stream is dropped; a raw-only request becomes processed NV12
++	 * (the Android HAL then reports no RAW capability). Extra streams are dropped (Adjusted).
++	 */
++	if (data_->swIsp_ && data_->a6lHw_) {
++		bool a6lAdjusted = false;
++		if (config_.size() > 1) {
++			auto it = std::find_if(config_.begin(), config_.end(),
++					       [](const StreamConfiguration &c) { return !isRaw(c); });
++			if (it != config_.end() && it != config_.begin())
++				std::swap(*it, config_.front());
++			config_.resize(1);
++			a6lAdjusted = true;
++		}
++		StreamConfiguration &cfg0 = config_.front();
++		if (isRaw(cfg0) || cfg0.pixelFormat != formats::NV12) {
++			cfg0.pixelFormat = formats::NV12;
++			cfg0.colorSpace.reset();
++			a6lAdjusted = true;
++		}
++		if (a6lAdjusted) {
++			LOG(SimplePipeline, Debug)
++				<< "A6L_HWISP: adjusted to one processed NV12 stream";
++			status = Adjusted;
++		}
++	}
++
+ 	Orientation requestedOrientation = orientation;
+ 	combinedTransform_ = sensor->computeTransform(&orientation);
+ 	if (orientation != requestedOrientation)
+@@ -1478,6 +1549,10 @@
+ 		if (cfg.pixelFormat != pipeConfig_->captureFormat ||
+ 		    cfg.size != pipeConfig_->captureSize)
+ 			needConversion_ = true;
++		/* A6L hw-ISP: always through DebayerHwIsp (statistics + IPA parameters) */
++		if (!raw && data_->swIsp_ && data_->a6lHw_ &&
++		    !data_->swIsp_->formats(pipeConfig_->captureFormat).empty())
++			needConversion_ = true;
+ 
+ 		/* Set the stride and frameSize. */
+ 		if (needConversion_ && !raw) {
+@@ -1487,6 +1562,15 @@
+ 										cfg.size)
+ 					: data_->swIsp_->strideAndFrameSize(cfg.pixelFormat,
+ 									    cfg.size);
++			if (cfg.stride == 0 && !raw && data_->swIsp_ && data_->a6lHw_ &&
++			    cfg.pixelFormat != formats::NV12) {
++				/* A6L hw-ISP: adjust, never reject, a processed format the backend lacks */
++				cfg.pixelFormat = formats::NV12;
++				cfg.colorSpace = ColorSpace::Sycc;
++				std::tie(cfg.stride, cfg.frameSize) =
++					data_->swIsp_->strideAndFrameSize(cfg.pixelFormat, cfg.size);
++				status = Adjusted;
++			}
+ 			if (cfg.stride == 0)
+ 				return Invalid;
+ 		} else {
+@@ -1699,7 +1783,8 @@
+ 
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+-	if (format.code == pipeConfig->code) {
++	/* A6L hw-ISP: the PIX video node outputs YUV; no Bayer order to follow */
++	if (format.code == pipeConfig->code || (data->swIsp_ && data->a6lHw_)) {
+ 		videoFormat = video->toV4L2PixelFormat(pipeConfig->captureFormat);
+ 	} else {
+ 		/*
+@@ -1716,6 +1801,54 @@
+ 	captureFormat.fourcc = videoFormat;
+ 	captureFormat.size = pipeConfig->captureSize;
+ 
++	/*
++	 * A6L hw-ISP: the VFE encoder scaler produces the stream size. Scale the sensor frame preserving its
++	 * aspect ratio to cover the output (sink pad compose), then crop the centre (source pad crop).
++	 */
++	Size a6lHwIspSize;
++	Size a6lExpectedCapture = pipeConfig->captureSize;
++	if (data->swIsp_ && data->a6lHw_) {
++		for (unsigned int i = 0; i < config->size(); ++i) {
++			if (!isRaw(config->at(i))) {
++				a6lHwIspSize = config->at(i).size;
++				break;
++			}
++		}
++	}
++	if (!a6lHwIspSize.isNull()) {
++		V4L2Subdevice *pix = nullptr;
++		for (const SimpleCameraData::Entity &e : data->entities_)
++			if (e.entity->name().size() > 4 &&
++			    e.entity->name().compare(e.entity->name().size() - 4, 4, "_pix") == 0)
++				pix = subdev(e.entity);
++		if (!pix) {
++			LOG(SimplePipeline, Error) << "A6L_HWISP: no VFE PIX subdev in the pipeline";
++			return -EINVAL;
++		}
++		const Size &in = pipeConfig->captureSize;
++		const uint64_t sx = static_cast<uint64_t>(a6lHwIspSize.width) * in.height;
++		const uint64_t sy = static_cast<uint64_t>(a6lHwIspSize.height) * in.width;
++		Size compose = sx >= sy
++			? Size(a6lHwIspSize.width, (in.height * a6lHwIspSize.width / in.width + 1) & ~1U)
++			: Size((in.width * a6lHwIspSize.height / in.height + 1) & ~1U, a6lHwIspSize.height);
++		compose.width = std::clamp(compose.width, a6lHwIspSize.width, in.width);
++		compose.height = std::clamp(compose.height, a6lHwIspSize.height, in.height);
++		Rectangle composeRect(compose);
++		ret = pix->setSelection(0, V4L2_SEL_TGT_COMPOSE, &composeRect);
++		if (ret < 0)
++			return ret;
++		Rectangle cropRect(((composeRect.width - a6lHwIspSize.width) / 2) & ~1U,
++				   ((composeRect.height - a6lHwIspSize.height) / 2) & ~1U,
++				   a6lHwIspSize);
++		ret = pix->setSelection(1, V4L2_SEL_TGT_CROP, &cropRect);
++		if (ret < 0)
++			return ret;
++		LOG(SimplePipeline, Info) << "A6L_HWISP: sensor " << in << " -> compose " << composeRect
++					  << " -> crop " << cropRect;
++		captureFormat.size = cropRect.size();
++		a6lExpectedCapture = cropRect.size();
++	}
++
+ 	uint32_t requested_bpl = 0;
+ 	if (data->swIsp_)
+ 		requested_bpl = data->swIsp_->preferredInputStride(videoFormat.toPixelFormat(), pipeConfig->captureSize);
+@@ -1732,7 +1865,7 @@
+ 	}
+ 
+ 	if (captureFormat.fourcc != videoFormat ||
+-	    captureFormat.size != pipeConfig->captureSize) {
++	    captureFormat.size != a6lExpectedCapture) {
+ 		LOG(SimplePipeline, Error)
+ 			<< "Unable to configure capture in "
+ 			<< pipeConfig->captureSize << "-" << videoFormat
+@@ -1770,7 +1903,7 @@
+ 
+ 	StreamConfiguration inputCfg;
+ 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
+-	inputCfg.size = pipeConfig->captureSize;
++	inputCfg.size = a6lExpectedCapture;
+ 	inputCfg.stride = captureFormat.planes[0].bpl;
+ 	inputCfg.bufferCount = kNumInternalBuffers;
+ 
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.cpp b/src/libcamera/software_isp/debayer_hwisp.cpp
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -0,0 +1,437 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L: SDM660 VFE hardware ISP backend for the SoftwareIsp (see debayer_hwisp.h).
++ */
++
++#include "debayer_hwisp.h"
++
++#include <algorithm>
++#include <cmath>
++#include <dirent.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <linux/v4l2-controls.h>
++#include <linux/videodev2.h>
++
++#include <libcamera/base/log.h>
++#include <libcamera/formats.h>
++
++#include "libcamera/internal/dma_buf_allocator.h"
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++
++namespace libcamera {
++
++namespace {
++
++/* camss-vfe-4-8-isp.h (0001/0002 kernel patches) */
++constexpr uint32_t kCidIspBase = V4L2_CID_USER_BASE + 0x1f80;
++constexpr uint32_t kCidIspBlack = kCidIspBase + 0;
++constexpr uint32_t kCidIspGreen = kCidIspBase + 1;
++constexpr uint32_t kCidIspGamma = kCidIspBase + 2;
++constexpr uint32_t kCidIspLut = kCidIspBase + 3;
++constexpr uint32_t kCidIspCcm0 = kCidIspBase + 0x10;
++constexpr unsigned int kLutEntries = 512;
++
++int openSubdevByName(const std::string &name)
++{
++	DIR *dir = opendir("/sys/class/video4linux");
++	if (!dir)
++		return -1;
++
++	int fd = -1;
++	struct dirent *ent;
++	while ((ent = readdir(dir)) != nullptr) {
++		if (strncmp(ent->d_name, "v4l-subdev", 10))
++			continue;
++		std::string path = std::string("/sys/class/video4linux/") + ent->d_name + "/name";
++		int nfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++		if (nfd < 0)
++			continue;
++		char buf[64] = {};
++		ssize_t n = read(nfd, buf, sizeof(buf) - 1);
++		close(nfd);
++		if (n <= 0)
++			continue;
++		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' '))
++			buf[--n] = 0;
++		if (name == buf) {
++			fd = open((std::string("/dev/") + ent->d_name).c_str(), O_RDWR | O_CLOEXEC);
++			break;
++		}
++	}
++	closedir(dir);
++	return fd;
++}
++
++void srgbLut(std::array<float, kLutEntries> &lut)
++{
++	for (unsigned int i = 0; i < kLutEntries; i++) {
++		double x = i / 512.0;
++		lut[i] = x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055;
++	}
++}
++
++} /* namespace */
++
++A6lVfeIspControls::A6lVfeIspControls(const std::string &entityName)
++{
++	fd_ = openSubdevByName(entityName);
++	if (fd_ < 0) {
++		LOG(Debayer, Warning) << "A6L_HWISP: subdev " << entityName << " not found, ISP controls disabled";
++		return;
++	}
++	struct v4l2_queryctrl q = {};
++	q.id = kCidIspLut;
++	hasLut_ = ioctl(fd_, VIDIOC_QUERYCTRL, &q) == 0;
++	LOG(Debayer, Info) << "A6L_HWISP: controls on " << entityName
++			   << (hasLut_ ? " (custom gamma LUT)" : " (sRGB LUT only, kernel without 0002)");
++}
++
++A6lVfeIspControls::~A6lVfeIspControls()
++{
++	if (fd_ >= 0)
++		close(fd_);
++}
++
++bool A6lVfeIspControls::apply(int black14, const std::array<int, 3> &wbQ7, const std::array<int, 9> &ccmQ7,
++			      const std::array<uint16_t, 512> *lut)
++{
++	if (fd_ < 0)
++		return false;
++
++	std::vector<struct v4l2_ext_control> ctrls;
++	auto add = [&ctrls](uint32_t id, int32_t value) {
++		struct v4l2_ext_control c = {};
++		c.id = id;
++		c.value = value;
++		ctrls.push_back(c);
++	};
++
++	if (first_ || black14 != black_)
++		add(kCidIspBlack, black14);
++	if (first_ || wbQ7[0] != wb_[0])
++		add(V4L2_CID_RED_BALANCE, wbQ7[0]);
++	if (first_ || wbQ7[1] != wb_[1])
++		add(kCidIspGreen, wbQ7[1]);
++	if (first_ || wbQ7[2] != wb_[2])
++		add(V4L2_CID_BLUE_BALANCE, wbQ7[2]);
++	for (unsigned int i = 0; i < 9; i++)
++		if (first_ || ccmQ7[i] != ccm_[i])
++			add(kCidIspCcm0 + i, ccmQ7[i]);
++
++	std::array<uint16_t, 512> lutCopy;
++	bool lutChanged = false;
++	if (hasLut_ && lut && (first_ || *lut != lut_)) {
++		lutCopy = *lut;
++		struct v4l2_ext_control c = {};
++		c.id = kCidIspLut;
++		c.size = sizeof(lutCopy);
++		c.p_u16 = lutCopy.data();
++		ctrls.push_back(c);
++		lutChanged = true;
++	}
++	if (first_)
++		add(kCidIspGamma, hasLut_ && lut ? 2 : 1);
++
++	if (ctrls.empty())
++		return true;
++
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = ctrls.size();
++	cs.controls = ctrls.data();
++	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
++		LOG(Debayer, Error) << "A6L_HWISP: S_EXT_CTRLS failed: " << strerror(errno)
++				    << " (error_idx " << cs.error_idx << ")";
++		return false;
++	}
++
++	first_ = false;
++	black_ = black14;
++	wb_ = wbQ7;
++	ccm_ = ccmQ7;
++	if (lutChanged)
++		lut_ = lutCopy;
++	return true;
++}
++
++DebayerHwIsp::DebayerHwIsp(std::unique_ptr<SwStatsCpu> stats, const CameraManager &cm)
++	: Debayer(cm), stats_(std::move(stats))
++{
++	swapRedBlueGains_ = false;
++}
++
++DebayerHwIsp::~DebayerHwIsp() = default;
++
++Size DebayerHwIsp::patternSize([[maybe_unused]] PixelFormat inputFormat)
++{
++	return Size(2, 2);
++}
++
++std::vector<PixelFormat> DebayerHwIsp::formats(PixelFormat inputFormat)
++{
++	if (inputFormat == formats::NV12)
++		return { formats::NV12 };
++	return {};
++}
++
++std::tuple<unsigned int, unsigned int>
++DebayerHwIsp::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size)
++{
++	if (outputFormat != formats::NV12)
++		return std::make_tuple(0, 0);
++
++	/* Same contract as DebayerCpu (8-byte aligned lines); process() copies row by row from the VFE stride */
++	const unsigned int stride = (size.width + 7) & ~7U;
++	return std::make_tuple(stride, stride * size.height * 3 / 2);
++}
++
++SizeRange DebayerHwIsp::sizes(PixelFormat inputFormat, const Size &inputSize)
++{
++	if (inputFormat != formats::NV12)
++		return {};
++
++	/*
++	 * The VFE encoder scaler downscales up to 16x. Widths are kept to multiples of 16 (the line size every
++	 * phone-tested PIX stream used: 1440, 2880) and heights even; anything else is adjusted by validate().
++	 */
++	const Size min(std::max(64U, (inputSize.width / 16 + 15) & ~15U),
++		       std::max(64U, (inputSize.height / 16 + 1) & ~1U));
++	return SizeRange(min, Size(inputSize.width & ~15U, inputSize.height & ~1U), 16, 2);
++}
++
++int DebayerHwIsp::configure(const StreamConfiguration &inputCfg,
++			    const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
++			    [[maybe_unused]] bool ccmEnabled)
++{
++	if (inputCfg.pixelFormat != formats::NV12 || outputCfgs.size() != 1) {
++		LOG(Debayer, Error) << "A6L_HWISP: needs NV12 input and one output";
++		return -EINVAL;
++	}
++
++	const StreamConfiguration &outputCfg = outputCfgs[0];
++	if (outputCfg.pixelFormat != formats::NV12 || outputCfg.size != inputCfg.size) {
++		LOG(Debayer, Error) << "A6L_HWISP: output " << outputCfg.toString()
++				    << " must be NV12 at the VFE output size " << inputCfg.size;
++		return -EINVAL;
++	}
++
++	size_ = inputCfg.size;
++	inputStride_ = inputCfg.stride;
++	inputPixelFormat_ = formats::NV12;
++	outputPixelFormat_ = formats::NV12;
++	outputSize_ = size_;
++
++	inputConfig_.patternSize = Size(2, 2);
++	inputConfig_.bpp = 8;
++	inputConfig_.stride = inputStride_;
++	inputConfig_.outputFormats = { formats::NV12 };
++
++	const auto [stride, frameSize] = strideAndFrameSize(formats::NV12, size_);
++	outputConfig_.bpp = 8;
++	outputConfig_.stride = stride;
++	outputConfig_.frameSize = frameSize;
++
++	int ret = stats_->configure(inputCfg);
++	if (ret)
++		return ret;
++	stats_->setWindow(Rectangle(size_));
++
++	if (!controls_)
++		controls_ = std::make_unique<A6lVfeIspControls>("msm_vfe0_pix");
++
++	/*
++	 * Hardware state at stream start: the kernel re-programs the last control values. The RGB LUT written during
++	 * the previous session is only programmed at this stream start (qcom_camss.a6l_isp_live_lut=0, default).
++	 */
++	liveLut_ = false;
++	if (FILE *f = fopen("/sys/module/qcom_camss/parameters/a6l_isp_live_lut", "re")) {
++		char v[4] = {};
++		liveLut_ = fgets(v, sizeof(v), f) && v[0] == '1';
++		fclose(f);
++	}
++	active_ = HwState();
++	if (sessionLutValid_)
++		active_.lutNorm = sessionLut_;
++	else
++		srgbLut(active_.lutNorm);
++	active_.valid = true;
++	pending_ = active_;
++	lastParams_.reset();
++	frames_ = 0;
++	ctrlFailures_ = 0;
++
++	LOG(Debayer, Info) << "A6L_HWISP: " << size_ << " NV12, input stride " << inputStride_
++			   << ", output stride " << stride << ", LUT " << (sessionLutValid_ ? "custom" : "sRGB")
++			   << (liveLut_ ? " (live LUT updates)" : " (LUT updates at stream start)");
++	return 0;
++}
++
++void DebayerHwIsp::applyParams(const DebayerParams &params)
++{
++	auto sameMatrix = [](const Matrix<float, 3, 3> &a, const Matrix<float, 3, 3> &b) {
++		for (unsigned int r = 0; r < 3; r++)
++			for (unsigned int c = 0; c < 3; c++)
++				if (a[r][c] != b[r][c])
++					return false;
++		return true;
++	};
++	if (lastParams_ &&
++	    lastParams_->blackLevel == params.blackLevel && lastParams_->gains == params.gains &&
++	    lastParams_->gamma == params.gamma && lastParams_->contrastExp == params.contrastExp &&
++	    sameMatrix(lastParams_->combinedMatrix, params.combinedMatrix))
++		return;
++	lastParams_ = params;
++
++	HwState s;
++	s.black8 = params.blackLevel.r() * 255.0f;
++	s.gains = params.gains;
++	s.ccm = params.combinedMatrix;
++	s.valid = true;
++
++	const int black14 = std::clamp<int>(std::lround(s.black8 * 64.0f), 0, 4095);
++	std::array<int, 3> wb;
++	for (unsigned int i = 0; i < 3; i++)
++		wb[i] = std::clamp<int>(std::lround(s.gains[i] * 128.0f), 0, 4095);
++	std::array<int, 9> ccm;
++	for (unsigned int r = 0; r < 3; r++)
++		for (unsigned int c = 0; c < 3; c++)
++			ccm[r * 3 + c] = std::clamp<int>(std::lround(s.ccm[r][c] * 128.0f), -2048, 2047);
++
++	/* debayer_cpu.cpp updateGammaTable(): S-curve tan(contrast*pi/4) exponent, then ^gamma */
++	std::array<uint16_t, 512> lut;
++	for (unsigned int i = 0; i < kLutEntries; i++) {
++		double x = i / 512.0;
++		const double e = params.contrastExp;
++		x = x < 0.5 ? 0.5 * std::pow(x / 0.5, e) : 1.0 - 0.5 * std::pow((1.0 - x) / 0.5, e);
++		const double v = std::pow(x, static_cast<double>(params.gamma));
++		s.lutNorm[i] = static_cast<float>(v);
++		lut[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(16383.0 * v), 0, 16383));
++	}
++
++	if (!controls_ || !controls_->valid() || ctrlFailures_ >= 3)
++		return;
++	if (!controls_->hasLut())
++		srgbLut(s.lutNorm);	/* the kernel keeps its sRGB table */
++	if (controls_->apply(black14, wb, ccm, &lut)) {
++		ctrlFailures_ = 0;
++		if (controls_->hasLut()) {
++			sessionLut_ = s.lutNorm;	/* programmed by the kernel at the next stream start */
++			sessionLutValid_ = true;
++		}
++		if (!liveLut_)
++			s.lutNorm = active_.lutNorm;	/* this session keeps the LUT it started with */
++		pending_ = s;
++		if (frames_ <= 8)
++			LOG(Debayer, Info) << "A6L_HWISP: params applied at frame " << frames_ << ": black " << black14
++					   << " wb " << wb[0] << "/" << wb[1] << "/" << wb[2];
++	} else if (++ctrlFailures_ >= 3) {
++		LOG(Debayer, Error) << "A6L_HWISP: ISP controls failed 3 times, stopped writing them";
++	}
++}
++
++void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
++{
++	bench_.startFrame();
++
++	FrameMetadata &metadata = output->_d()->metadata();
++	metadata.status = input->metadata().status;
++	metadata.sequence = input->metadata().sequence;
++	metadata.timestamp = input->metadata().timestamp;
++
++	std::vector<DmaSyncer> dmaSyncers;
++	dmaSyncBegin(dmaSyncers, input, output);
++
++	const auto inputMapping = inputMappings_.get(*input);
++	const auto outputMapping = outputMappings_.get(*output);
++	const size_t inLuma = static_cast<size_t>(inputStride_) * size_.height;
++	const size_t outLuma = static_cast<size_t>(outputConfig_.stride) * size_.height;
++
++	auto fail = [&]() {
++		metadata.status = FrameMetadata::FrameError;
++		dmaSyncers.clear();
++		outputBufferReady.emit(output);
++		inputBufferReady.emit(input);
++	};
++
++	if (!inputMapping || !outputMapping) {
++		LOG(Debayer, Error) << "A6L_HWISP: mmap-ing buffer(s) failed";
++		fail();
++		return;
++	}
++
++	const MappedFrameBuffer &in = inputMapping->mapping();
++	const MappedFrameBuffer &out = outputMapping->mapping();
++	const uint8_t *srcY = in.planes()[0].data();
++	const uint8_t *srcUV = in.planes().size() >= 2 ? in.planes()[1].data() : srcY + inLuma;
++	uint8_t *dstY = out.planes()[0].data();
++	uint8_t *dstUV = out.planes().size() >= 2 ? out.planes()[1].data() : dstY + outLuma;
++
++	if ((in.planes().size() < 2 && in.planes()[0].size() < inLuma * 3 / 2) ||
++	    (out.planes().size() < 2 && out.planes()[0].size() < outLuma * 3 / 2)) {
++		LOG(Debayer, Error) << "A6L_HWISP: NV12 buffer too small";
++		fail();
++		return;
++	}
++
++	/* Statistics with the hardware state this frame was produced with */
++	if (active_.valid) {
++		std::array<float, 256> lin;
++		unsigned int j = 0;
++		for (unsigned int v = 0; v < 256; v++) {
++			const float t = v / 255.0f;
++			while (j < kLutEntries - 1 && active_.lutNorm[j + 1] < t)
++				j++;
++			const float a = active_.lutNorm[j];
++			const float b = j < kLutEntries - 1 ? active_.lutNorm[j + 1] : 1.0f;
++			const float f = b > a ? std::clamp((t - a) / (b - a), 0.0f, 1.0f) : 0.0f;
++			lin[v] = (j + f) / 512.0f;
++		}
++		bool ok = false;
++		Matrix<float, 3, 3> inv = active_.ccm.inverse(&ok);
++		if (!ok)
++			inv = Matrix<float, 3, 3>::identity();
++		RGB<float> invGains({ 1.0f / std::max(active_.gains.r(), 1e-3f),
++				      1.0f / std::max(active_.gains.g(), 1e-3f),
++				      1.0f / std::max(active_.gains.b(), 1e-3f) });
++		stats_->setYuvInverse(lin, inv, invGains, active_.black8);
++	}
++	stats_->processFrame(frame, 0, const_cast<MappedFrameBuffer &>(in));
++
++	/* NV12 copy (row by row: input and output strides may differ) */
++	for (unsigned int y = 0; y < size_.height; y++)
++		memcpy(dstY + static_cast<size_t>(y) * outputConfig_.stride,
++		       srcY + static_cast<size_t>(y) * inputStride_, size_.width);
++	for (unsigned int y = 0; y < size_.height / 2; y++)
++		memcpy(dstUV + static_cast<size_t>(y) * outputConfig_.stride,
++		       srcUV + static_cast<size_t>(y) * inputStride_, size_.width);
++
++	for (unsigned int i = 0; i < metadata.planes().size() && i < out.planes().size(); i++)
++		metadata.planes()[i].bytesused = out.planes()[i].size();
++	dmaSyncers.clear();
++
++	if (++frames_ == 1)
++		LOG(Debayer, Info) << "A6L_HWISP: first frame (sequence " << input->metadata().sequence << ")";
++
++	/* New parameters reach the hardware at the next REG_UPDATE */
++	active_ = pending_;
++	applyParams(params);
++
++	bench_.finishFrame();
++	outputBufferReady.emit(output);
++	inputBufferReady.emit(input);
++}
++
++void DebayerHwIsp::stop()
++{
++	LOG(Debayer, Info) << "A6L_HWISP: stop after " << frames_ << " frames";
++	inputMappings_.clear();
++	outputMappings_.clear();
++}
++
++} /* namespace libcamera */
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.h b/src/libcamera/software_isp/debayer_hwisp.h
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L: "debayer" for the SDM660 VFE hardware ISP.
++ *
++ * The VFE PIX path already delivers NV12. This class keeps the SoftwareIsp/IPA plumbing (simple IPA
++ * algorithms, delayed sensor controls, metadata, AF) and replaces the CPU debayer with:
++ *  - statistics computed from the NV12 frame and converted back to the RAW-domain SwIspStats that the
++ *    simple IPA expects (inverse LUT, inverse CCM, inverse WB of the parameters in effect),
++ *  - the IPA's DebayerParams applied to the hardware through the msm_vfeN_pix subdev controls
++ *    (black level, WB gains, CCM, gamma/contrast LUT),
++ *  - a copy of the NV12 frame into the output buffer (zero-copy is a later step).
++ */
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <optional>
++#include <stdint.h>
++#include <string>
++#include <vector>
++
++#include <libcamera/camera_manager.h>
++
++#include "libcamera/internal/a6l_frame_mapping_cache.h"
++#include "libcamera/internal/software_isp/debayer_params.h"
++#include "libcamera/internal/software_isp/swstats_cpu.h"
++
++#include "debayer.h"
++
++namespace libcamera {
++
++class A6lVfeIspControls
++{
++public:
++	explicit A6lVfeIspControls(const std::string &entityName);
++	~A6lVfeIspControls();
++
++	bool valid() const { return fd_ >= 0; }
++	bool hasLut() const { return hasLut_; }
++
++	/* Writes only what changed; returns false if any write failed */
++	bool apply(int black14, const std::array<int, 3> &wbQ7, const std::array<int, 9> &ccmQ7,
++		   const std::array<uint16_t, 512> *lut);
++
++private:
++	int fd_ = -1;
++	bool hasLut_ = false;
++	bool first_ = true;
++	int black_ = -1;
++	std::array<int, 3> wb_{};
++	std::array<int, 9> ccm_{};
++	std::array<uint16_t, 512> lut_{};
++};
++
++class DebayerHwIsp : public Debayer
++{
++public:
++	DebayerHwIsp(std::unique_ptr<SwStatsCpu> stats, const CameraManager &cm);
++	~DebayerHwIsp();
++
++	int configure(const StreamConfiguration &inputCfg,
++		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
++		      bool ccmEnabled) override;
++	std::vector<PixelFormat> formats(PixelFormat inputFormat) override;
++	std::tuple<unsigned int, unsigned int>
++	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
++	void stop() override;
++	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
++	const SharedFD &getStatsFD() override { return stats_->getStatsFD(); }
++
++private:
++	Size patternSize(PixelFormat inputFormat) override;
++	void applyParams(const DebayerParams &params);
++
++	struct HwState {
++		float black8 = 16.0f;
++		RGB<float> gains = RGB<float>({ 1.0f, 1.0f, 1.0f });
++		Matrix<float, 3, 3> ccm = { { 1, 0, 0, 0, 1, 0, 0, 0, 1 } };
++		std::array<float, 512> lutNorm{};	/* LUT output 0..1 for linear input i/512 */
++		bool valid = false;
++	};
++
++	std::unique_ptr<SwStatsCpu> stats_;
++	std::unique_ptr<A6lVfeIspControls> controls_;
++	A6LFrameMappingCache inputMappings_{ MappedFrameBuffer::MapFlag::Read };
++	A6LFrameMappingCache outputMappings_{ MappedFrameBuffer::MapFlag::Write };
++	Size size_;
++	unsigned int inputStride_ = 0;
++	HwState active_;	/* state the frame being processed was produced with */
++	HwState pending_;	/* state written to the hardware at the previous process() */
++	std::optional<DebayerParams> lastParams_;
++	std::array<float, 512> sessionLut_{};	/* LUT the kernel programs at the next stream start */
++	bool sessionLutValid_ = false;
++	bool liveLut_ = false;
++	unsigned int ctrlFailures_ = 0;
++	unsigned int frames_ = 0;
++};
++
++} /* namespace libcamera */
+diff -ruN a/src/libcamera/software_isp/meson.build b/src/libcamera/software_isp/meson.build
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -23,6 +23,7 @@
+     'benchmark.cpp',
+     'debayer.cpp',
+     'debayer_cpu.cpp',
++    'debayer_hwisp.cpp',
+     'software_isp.cpp',
+     'swstats_cpu.cpp',
+ ])
+diff -ruN a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -31,6 +31,8 @@
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ 
+ #include "debayer_cpu.h"
++#include "debayer_hwisp.h"
++#include "libcamera/internal/a6l_hwisp.h"
+ #if HAVE_DEBAYER_EGL
+ #include "debayer_egl.h"
+ #endif
+@@ -138,6 +140,11 @@
+ 	}
+ 
+ #endif
++	/* A6L: the VFE PIX path delivers NV12; keep stats + IPA, apply parameters to the hardware */
++	if (!debayer_ && a6lHwIspForSensor(sensor->model().c_str())) {
++		LOG(SoftwareIsp, Info) << "A6L_HWISP: VFE hardware ISP backend";
++		debayer_ = std::make_unique<DebayerHwIsp>(std::move(stats), cm);
++	}
+ 	if (!debayer_)
+ 		debayer_ = std::make_unique<DebayerCpu>(std::move(stats), cm);
+ 
+@@ -162,6 +169,13 @@
+ 	 */
+ 	std::string ipaTuningFile =
+ 		ipa_->configurationFile(sensor->model() + ".yaml", "uncalibrated.yaml");
++	/* A6L hw-ISP: optional <model>_hwisp.yaml (CCM table, contrast, AF) for the VFE pipeline */
++	if (a6lHwIspForSensor(sensor->model().c_str())) {
++		const std::string hw = ipa_->configurationFile(sensor->model() + "_hwisp.yaml", "");
++		if (!hw.empty())
++			ipaTuningFile = hw;
++		LOG(SoftwareIsp, Info) << "A6L_HWISP: tuning " << ipaTuningFile;
++	}
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+ 	int ret = sensor->sensorInfo(&sensorInfo);
+@@ -328,7 +342,9 @@
+ 		    ? "isolated" : "trusted-threaded");
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+-		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
++		<< "-" << (BayerFormat::fromPixelFormat(inputCfg.pixelFormat).isValid()
++			   ? BayerFormat::fromPixelFormat(inputCfg.pixelFormat).toString()
++			   : inputCfg.pixelFormat.toString())
+ 		<< " stride " << inputCfg.stride;
+ 
+ 	return 0;
+diff -ruN a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -18,6 +18,9 @@
+ #include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include <algorithm>
++#include <libcamera/formats.h>
++
+ namespace libcamera {
+ 
+ /**
+@@ -511,6 +514,18 @@
+ 	stats_.resize(statsBufferCount);
+ 	sharpRow_.assign(statsBufferCount, 0);
+ 
++	/* A6L hw-ISP: NV12 from the VFE PIX path, converted back to RAW-domain statistics */
++	if (inputCfg.pixelFormat == formats::NV12) {
++		patternSize_ = Size(2, 2);
++		ySkipMask_ = 0;
++		xShift_ = 0;
++		swapLines_ = false;
++		sumShift_ = 0;
++		yuvHeight_ = inputCfg.size.height;
++		processFrame_ = &SwStatsCpu::processNv12Frame;
++		return 0;
++	}
++
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+ 
+@@ -637,6 +652,118 @@
+ }
+ 
+ /**
++ * \brief A6L hw-ISP: set the inverse of the hardware transfer for NV12 statistics
++ * \param[in] lin Display code (0..255) to linear post-BLS value (0..1) of the active RGB LUT
++ * \param[in] invCcm Inverse of the active colour correction matrix
++ * \param[in] invGains Inverse of the active white-balance gains
++ * \param[in] black8 Black level in 8-bit RAW units (the IPA subtracts it again)
++ */
++void SwStatsCpu::setYuvInverse(const std::array<float, 256> &lin, const Matrix<float, 3, 3> &invCcm,
++			       const RGB<float> &invGains, float black8)
++{
++	yuvLin_ = lin;
++	yuvInvCcm_ = invCcm;
++	yuvInvGains_ = invGains;
++	yuvBlack8_ = black8;
++	yuvInverseValid_ = true;
++}
++
++/*
++ * A6L hw-ISP: statistics on the NV12 output of the VFE. Each sample (YCbCr full-range BT.601, as programmed
++ * in CHROMA_ENHAN) is converted to display RGB, linearised through the inverse of the active LUT, taken back
++ * through the inverse CCM and WB gains to the RAW domain, and accumulated in the same units as the Bayer
++ * statistics (8-bit RAW including the black level; Y histogram of 0.299R + 0.587G + 0.114B).
++ * The focus statistic (round 4) is computed in the linear RAW-green domain (see below), like the Bayer one.
++ */
++void SwStatsCpu::processNv12Frame(MappedFrameBuffer &in)
++{
++	if (!yuvInverseValid_ || stats_.empty())
++		return;
++
++	const uint8_t *yPlane = in.planes()[0].data();
++	const uint8_t *uvPlane = in.planes().size() >= 2 ? in.planes()[1].data()
++							   : yPlane + static_cast<size_t>(stride_) * yuvHeight_;
++	SwIspStats &stats = stats_[0];
++	const unsigned int step = window_.width > 2000 ? 8 : 4;
++	const float range = 255.0f - yuvBlack8_;
++	uint64_t sumR = 0, sumG = 0, sumB = 0;
++
++	for (unsigned int y = window_.y; y < static_cast<unsigned int>(window_.y + window_.height); y += step) {
++		const uint8_t *row = yPlane + static_cast<size_t>(y) * stride_;
++		const uint8_t *uvRow = uvPlane + static_cast<size_t>(y / 2) * stride_;
++
++		for (unsigned int x = window_.x; x + 2 < static_cast<unsigned int>(window_.x + window_.width); x += step) {
++			const int Y = row[x];
++			const int U = uvRow[x & ~1U] - 128;
++			const int V = uvRow[(x & ~1U) + 1] - 128;
++			const float disp[3] = { Y + 1.402f * V, Y - 0.344136f * U - 0.714136f * V, Y + 1.772f * U };
++			float lin[3], raw[3];
++
++			for (unsigned int k = 0; k < 3; k++)
++				lin[k] = yuvLin_[std::clamp(static_cast<int>(disp[k] + 0.5f), 0, 255)];
++			for (unsigned int k = 0; k < 3; k++) {
++				const float pre = yuvInvCcm_[k][0] * lin[0] + yuvInvCcm_[k][1] * lin[1] +
++						  yuvInvCcm_[k][2] * lin[2];
++				raw[k] = std::clamp(pre * yuvInvGains_[k], 0.0f, 1.0f);
++			}
++			const uint64_t r = static_cast<uint64_t>(yuvBlack8_ + raw[0] * range + 0.5f);
++			const uint64_t g = static_cast<uint64_t>(yuvBlack8_ + raw[1] * range + 0.5f);
++			const uint64_t b = static_cast<uint64_t>(yuvBlack8_ + raw[2] * range + 0.5f);
++
++			sumR += r;
++			sumG += g;
++			sumB += b;
++			const uint64_t yVal = r * kRedYMul + g * kGreenYMul + b * kBlueYMul;
++			stats.yHistogram[std::min<uint64_t>(yVal * SwIspStats::kYHistogramSize / (256 * 256),
++							    SwIspStats::kYHistogramSize - 1)]++;
++		}
++	}
++
++	/*
++	 * A6L AF focus measure, in the units of the Bayer statistic (8-bit RAW green; the IPA normalises by
++	 * (mean G - black)^2): 2x2-averaged luma, linearised through the inverse of the session LUT and the
++	 * green WB gain, squared difference of consecutive blocks 4 sensor pixels apart (2 output pixels at the
++	 * usual 2:1 PIX scaling, 4 above 2000 px wide), on the centre half x half of the window.
++	 * Round 3 differenced the gamma-encoded Y codes instead: that measure falls by ~2x per EV of exposure
++	 * increase once divided by the linear mean, so AE convergence during a sweep (dim scenes, stream start)
++	 * biased the scan towards the first, far positions, and single-pixel differences amplified noise.
++	 */
++	const unsigned int dist = window_.width > 2000 ? 4 : 2;
++	const float linScale = range * yuvInvGains_[1];
++	const unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
++	const unsigned int sx1 = window_.x + window_.width * 3 / 4;
++	const unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
++	const unsigned int sy1 = window_.y + window_.height * 3 / 4;
++	const auto linY = [&](float code) {
++		const int i = std::clamp(static_cast<int>(code), 0, 254);
++		const float f = code - static_cast<float>(i);
++		return (yuvLin_[i] + (yuvLin_[i + 1] - yuvLin_[i]) * f) * linScale;
++	};
++	double sharpSum = 0.0;
++	uint32_t sharpCount = 0;
++	for (unsigned int y = sy0; y + 1 < sy1; y += step) {
++		const uint8_t *r0 = yPlane + static_cast<size_t>(y) * stride_;
++		const uint8_t *r1 = r0 + stride_;
++		float prev = -1.0f;
++		for (unsigned int x = sx0; x + 1 < sx1; x += dist) {
++			const float v = linY((r0[x] + r0[x + 1] + r1[x] + r1[x + 1]) * 0.25f);
++			if (prev >= 0.0f) {
++				const double d = static_cast<double>(v) - prev;
++				sharpSum += d * d;
++				sharpCount++;
++			}
++			prev = v;
++		}
++	}
++
++	stats.sum_.r() += sumR;
++	stats.sum_.g() += sumG;
++	stats.sum_.b() += sumB;
++	stats.sharpness += static_cast<uint64_t>(sharpSum + 0.5);
++	stats.sharpnessCount += sharpCount;
++}
++
++/**
+  * \brief Calculate statistics for a frame in one go
+  * \param[in] frame The frame number
+  * \param[in] bufferId ID of the statistics buffer

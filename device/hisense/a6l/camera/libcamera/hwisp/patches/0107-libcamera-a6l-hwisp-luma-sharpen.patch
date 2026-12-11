@@ -1,0 +1,101 @@
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.cpp b/src/libcamera/software_isp/debayer_hwisp.cpp
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-08 22:52:18.092807341 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-09 08:46:56.268572941 +0200
+@@ -58,6 +58,33 @@
+ }
+ constexpr unsigned int kLutEntries = 512;
+ 
++/*
++ * A6L 0107: one output luma row = row c sharpened with rows u (above) and d (below):
++ * out = c + amount * core(c - blur), blur = 3x3 binomial, core(x) = sign(x) * max(|x| - th, 0).
++ * amountQ8 in 1/256, th in 8-bit codes. Edge columns are copied.
++ */
++void a6lSharpenRow(const uint8_t *u, const uint8_t *c, const uint8_t *d, uint8_t *out, unsigned int w, int amountQ8,
++		   int th)
++{
++	out[0] = c[0];
++	for (unsigned int x = 1; x + 1 < w; x++) {
++		const int blur16 = 4 * c[x] + 2 * (c[x - 1] + c[x + 1] + u[x] + d[x]) + u[x - 1] + u[x + 1] + d[x - 1] +
++				   d[x + 1];
++		int diff16 = 16 * c[x] - blur16;	/* (c - blur) * 16 */
++		const int th16 = th * 16;
++		if (diff16 > th16)
++			diff16 -= th16;
++		else if (diff16 < -th16)
++			diff16 += th16;
++		else
++			diff16 = 0;
++		const int v = c[x] + ((diff16 * amountQ8 + (diff16 >= 0 ? 2048 : -2048)) >> 12);
++		out[x] = static_cast<uint8_t>(std::clamp(v, 0, 255));
++	}
++	if (w > 1)
++		out[w - 1] = c[w - 1];
++}
++
+ int openSubdevByName(const std::string &name)
+ {
+ 	DIR *dir = opendir("/sys/class/video4linux");
+@@ -371,6 +398,18 @@
+ #endif
+ 	}
+ 	nrScale_ = std::clamp(nrScale_, 0, 400);
++	sharpScale_ = 100;
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_SHARP"); env && env[0]) {
++		sharpScale_ = atoi(env);
++	} else {
++#if defined(__ANDROID__)
++		char sprop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.sharp", sprop) > 0 && sprop[0])
++			sharpScale_ = atoi(sprop);
++#endif
++	}
++	sharpScale_ = std::clamp(sharpScale_, 0, 300);
++	lastSharp_ = -1;
+ 	threads_ = 4;
+ 	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
+ 		threads_ = std::clamp(atoi(env), 1, 8);
+@@ -545,10 +584,30 @@
+ 	const bool chroma = chromaStrength > 0 && chromaLimit > 0 && uvRows >= 4 && size_.width >= 32;
+ 	const size_t w = size_.width;
+ 	const size_t outStride = outputConfig_.stride;
++	/* A6L 0107: luma sharpening strength from the analogue gain */
++	int sharpQ8 = 0, sharpTh = 2;
++	if (sharpScale_ > 0) {
++		const float g = std::isfinite(params.analogueGain) && params.analogueGain > 1.0f ? params.analogueGain : 1.0f;
++		const float t = std::clamp(std::log2(g / 2.0f) / 3.0f, 0.0f, 1.0f);	/* 0 at <= 2x, 1 at >= 16x */
++		sharpQ8 = std::lround((0.9f - 0.55f * t) * 256.0f * sharpScale_ / 100.0f);
++		sharpTh = std::max(2, static_cast<int>(std::lround(2.0f + 1.5f * std::log2(g))));
++	}
++	if (sharpQ8 != lastSharp_ && (lastSharp_ < 0 || frames_ % 150 == 0)) {
++		LOG(Debayer, Info) << "A6L_HWISP: luma sharpen " << sharpQ8 << "/256 threshold " << sharpTh << " (gain "
++				   << params.analogueGain << ", scale " << sharpScale_ << "%)";
++		lastSharp_ = sharpQ8;
++	}
+ 	auto band = [&, srcY, srcUV, dstY, dstUV](unsigned int part, unsigned int parts) {
+ 		const unsigned int y0 = size_.height * part / parts, y1 = size_.height * (part + 1) / parts;
+-		for (unsigned int y = y0; y < y1; y++)
+-			memcpy(dstY + y * outStride, srcY + static_cast<size_t>(y) * inputStride_, w);
++		const unsigned int h = size_.height;
++		for (unsigned int y = y0; y < y1; y++) {
++			const uint8_t *c = srcY + static_cast<size_t>(y) * inputStride_;
++			if (sharpQ8 <= 0 || y == 0 || y + 1 >= h || w < 3) {
++				memcpy(dstY + y * outStride, c, w);
++				continue;
++			}
++			a6lSharpenRow(c - inputStride_, c, c + inputStride_, dstY + y * outStride, w, sharpQ8, sharpTh);
++		}
+ 		const unsigned int u0 = uvRows * part / parts, u1 = uvRows * (part + 1) / parts;
+ 		if (!chroma) {
+ 			for (unsigned int y = u0; y < u1; y++)
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.h b/src/libcamera/software_isp/debayer_hwisp.h
+--- a/src/libcamera/software_isp/debayer_hwisp.h	2026-10-08 22:52:18.090973853 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.h	2026-10-09 08:46:56.267517425 +0200
+@@ -116,6 +116,8 @@
+ 	std::vector<uint16_t> chromaTmp_;
+ 	unsigned int threads_ = 4;	/* NV12 copy / chroma filter bands (LIBCAMERA_A6L_HWISP_THREADS) */
+ 	int nrScale_ = 100;		/* persist.vendor.a6l.hwisp.nr, percent */
++	int sharpScale_ = 100;		/* A6L 0107: persist.vendor.a6l.hwisp.sharp, percent (0 = off) */
++	int lastSharp_ = -1;
+ 	unsigned int nrFailures_ = 0;
+ 	int lastChroma_ = -1;
+ 	int controlsNr_ = -1;

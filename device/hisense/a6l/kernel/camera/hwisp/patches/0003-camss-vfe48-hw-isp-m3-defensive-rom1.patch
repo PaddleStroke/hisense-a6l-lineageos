@@ -1,0 +1,216 @@
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+@@ -31,7 +31,16 @@
+ 
+ static int a6l_isp_dbg = 1;
+ module_param(a6l_isp_dbg, int, 0644);
+-MODULE_PARM_DESC(a6l_isp_dbg, "A6L ISP: 1 = log the Bayer pipeline registers at each PIX stream start");
++MODULE_PARM_DESC(a6l_isp_dbg, "A6L ISP: 1 = log the Bayer pipeline registers at each PIX stream start, 2 = also trace power/stop/controls");
++
++/*
++ * M3 (after the 6 Oct Camera-app wedge): the RGB LUT is reprogrammed through DMI. While the PIX path streams this
++ * was never tested on the phone (a6l_ispcap uploads the LUT before STREAMON); by default a LUT/gamma change made
++ * while streaming is stored and applied at the next stream start.
++ */
++static int a6l_isp_live_lut;
++module_param(a6l_isp_live_lut, int, 0644);
++MODULE_PARM_DESC(a6l_isp_live_lut, "A6L ISP: 1 = reprogram the RGB LUT (DMI, bank switch) while streaming, 0 = defer to the next stream start (default)");
+ 
+ static uint a6l_isp_black = 1024;
+ module_param(a6l_isp_black, uint, 0644);
+@@ -395,6 +404,29 @@
+ 	isp_clr(vfe, ISP48_MODULE_LENS_EN, ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC);
+ 	isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_GAMMA | ISP48_COLOR_EN_CE);
+ 	isp_clr(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
++	if (a6l_isp_dbg >= 2)
++		dev_info(vfe->camss->dev, "A6L_ISP vfe%u stop (controls now stored only)\n", vfe->id);
++}
++
++/*
++ * M3: called by vfe_get() after a power-up/reset and by vfe_put() before the clocks/power domain go off. A stale
++ * "live" (e.g. a failed STREAMON that never ran the PIX disable path) must never let a control write reach an
++ * unclocked VFE.
++ */
++void vfe48_isp_power(struct vfe_device *vfe, bool on)
++{
++	unsigned long flags;
++	bool was;
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	was = vfe->a6l_isp.live;
++	vfe->a6l_isp.live = false;
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++	if (was)
++		dev_warn(vfe->camss->dev, "A6L_ISP vfe%u power %s with the Bayer pipeline still marked live: cleared\n",
++			 vfe->id, on ? "up" : "down");
++	else if (a6l_isp_dbg >= 2)
++		dev_info(vfe->camss->dev, "A6L_ISP vfe%u power %s\n", vfe->id, on ? "up" : "down");
+ }
+ 
+ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
+@@ -402,6 +434,7 @@
+ 	struct vfe_device *vfe = container_of(ctrl->handler, struct vfe_device, a6l_isp.hdl);
+ 	struct vfe48_isp *isp = &vfe->a6l_isp;
+ 	unsigned long flags;
++	bool live, deferred = false;
+ 	u32 what;
+ 
+ 	switch (ctrl->id) {
+@@ -443,12 +476,22 @@
+ 
+ 	/* Not streaming: the value is used at the next stream start */
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+-	if (isp->live && what) {
++	live = isp->live && vfe->power_count > 0;
++	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
++		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
++		deferred = true;
++	}
++	if (live && what) {
+ 		isp48_apply(vfe, isp, what, true);
+ 		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+ 	}
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
++	if (a6l_isp_dbg >= 2)
++		dev_info_ratelimited(vfe->camss->dev, "A6L_ISP vfe%u ctrl 0x%x = %d %s\n", vfe->id, ctrl->id,
++				     ctrl->is_array ? -1 : ctrl->val,
++				     deferred ? "deferred to next stream" : live ? "applied" : "stored");
++
+ 	return 0;
+ }
+ 
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+@@ -41,6 +41,7 @@
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern);
+ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line);
+ void vfe48_isp_disable(struct vfe_device *vfe);
++void vfe48_isp_power(struct vfe_device *vfe, bool on);
+ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd);
+ void vfe48_isp_free_ctrls(struct vfe_device *vfe);
+ 
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-gen1.c
+@@ -28,6 +28,10 @@
+ module_param(a6l_wm, int, 0644);
+ MODULE_PARM_DESC(a6l_wm, "A6L RDI write master: bit0 every frame + scratch buffer, bit1 stock frame-based BUFFER_CFG, bit2 fixed ping/pong + copy; 0 = upstream (default 3, zero-copy)");
+ 
++static int a6l_pixwm = 1;
++module_param(a6l_pixwm, int, 0644);
++MODULE_PARM_DESC(a6l_pixwm, "A6L: 1 = PIX write masters use the stock-like mode (driver scratch buffer when no user buffer is queued, every frame written), 0 = upstream (address 0 / frame-drop toggling)");
++
+ static int a6l_pixmax = 1;
+ module_param(a6l_pixmax, int, 0644);
+ MODULE_PARM_DESC(a6l_pixmax, "A6L: 1 = program PIX (line-based) WM ping/pong MAX address = plane end like stock, 0 = leave 0");
+@@ -151,13 +155,13 @@
+ 	unsigned int i;
+ 
+ 	output->a6l_mode = 0;
+-	if (line->id == VFE_LINE_PIX || vfe->camss->res->version != CAMSS_660)
++	if (vfe->camss->res->version != CAMSS_660 || (line->id == VFE_LINE_PIX && !a6l_pixwm))
+ 		return;
+ 	for (i = 0; i < pix->num_planes && i < ARRAY_SIZE(pix->plane_fmt); i++)
+ 		sz = max_t(size_t, sz, pix->plane_fmt[i].sizeimage);
+ 	if (!sz)
+ 		return;
+-	if ((a6l_wm & 4) && !a6l_prepare_fixed(vfe, output, sz))
++	if (line->id != VFE_LINE_PIX && (a6l_wm & 4) && !a6l_prepare_fixed(vfe, output, sz))
+ 		return;
+ 	if (!(a6l_wm & 1))
+ 		return;
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -36,9 +36,9 @@
+ module_param(a6l_vfe_max, uint, 0644);
+ MODULE_PARM_DESC(a6l_vfe_max, "A6L: cap the VFE core clock at this rate in Hz (0 = no cap; e.g. 404000000 for hw-ISP bring-up)");
+ /* A6L hw-ISP milestone 1: expose the VFE 4.8 PIX line (Bayer -> NV12 through the VFE pipeline) */
+-static bool a6l_pix;
+-module_param(a6l_pix, bool, 0444);
+-MODULE_PARM_DESC(a6l_pix, "A6L: register the SDM660 VFE PIX line + hardware Bayer ISP (load-time only; default 0 = RDI only)");
++static uint a6l_pix;
++module_param(a6l_pix, uint, 0444);
++MODULE_PARM_DESC(a6l_pix, "A6L: bitmask of the SDM660 VFEs whose PIX line + hardware Bayer ISP are registered (1 = VFE0 only; load-time only; default 0 = RDI only)");
+ 
+ /* VFE reset timeout */
+ #define VFE_RESET_TIMEOUT_MS 50
+@@ -1226,6 +1226,7 @@
+ 		vfe_reset_output_maps(vfe);
+ 
+ 		vfe_init_outputs(vfe);
++		vfe48_isp_power(vfe, true);	/* A6L */
+ 
+ 		vfe->res->hw_ops->hw_version(vfe);
+ 	} else {
+@@ -1269,6 +1270,7 @@
+ 			vfe->was_streaming = 0;
+ 			vfe->res->hw_ops->vfe_halt(vfe);
+ 		}
++		vfe48_isp_power(vfe, false);	/* A6L: before the clocks go off */
+ 		camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 		pm_runtime_put_sync(vfe->camss->dev);
+ 		vfe->res->hw_ops->pm_domain_off(vfe);
+@@ -1465,6 +1467,10 @@
+ 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+ 
+ 		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
++		/* A6L: one VFE 4.8 pixel pipeline handles at most 4096-pixel lines (stock splits wider modes over two VFEs) */
++		if (line->id == VFE_LINE_PIX && to_vfe(line)->res->hw_ops == &vfe_ops_4_8 &&
++		    vfe48_isp_bayer_pattern(fmt->code, NULL))
++			fmt->width = min_t(u32, fmt->width, 4096);
+ 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
+ 
+ 		fmt->field = V4L2_FIELD_NONE;
+@@ -1908,7 +1914,7 @@
+ 
+ 	vfe->res = &res->vfe;
+ 	/* A6L: the upstream SDM660 resources register RDI0..2 only; a6l_pix adds the PIX line */
+-	if (a6l_pix && camss->res->version == CAMSS_660 && res->vfe.line_num == VFE_LINE_PIX &&
++	if ((a6l_pix & BIT(id)) && camss->res->version == CAMSS_660 && res->vfe.line_num == VFE_LINE_PIX &&
+ 	    res->vfe.hw_ops == &vfe_ops_4_8) {
+ 		vfe->a6l_res = res->vfe;
+ 		vfe->a6l_res.line_num = VFE_LINE_PIX + 1;
+diff -ruN a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -253,7 +253,7 @@
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+-	struct media_entity *entity;
++	struct media_entity *entity = NULL;
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *subdev;
+ 	int ret;
+@@ -289,6 +289,27 @@
+ 	return 0;
+ 
+ error:
++	/*
++	 * A6L: stop the subdevs started before the failing one (upstream leaves them streaming, e.g. a VFE output
++	 * still enabled when the pipeline is powered down by unprepare_streaming).
++	 */
++	if (entity && entity != &vdev->entity) {
++		struct media_entity *e = &vdev->entity;
++
++		while (1) {
++			struct media_pad *p = &e->pads[0];
++
++			if (!(p->flags & MEDIA_PAD_FL_SINK))
++				break;
++			p = media_pad_remote_pad_first(p);
++			if (!p || !is_media_entity_v4l2_subdev(p->entity) || p->entity == entity)
++				break;
++			e = p->entity;
++			v4l2_subdev_call(media_entity_to_v4l2_subdev(e), video, s_stream, 0);
++		}
++		dev_err(video->camss->dev, "A6L: STREAMON failed at %s (%d), started subdevs stopped\n",
++			entity->name, ret);
++	}
+ 	video_device_pipeline_stop(vdev);
+ 
+ flush_buffers:

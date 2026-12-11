@@ -1,0 +1,257 @@
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+@@ -37,6 +37,16 @@
+ module_param(a6l_isp_black, uint, 0644);
+ MODULE_PARM_DESC(a6l_isp_black, "A6L ISP: default BLS offset in 14-bit pipeline units (1024 = RAW10 64)");
+ 
++/*
++ * M2a: the stock pipeline always runs color_xform_encoder46 (identity 601->601 full range); M1 left it off
++ * and the phone logged "VFE: violation = 0x0000000d" every frame. Index 13 is "color transform enc" in the
++ * VFE 4.0/4.4 violation tables (msm_isp40.c/msm_isp44.c); 4.6+ only print the number, so this is a
++ * hypothesis, testable with this switch.
++ */
++static int a6l_isp_xform = 1;
++module_param(a6l_isp_xform, int, 0644);
++MODULE_PARM_DESC(a6l_isp_xform, "A6L ISP: 1 = enable the encoder color transform with an identity matrix (stock), 0 = off (M1)");
++
+ /* Module enable registers (bit layout repeated in the CGC override registers 0x2c/0x30/0x34/0x38) */
+ #define ISP48_MODULE_LENS_EN		0x040
+ #define ISP48_LENS_EN_DEMUX		BIT(2)
+@@ -49,6 +59,15 @@
+ #define ISP48_COLOR_EN_CE		BIT(5)
+ #define ISP48_COLOR_CGC_OVERRIDE	0x034
+ #define ISP48_COLOR_CGC_GAMMA		BIT(3)
++#define ISP48_MODULE_ZOOM_EN		0x04c
++#define ISP48_ZOOM_EN_COLOR_XFORM_ENC	BIT(0)
++
++/*
++ * color_xform46 (include47) encoder path, 8 words: m00|m01<<16, m02|o0<<14|s0<<23, m10|m11<<16,
++ * m12|o1<<14|s1<<23, m20|m21<<16, m22|o2<<14|s2<<23, clamp hi c01|c11<<8|c21<<16, clamp lo.
++ * Q10 coefficients; color_xform_config_601_to_601() = identity, clamp 0..255.
++ */
++#define ISP48_XFORM_ENC(n)		(0x8fc + 4 * (n))
+ 
+ /* demux48: CFG = period[2:0] | blk_out[15:4] | blk_in[31:20]; gains Q10 15-bit */
+ #define ISP48_DEMUX_CFG			0x560
+@@ -111,6 +130,7 @@
+ #define ISP48_APPLY_WB		BIT(1)
+ #define ISP48_APPLY_CCM		BIT(2)
+ #define ISP48_APPLY_GAMMA	BIT(3)
++#define ISP48_APPLY_DGAIN	BIT(4)
+ 
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern)
+ {
+@@ -160,22 +180,46 @@
+ 	return ((u32)v & m) | (((u32)v & m) << 16);
+ }
+ 
+-static void isp48_write_demux(struct vfe_device *vfe, u8 pattern)
++/*
++ * DEMUX gain = digital gain (all channels). demux48_trigger_update sets blk_in = blk_out = the black level so
++ * the pedestal is not amplified: out = (in - blk_in) * gain + blk_out; BLS subtracts it afterwards.
++ */
++static void isp48_write_dgain(struct vfe_device *vfe, const struct vfe48_isp *isp)
+ {
+-	/* demux48_set_cfg_params: Bayer period 1, channel select per start pattern */
+-	static const u16 even[] = { 0xc9, 0x9c, 0xca, 0xac };
+-	static const u16 odd[] = { 0xac, 0xca, 0x9c, 0xc9 };
+-	u32 g = ISP48_DEMUX_GAIN_UNITY | (ISP48_DEMUX_GAIN_UNITY << 16);
++	u32 gain = clamp_t(u32, isp->dgain, 1, 0x7fff);
++	u32 g = gain | (gain << 16);
++	u32 blk = min_t(u32, isp->black, 4095);
+ 
+-	isp_w(vfe, ISP48_DEMUX_CFG, 1);	/* period 1, blk_in = blk_out = 0 (BLS subtracts) */
++	isp_w(vfe, ISP48_DEMUX_CFG, 1 | (blk << 4) | (blk << 20));	/* period 1 */
+ 	isp_w(vfe, ISP48_DEMUX_GAIN_0, g);
+ 	isp_w(vfe, ISP48_DEMUX_GAIN_1, g);
+ 	isp_w(vfe, ISP48_DEMUX_R_GAIN_0, g);
+ 	isp_w(vfe, ISP48_DEMUX_R_GAIN_1, g);
++}
++
++static void isp48_write_demux(struct vfe_device *vfe, const struct vfe48_isp *isp, u8 pattern)
++{
++	/* demux48_set_cfg_params: Bayer period 1, channel select per start pattern */
++	static const u16 even[] = { 0xc9, 0x9c, 0xca, 0xac };
++	static const u16 odd[] = { 0xac, 0xca, 0x9c, 0xc9 };
++
++	isp48_write_dgain(vfe, isp);
+ 	isp_w(vfe, ISP48_DEMUX_EVEN_CFG, even[pattern & 3]);
+ 	isp_w(vfe, ISP48_DEMUX_ODD_CFG, odd[pattern & 3]);
+ }
+ 
++static void isp48_write_xform_enc(struct vfe_device *vfe)
++{
++	isp_w(vfe, ISP48_XFORM_ENC(0), 0x400);			/* m00 = 1.0, m01 = 0 */
++	isp_w(vfe, ISP48_XFORM_ENC(1), 0);			/* m02, o0, s0 */
++	isp_w(vfe, ISP48_XFORM_ENC(2), 0x400 << 16);		/* m10 = 0, m11 = 1.0 */
++	isp_w(vfe, ISP48_XFORM_ENC(3), 0);			/* m12, o1, s1 */
++	isp_w(vfe, ISP48_XFORM_ENC(4), 0);			/* m20, m21 */
++	isp_w(vfe, ISP48_XFORM_ENC(5), 0x400);			/* m22 = 1.0, o2, s2 */
++	isp_w(vfe, ISP48_XFORM_ENC(6), 0x00ffffff);		/* clamp hi 255 */
++	isp_w(vfe, ISP48_XFORM_ENC(7), 0);			/* clamp lo 0 */
++}
++
+ static void isp48_write_bls(struct vfe_device *vfe, const struct vfe48_isp *isp)
+ {
+ 	u32 off = min_t(u32, isp->black, 4095);
+@@ -266,12 +310,13 @@
+ static void isp48_write_gamma(struct vfe_device *vfe, struct vfe48_isp *isp, bool live)
+ {
+ 	u32 bank = live ? !isp->gamma_bank : 0;
++	const u16 *t = isp->gamma == 2 ? isp->lut : vfe48_gamma_srgb;
+ 
+ 	isp_set(vfe, ISP48_COLOR_CGC_OVERRIDE, ISP48_COLOR_CGC_GAMMA);
+ 	wmb();
+-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH0_BANK0 + bank, vfe48_gamma_srgb);
+-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH1_BANK0 + bank, vfe48_gamma_srgb);
+-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH2_BANK0 + bank, vfe48_gamma_srgb);
++	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH0_BANK0 + bank, t);
++	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH1_BANK0 + bank, t);
++	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH2_BANK0 + bank, t);
+ 	wmb();
+ 	isp_clr(vfe, ISP48_COLOR_CGC_OVERRIDE, ISP48_COLOR_CGC_GAMMA);
+ 	isp_w(vfe, ISP48_RGB_LUT_CFG, bank ? 0x7 : 0x0);
+@@ -282,6 +327,8 @@
+ {
+ 	if (what & ISP48_APPLY_BLS)
+ 		isp48_write_bls(vfe, isp);
++	if (what & (ISP48_APPLY_DGAIN | ISP48_APPLY_BLS))
++		isp48_write_dgain(vfe, isp);	/* demux black follows the BLS offset */
+ 	if (what & ISP48_APPLY_WB)
+ 		isp48_write_wb(vfe, isp);
+ 	if (what & ISP48_APPLY_CCM)
+@@ -310,7 +357,7 @@
+ 		return;
+ 
+ 	isp->pattern = pattern;
+-	isp48_write_demux(vfe, pattern);
++	isp48_write_demux(vfe, isp, pattern);
+ 	isp48_write_demosaic(vfe, isp);
+ 	isp48_write_ce(vfe);
+ 	isp48_apply(vfe, isp, ISP48_APPLY_BLS | ISP48_APPLY_CCM | ISP48_APPLY_GAMMA, false);
+@@ -321,6 +368,12 @@
+ 	isp_w(vfe, ISP48_MODULE_LENS_EN, lens);
+ 	isp_w(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_CE |
+ 	      (isp->gamma ? ISP48_COLOR_EN_GAMMA : 0));
++	if (a6l_isp_xform) {
++		isp48_write_xform_enc(vfe);
++		isp_set(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
++	} else {
++		isp_clr(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
++	}
+ 	isp->live = true;
+ 
+ 	if (a6l_isp_dbg)
+@@ -341,6 +394,7 @@
+ 	vfe->a6l_isp.live = false;
+ 	isp_clr(vfe, ISP48_MODULE_LENS_EN, ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC);
+ 	isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_CC | ISP48_COLOR_EN_GAMMA | ISP48_COLOR_EN_CE);
++	isp_clr(vfe, ISP48_MODULE_ZOOM_EN, ISP48_ZOOM_EN_COLOR_XFORM_ENC);
+ }
+ 
+ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
+@@ -375,13 +429,21 @@
+ 		isp->gamma = ctrl->val;
+ 		what = ISP48_APPLY_GAMMA;
+ 		break;
++	case A6L_CID_ISP_GAMMA_LUT:
++		memcpy(isp->lut, ctrl->p_new.p_u16, sizeof(isp->lut));
++		what = isp->gamma == 2 ? ISP48_APPLY_GAMMA : 0;
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		isp->dgain = ctrl->val;
++		what = ISP48_APPLY_DGAIN;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+ 	/* Not streaming: the value is used at the next stream start */
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+-	if (isp->live) {
++	if (isp->live && what) {
+ 		isp48_apply(vfe, isp, what, true);
+ 		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+ 	}
+@@ -397,6 +459,7 @@
+ static const char * const vfe48_isp_gamma_menu[] = {
+ 	"Bypass",
+ 	"sRGB",
++	"Custom LUT",
+ };
+ 
+ static const char * const vfe48_isp_ccm_names[9] = {
+@@ -423,9 +486,11 @@
+ 		isp->ccm[i] = (i % 4) ? 0 : 128;
+ 	isp->gamma = 1;
+ 	isp->gamma_bank = 0;
++	isp->dgain = 1024;
++	memcpy(isp->lut, vfe48_gamma_srgb, sizeof(isp->lut));
+ 	isp->live = false;
+ 
+-	v4l2_ctrl_handler_init(hdl, 16);
++	v4l2_ctrl_handler_init(hdl, 18);
+ 
+ 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
+ 	cfg.name = "ISP Black Level";
+@@ -461,6 +526,22 @@
+ 	cfg.qmenu = vfe48_isp_gamma_menu;
+ 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+ 
++	/* 512 x 14-bit LUT (input = 14-bit linear / 32), same table on R, G, B; used with ISP Gamma = Custom LUT */
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.ops = &vfe48_isp_ctrl_ops;
++	cfg.id = A6L_CID_ISP_GAMMA_LUT;
++	cfg.name = "ISP Gamma LUT";
++	cfg.type = V4L2_CTRL_TYPE_U16;
++	cfg.min = 0;
++	cfg.max = 16383;
++	cfg.step = 1;
++	cfg.def = 0;
++	cfg.dims[0] = A6L_ISP_LUT_ENTRIES;
++	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++
++	/* DEMUX digital gain, Q10 (1024 = 1.0, max 31.99) */
++	v4l2_ctrl_new_std(hdl, &vfe48_isp_ctrl_ops, V4L2_CID_DIGITAL_GAIN, 1024, 32767, 1, 1024);
++
+ 	if (hdl->error) {
+ 		ret = hdl->error;
+ 		v4l2_ctrl_handler_free(hdl);
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+@@ -2,7 +2,7 @@
+ /*
+  * camss-vfe-4-8-isp.h
+  *
+- * A6L hardware ISP, milestone 1: Bayer -> YCbCr processing on the VFE 4.8 PIX path.
++ * A6L hardware ISP: Bayer -> YCbCr processing on the VFE 4.8 PIX path (milestone 1 + 2a).
+  */
+ #ifndef __CAMSS_VFE_4_8_ISP_H__
+ #define __CAMSS_VFE_4_8_ISP_H__
+@@ -19,18 +19,23 @@
+ #define A6L_CID_ISP_BLACK_LEVEL		(A6L_CID_ISP_BASE + 0)
+ #define A6L_CID_ISP_GREEN_BALANCE	(A6L_CID_ISP_BASE + 1)
+ #define A6L_CID_ISP_GAMMA		(A6L_CID_ISP_BASE + 2)
++#define A6L_CID_ISP_GAMMA_LUT		(A6L_CID_ISP_BASE + 3)	/* u16[512], 0..16383, used when gamma = 2 */
+ #define A6L_CID_ISP_CCM(n)		(A6L_CID_ISP_BASE + 0x10 + (n))	/* n = 0..8, RGB row-major */
+ 
++#define A6L_ISP_LUT_ENTRIES		512
++
+ struct vfe48_isp {
+ 	struct v4l2_ctrl_handler hdl;
+ 	bool hdl_ready;
+ 	bool live;		/* Bayer pipeline programmed and streaming (output_lock) */
+ 	u8 pattern;		/* ISP_BAYER_* start pixel pattern of the sink format */
+-	u8 gamma;		/* 0 = RGB LUT module off, 1 = sRGB LUT */
++	u8 gamma;		/* 0 = RGB LUT module off, 1 = sRGB LUT, 2 = custom LUT control */
+ 	u8 gamma_bank;		/* RGB LUT bank currently selected */
+ 	u16 black;		/* BLS offset, 14-bit pipeline units (RAW10 code x 16) */
+ 	u16 wb[3];		/* R, G, B white balance gains, Q7 */
++	u16 dgain;		/* digital gain in DEMUX, Q10 (1024 = 1.0) */
+ 	s16 ccm[9];		/* colour correction, RGB row-major (rows = outputs), Q7 */
++	u16 lut[A6L_ISP_LUT_ENTRIES];	/* custom RGB LUT (gamma = 2) */
+ };
+ 
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern);

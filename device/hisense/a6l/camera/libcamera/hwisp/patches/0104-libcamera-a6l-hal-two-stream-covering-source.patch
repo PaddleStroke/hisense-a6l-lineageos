@@ -1,0 +1,137 @@
+diff -ruN a/src/android/a6l_covering_source.h b/src/android/a6l_covering_source.h
+--- a/src/android/a6l_covering_source.h
++++ b/src/android/a6l_covering_source.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L single-stream mode: covering source for mixed aspect ratios.
++ *
++ * The A6L pipelines (VFE PIX path + DebayerHwIsp, or the CPU soft ISP) have one processed output, so the HAL
++ * serves every processed Android stream from one libcamera stream and derives the others with the YUV
++ * post-processor (centre crop to the destination aspect ratio, then NEON/libyuv bilinear scale). When the
++ * destinations have different aspect ratios (CameraX video: 1600x1200 4:3 preview + 1920x1080 16:9 recorder) no
++ * requested size contains the others. This picks source sizes that contain every destination in both dimensions.
++ */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++/*
++ * need:     the largest destination width x the largest destination height
++ * fullField: the largest processed output size (the sensor's full field of view, e.g. 2880x2156 on the IMX576)
++ *
++ * Candidates in order of preference, all containing `need` and no larger than `fullField`:
++ *  1. the smallest size with the full-field aspect ratio that contains `need` (keeps the whole field of view, so
++ *     each destination is the same centre crop it would get as a single stream), 16-aligned
++ *     (1920x1200 needed, 2880x2156 full field: 1920x1438 -> 1920x1440);
++ *  2. `need` itself, 16-aligned;
++ *  3. `fullField`.
++ * The caller validates each against the pipeline and keeps the first one that is accepted unchanged (or adjusted
++ * to a size that still contains `need`).
++ */
++inline std::vector<Size> a6lCoveringSourceCandidates(const Size &need, const Size &fullField)
++{
++	std::vector<Size> out;
++	if (need.isNull() || fullField.isNull() ||
++	    need.width > fullField.width || need.height > fullField.height)
++		return out;
++
++	auto fit = [&](Size s) {
++		s = s.alignedUpTo(16, 16);
++		/* An aligned size past the full field: the full field still contains need */
++		if (s.width > fullField.width || s.height > fullField.height)
++			s = fullField;
++		if (std::find(out.begin(), out.end(), s) == out.end())
++			out.push_back(s);
++	};
++
++	const uint64_t nw = need.width, nh = need.height;
++	const uint64_t fw = fullField.width, fh = fullField.height;
++	Size native;
++	if (nw * fh >= nh * fw)
++		native = Size(need.width, static_cast<unsigned int>((nw * fh + fw - 1) / fw));
++	else
++		native = Size(static_cast<unsigned int>((nh * fw + fh - 1) / fh), need.height);
++	fit(native);
++	fit(need);
++	fit(fullField);
++	return out;
++}
++
++} /* namespace libcamera */
+diff -ruN a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "camera_device.h"
+ #include "native_processed_source.h"
++#include "a6l_covering_source.h"
+ #include "libcamera/internal/a6l_stage_profile.h"
+ #include "libcamera/internal/a6l_fps_range.h"
+ 
+@@ -776,6 +777,58 @@
+ 
+ 			Camera3StreamConfig &src = streamConfigs[source];
+ 			camera3_stream_t *srcStream = src.streams[0].stream;
++
++			/*
++			 * A6L two-stream: destinations with different aspect ratios (CameraX video: 1600x1200 4:3
++			 * preview + 1920x1080 16:9 recorder) are not contained in the largest one. Without a JPEG
++			 * stream (whose encoder needs the source at the JPEG size), configure the libcamera stream
++			 * at a size that contains every destination in both dimensions, preferring the full-field
++			 * aspect ratio (1920x1440 there). The YUV post-processor then centre-crops each destination
++			 * to its aspect ratio and scales it (a plain crop copy when the size matches). The size must
++			 * validate unchanged (or adjusted to a size that still covers) on a probe configuration.
++			 */
++			Size need;
++			bool allNv12 = true;
++			for (size_t i : processed) {
++				allNv12 &= streamConfigs[i].config.pixelFormat == formats::NV12;
++				for (const auto &s : streamConfigs[i].streams) {
++					need.width = std::max(need.width, s.stream->width);
++					need.height = std::max(need.height, s.stream->height);
++				}
++			}
++			if (!hasJpeg && allNv12 &&
++			    (need.width > src.config.size.width || need.height > src.config.size.height)) {
++				auto probe = camera_->generateConfiguration({ StreamRole::Viewfinder });
++				Size fullField;
++				if (probe && probe->size() == 1)
++					fullField = probe->at(0).formats().range(formats::NV12).max;
++				for (const Size &candidate : a6lCoveringSourceCandidates(need, fullField)) {
++					probe = camera_->generateConfiguration({ StreamRole::Viewfinder });
++					if (!probe || probe->size() != 1)
++						break;
++					probe->orientation = config->orientation;
++					probe->at(0).size = candidate;
++					probe->at(0).pixelFormat = formats::NV12;
++					probe->at(0).colorSpace = src.config.colorSpace;
++					const auto status = probe->validate();
++					const Size got = probe->at(0).size;
++					if (status == CameraConfiguration::Invalid || probe->size() != 1 ||
++					    probe->orientation != config->orientation ||
++					    probe->at(0).pixelFormat != formats::NV12 ||
++					    got.width < need.width || got.height < need.height) {
++						LOG(HAL, Debug) << "Single-stream mode: covering source " << candidate
++								<< " rejected (" << got << ")";
++						continue;
++					}
++					LOG(HAL, Info) << "A6L_TWO_STREAM camera=" << camera_->id()
++						       << " destinations need " << need << ", source "
++						       << src.config.size << " -> " << got
++						       << " (full field " << fullField << ")";
++					src.config.size = got;
++					break;
++				}
++			}
++
+ 			for (size_t i : processed) {
+ 				if (i == source)
+ 					continue;

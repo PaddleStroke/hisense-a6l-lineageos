@@ -1,0 +1,104 @@
+diff -ruN a/include/libcamera/internal/a6l_fps_range.h b/include/libcamera/internal/a6l_fps_range.h
+--- a/include/libcamera/internal/a6l_fps_range.h
++++ b/include/libcamera/internal/a6l_fps_range.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L hw-ISP round 7: frame-rate range helpers shared by the Android HAL (camera_device.cpp) and the simple IPA
++ * (Agc). Header-only, no libcamera types, so the host test (hw-isp m4/tests/test_fps_range.cpp) compiles it as is.
++ *
++ * HAL: ANDROID_CONTROL_AE_TARGET_FPS_RANGE [min, max] -> controls::FrameDurationLimits [min, max] in us
++ *      (the shortest frame comes from the highest fps). [30,30] (video template, CameraX video) -> 33333..33333;
++ *      [15,30] (preview/still template) -> 33333..66666.
++ * IPA: the low-light frame extension may lengthen the frame only up to the request's maximum duration; a request
++ *      whose maximum is not longer than the sensor's base frame (1 % tolerance: 33333 us vs 33334-33349 us for the
++ *      three sensors at their 30 fps VBLANK) gets no extension at all, so video stays at 30 fps.
++ */
++#pragma once
++
++#include <stdint.h>
++
++/* false for an invalid range (non-positive, min > max); duration limits in microseconds */
++static inline bool a6l_fps_range_to_frame_duration_us(int32_t minFps, int32_t maxFps, int64_t *minUs, int64_t *maxUs)
++{
++	if (minFps <= 0 || maxFps <= 0 || minFps > maxFps)
++		return false;
++	*minUs = 1000000 / maxFps;
++	*maxUs = 1000000 / minFps;
++	return true;
++}
++
++/*
++ * Longest exposure (lines) the AE may use for this request.
++ *   exposureMax       exposure limit at the base (30 fps) frame
++ *   exposureMaxLong   limit with the configured extension (tuning maxFrameDuration, persist.vendor.a6l.hwisp.minfps)
++ *   requestMaxUs      FrameDurationLimits maximum of the request, <= 0 when the request carries none
++ *   baseFrameUs       base frame duration (VBLANK base) in us
++ *   lineUs            line duration in us
++ *   margin            frame length - maximum exposure, in lines
++ * No FrameDurationLimits in the request (older HAL, test tools) -> no extension (the safe default for video).
++ */
++static inline int32_t a6l_request_exposure_limit(int32_t exposureMax, int32_t exposureMaxLong, int64_t requestMaxUs,
++						 double baseFrameUs, double lineUs, int32_t margin)
++{
++	if (exposureMaxLong <= exposureMax || requestMaxUs <= 0 || lineUs <= 0.0)
++		return exposureMax;
++	if (static_cast<double>(requestMaxUs) <= baseFrameUs * 1.01)
++		return exposureMax;
++	const double lines = static_cast<double>(requestMaxUs) / lineUs - margin;
++	if (lines <= exposureMax)
++		return exposureMax;
++	return lines >= exposureMaxLong ? exposureMaxLong : static_cast<int32_t>(lines);
++}
+diff -ruN a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -8,6 +8,7 @@
+ #include "camera_device.h"
+ #include "native_processed_source.h"
+ #include "libcamera/internal/a6l_stage_profile.h"
++#include "libcamera/internal/a6l_fps_range.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -1071,6 +1072,27 @@
+ 		}
+ 	}
+ 
++	/*
++	 * A6L round 7: the requested AE frame-rate range bounds the frame duration. The simple IPA lengthens frames
++	 * in low light only up to its maximum: [15,30] (preview/still templates) allows 15 fps, [30,30] (video
++	 * template, CameraX recording) keeps 30 fps.
++	 */
++	if (camera_->controls().count(&controls::FrameDurationLimits) &&
++	    settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) && entry.count == 2) {
++		int64_t frameDurations[2];
++		if (a6l_fps_range_to_frame_duration_us(entry.data.i32[0], entry.data.i32[1], &frameDurations[0],
++						       &frameDurations[1])) {
++			controls.set(controls::FrameDurationLimits, Span<const int64_t, 2>(frameDurations));
++			if (frameDurations[0] != a6lFrameDurations_[0] || frameDurations[1] != a6lFrameDurations_[1]) {
++				LOG(HAL, Info) << "A6L_HAL: AE target fps [" << entry.data.i32[0] << ","
++					       << entry.data.i32[1] << "] -> FrameDurationLimits " << frameDurations[0]
++					       << ".." << frameDurations[1] << " us";
++				a6lFrameDurations_[0] = frameDurations[0];
++				a6lFrameDurations_[1] = frameDurations[1];
++			}
++		}
++	}
++
+ 	if (settings.getEntry(ANDROID_SENSOR_TEST_PATTERN_MODE, &entry)) {
+ 		const int32_t data = *entry.data.i32;
+ 		int32_t testPatternMode = controls::draft::TestPatternModeOff;
+diff -ruN a/src/android/camera_device.h b/src/android/camera_device.h
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -73,6 +73,9 @@
+ 	std::string logPrefix() const override;
+ 
+ private:
++	/* A6L round 7: last FrameDurationLimits sent (log on change only) */
++	int64_t a6lFrameDurations_[2] = { 0, 0 };
++
+ 	LIBCAMERA_DISABLE_COPY_AND_MOVE(CameraDevice)
+ 
+ 	CameraDevice(unsigned int id, std::shared_ptr<libcamera::Camera> camera);

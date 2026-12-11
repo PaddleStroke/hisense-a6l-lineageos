@@ -1,0 +1,286 @@
+diff -ruN a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -23,6 +23,10 @@
+  * A6L camera-iq 0108: stats are not used while a lens move requested from queueRequest() is still pending (the
+  * move is emitted after process(): those stats show the previous lens position). Optional settle discards
+  * (settleStats, largeMoveDac, startupSkipStats) and the robust search/monitor keys of af_search.h.
++ *
++ * A6L camera-iq 0110: tap to focus. AfMetering Windows + AfWindows[0] (sensor active-array pixels) select the AF
++ * window; the pipeline (core patch 0109) computes the sharpness of frame N in the window of the last request <= N
++ * that changed it. See updateWindow().
+  */
+ 
+ #include "af.h"
+@@ -30,10 +34,12 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <sstream>
+ 
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
++#include <libcamera/geometry.h>
+ 
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+@@ -104,6 +110,12 @@
+ 	context.ctrlMap[&controls::LensPosition] =
+ 		ControlInfo(0.0f, static_cast<float>(search_.dacToDioptres(search_.rangeHigh())),
+ 			    static_cast<float>(tuning_.defaultDioptres));
++	/* A6L camera-iq 0110: tap to focus (the HAL advertises one AF region when these exist) */
++	context.ctrlMap[&controls::AfMetering] =
++		ControlInfo(controls::AfMeteringValues,
++			    ControlValue(static_cast<int32_t>(controls::AfMeteringAuto)));
++	context.ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle{}, Rectangle(65535, 65535, 65535, 65535), Rectangle{});
+ 
+ 	LOG(IPASoftAf, Info) << "A6L_AF_INIT lens " << tuning_.dacMin << "-" << tuning_.dacMax
+ 			     << " infinity " << tuning_.infinityDac << " macro " << tuning_.macroDac
+@@ -138,6 +150,12 @@
+ 	discard_ = startupSkip_;
+ 	moveSeen_ = false;
+ 	emittedDac_ = -1;
++	/* A6L camera-iq 0110 */
++	metering_ = controls::AfMeteringAuto;
++	requested_ = {};
++	window_ = {};
++	windowFrame_ = 0;
++	windowPending_ = false;
+ 	/* known rest position at stream start */
+ 	moveTo(context, search_.defaultDac());
+ 	return 0;
+@@ -153,6 +171,66 @@
+ 	}
+ }
+ 
++/*
++ * A6L camera-iq 0110: AfMetering / AfWindows (sticky, as libcamera controls are). Only a significant change
++ * (a6l_af::windowMoved()) acts:
++ *  - its request's frame number is kept: the AF statistics of earlier frames used the old window (process() skips
++ *    them; the 0109 pipeline switches the statistics window at exactly that frame);
++ *  - Continuous: a new or moved window starts a scan in it (a running scan restarts); back to the default window only
++ *    re-learns the monitoring reference at the current lens position;
++ *  - Auto: a triggered scan in progress restarts in the new window, otherwise the next AfTrigger Start uses it;
++ *  - Manual: nothing.
++ * Smaller changes (jitter) are measured against the window of the last significant change, so a slow drift still
++ * counts once it adds up; until then they only take effect in the statistics (no skip, rescan or new reference).
++ */
++void Af::updateWindow(IPAContext &context, uint32_t frame, const ControlList &controls)
++{
++	const auto &metering = controls.get(controls::AfMetering);
++	const auto &windows = controls.get(controls::AfWindows);
++	if (!metering && !windows)
++		return;
++	if (metering)
++		metering_ = *metering;
++	if (windows) {
++		requested_ = {};
++		if (!windows->empty()) {
++			const Rectangle &r = (*windows)[0];
++			requested_ = { r.x, r.y, r.width, r.height };
++		}
++	}
++
++	const a6l_af::Window win = metering_ == controls::AfMeteringWindows ? requested_ : a6l_af::Window{};
++	if (!a6l_af::windowMoved(window_, win))
++		return;
++
++	window_ = win;
++	windowFrame_ = frame;
++	windowPending_ = true;
++	const char *action = "none";
++	if (mode_ == controls::AfModeContinuous) {
++		if (win.valid() || search_.scanning()) {
++			search_.start();
++			moveTo(context, search_.target());
++			action = "scan";
++		} else {
++			search_.resetReference();
++			action = "reference";
++		}
++	} else if (mode_ == controls::AfModeAuto && triggered_ && search_.scanning()) {
++		search_.start();
++		moveTo(context, search_.target());
++		action = "rescan";
++	}
++
++	std::ostringstream w;
++	if (win.valid())
++		w << win.x << "," << win.y << "/" << win.w << "x" << win.h;
++	else
++		w << "default";
++	LOG(IPASoftAf, Info) << "A6L_AF_WINDOW frame=" << frame << " " << w.str() << " mode=" << mode_
++			     << " action=" << action;
++}
++
+ void Af::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		      [[maybe_unused]] IPAFrameContext &frameContext,
+ 		      const ControlList &controls)
+@@ -185,6 +263,8 @@
+ 		 */
+ 	}
+ 
++	updateWindow(context, frame, controls);	/* A6L camera-iq 0110 */
++
+ 	const auto &lensPosition = controls.get(controls::LensPosition);
+ 	if (lensPosition && mode_ == controls::AfModeManual) {
+ 		int32_t dac = search_.dioptresToDac(*lensPosition);
+@@ -271,12 +351,21 @@
+ 		discard_ = std::max(discard_, settleStats_ + (large ? 1u : 0u));
+ 	}
+ 	const bool settling = af.moveEmitted && frame < af.moveFrame + settleFrames_;
++	/*
++	 * A6L camera-iq 0110: statistics of frames before a significant AF window change used the old window (the
++	 * guard ignores a stale change after the frame numbers restarted).
++	 */
++	const bool oldWindow = windowPending_ && frame < windowFrame_ && windowFrame_ - frame < 64;
++	if (windowPending_ && !oldWindow)
++		windowPending_ = false;
+ 	if (stats->valid && af.moveRequested) {
+ 		/*
+ 		 * A6L camera-iq 0108: a move requested from queueRequest() (scan start on AfMode / AfTrigger, stream
+ 		 * start) is only emitted after this call: these stats were exposed at the previous lens position.
+ 		 */
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens move to " << af.dac << " pending)";
++	} else if (stats->valid && oldWindow) {
++		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (window change at " << windowFrame_ << ")";
+ 	} else if (stats->valid && settling) {
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens moved at " << af.moveFrame << ")";
+ 	} else if (stats->valid && discard_ > 0) {
+diff -ruN a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -35,6 +35,7 @@
+ 
+ private:
+ 	void moveTo(IPAContext &context, int32_t dac);
++	void updateWindow(IPAContext &context, uint32_t frame, const ControlList &controls);	/* A6L camera-iq 0110 */
+ 	int32_t afStateControl() const;
+ 
+ 	a6l_af::Tuning tuning_;
+@@ -54,6 +55,12 @@
+ 	bool moveSeen_ = false;
+ 	uint32_t seenMoveFrame_ = 0;
+ 	int32_t emittedDac_ = -1;
++	/* A6L camera-iq 0110: tap to focus (AfMetering / AfWindows) */
++	int32_t metering_ = 0;		/* controls::AfMeteringAuto */
++	a6l_af::Window requested_;	/* AfWindows[0] of the last request that carried AfWindows */
++	a6l_af::Window window_;		/* window of the last significant change (invalid = the default centre window) */
++	uint32_t windowFrame_ = 0;	/* first frame whose statistics use window_ (significant changes) */
++	bool windowPending_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff -ruN a/src/ipa/simple/algorithms/af_search.h b/src/ipa/simple/algorithms/af_search.h
+--- a/src/ipa/simple/algorithms/af_search.h
++++ b/src/ipa/simple/algorithms/af_search.h
+@@ -22,6 +22,9 @@
+  * (upper median), parabolic peak fit over coarse + fine samples, one rescan when the fine pass contradicts the coarse
+  * peak, AE-step sample rejection, and a smoothed, hysteretic continuous-AF monitor with a measured reference and an
+  * optional scene-brightness trigger.
++ *
++ * A6L camera-iq 0110 (tap to focus): Window / windowMoved() for the AF window logic of af.cpp, resetReference() to
++ * re-learn the monitoring reference after the statistics window changed.
+  */
+ 
+ #pragma once
+@@ -108,6 +111,37 @@
+ 	return "?";
+ }
+ 
++/* A6L camera-iq 0110: AF window in sensor active-array pixels; w or h == 0 = the default (centre) window */
++struct Window {
++	int32_t x = 0;
++	int32_t y = 0;
++	uint32_t w = 0;
++	uint32_t h = 0;
++	bool valid() const { return w > 0 && h > 0; }
++	bool operator==(const Window &o) const
++	{
++		return valid() == o.valid() && (!valid() || (x == o.x && y == o.y && w == o.w && h == o.h));
++	}
++	bool operator!=(const Window &o) const { return !(*this == o); }
++};
++
++/*
++ * A6L camera-iq 0110: a significant window change: set or removed, centre moved by more than half the larger window
++ * size in x or y, or area changed by more than 2.25x (1.5x per side). Small jitter (e.g. a tracked face) is not one.
++ */
++inline bool windowMoved(const Window &from, const Window &to)
++{
++	if (from.valid() != to.valid())
++		return true;
++	if (!to.valid())
++		return false;
++	const double dx = std::fabs((from.x + from.w / 2.0) - (to.x + to.w / 2.0));
++	const double dy = std::fabs((from.y + from.h / 2.0) - (to.y + to.h / 2.0));
++	const double area = (static_cast<double>(to.w) * to.h) / (static_cast<double>(from.w) * from.h);
++	return dx > 0.5 * std::max(from.w, to.w) || dy > 0.5 * std::max(from.h, to.h) || area > 2.25 ||
++	       area < 1.0 / 2.25;
++}
++
+ class Search
+ {
+ public:
+@@ -232,6 +266,20 @@
+ 		resetMonitor();	/* A6L camera-iq 0108: measure a fresh reference */
+ 	}
+ 
++	/*
++	 * A6L camera-iq 0110: the statistics window changed while monitoring: forget the reference and the pending
++	 * deviations, learn a new reference at the current lens position (max(refSamples, 1) measurements, also in
++	 * the failed state). The lens does not move.
++	 */
++	void resetReference()
++	{
++		deviations_ = 0;
++		waiting_ = 0;
++		lastMonitor_ = -1.0;
++		resetMonitor();
++		relearn_ = true;
++	}
++
+ 	/* Cancel a scan: keep the lens where it is, back to idle. */
+ 	void cancel()
+ 	{
+@@ -315,13 +363,18 @@
+ 		if (!std::isfinite(sharpness) || sharpness < 0)
+ 			sharpness = 0;
+ 
+-		/* A6L camera-iq 0108: reference = median of the first refSamples measurements at the final position */
+-		if (state_ == State::Focused && refPend_.size() < t_.refSamples) {
++		/*
++		 * A6L camera-iq 0108: reference = median of the first refSamples measurements at the final position.
++		 * A6L camera-iq 0110: after resetReference() also in the failed state, and at least one measurement.
++		 */
++		const size_t refNeeded = relearn_ ? std::max<size_t>(t_.refSamples, 1) : t_.refSamples;
++		if ((state_ == State::Focused || relearn_) && refPend_.size() < refNeeded) {
+ 			refPend_.push_back(sharpness);
+ 			if (scene > 0)
+ 				scenePend_.push_back(scene);
+-			if (refPend_.size() == t_.refSamples) {
+-				focusedSharpness_ = upperMedian(refPend_);
++			if (refPend_.size() == refNeeded) {
++				(state_ == State::Focused ? focusedSharpness_ : failedSharpness_) = upperMedian(refPend_);
++				relearn_ = false;
+ 				if (!scenePend_.empty())
+ 					refScene_ = upperMedian(scenePend_);
+ 				const size_t n = std::min<size_t>(refPend_.size(), t_.monitorWindow);
+@@ -424,6 +477,7 @@
+ 
+ 	void resetMonitor()
+ 	{
++		relearn_ = false;	/* A6L camera-iq 0110 */
+ 		win_.clear();
+ 		refPend_.clear();
+ 		scenePend_.clear();
+@@ -756,6 +810,7 @@
+ 	unsigned int lumaSkips_ = 0;
+ 	std::vector<double> win_, refPend_, scenePend_;
+ 	double refScene_ = -1.0;
++	bool relearn_ = false;	/* A6L camera-iq 0110: resetReference() pending */
+ };
+ 
+ } /* namespace a6l_af */

@@ -1,0 +1,265 @@
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -53,6 +53,8 @@
+ 	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) = 0;
+ 	/* A6L camera-iq 0109: AF statistics window for the next process() calls (frame coordinates, null = default) */
+ 	virtual void setAfWindow([[maybe_unused]] const Rectangle &window) {}
++	/* A6L camera-iq 0116: quality of the next process() calls: 0 preview, 1 video record, 2 full (still) */
++	virtual void setA6lFrameQuality([[maybe_unused]] unsigned int level) {}
+ 	virtual int start() { return 0; }
+ 	virtual void stop() {}
+ 
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -87,6 +87,7 @@
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
+ 	void setAfWindow(const Rectangle &window) override { stats_->setAfWindow(window); }	/* A6L camera-iq 0109 */
++	void setA6lFrameQuality(unsigned int level) override { frameQuality_ = level; }	/* A6L camera-iq 0116 */
+ 	void stop() override;
+ 	/* A6L camera-iq 0115: this camera's tuning file (its LUT before its first parameters in this process) */
+ 	void setA6lTuning(const std::string &tuningFile);
+@@ -162,6 +163,13 @@
+ 	int lastChroma_ = -1;
+ 	int controlsNr_ = -1;
+ 	int controlsBpc_ = -1;
++	/* A6L camera-iq 0116: preview-only frames skip the luma detail pass and the second chroma pass */
++	unsigned int frameQuality_ = 2;	/* level of the next frames (SoftwareIsp): 0 preview, 1 video, 2 full */
++	int lightMode_ = 1;		/* persist.vendor.a6l.hwisp.light: 0 never, 1 preview frames, 2 preview + video */
++	unsigned int lightFrames_ = 0;
++	unsigned int fullFrames_ = 0;
++	unsigned int qualityLogs_ = 0;
++	int lastLight_ = -1;
+ };
+ 
+ } /* namespace libcamera */
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -373,6 +373,30 @@
+ 	return 255 * 1000 / 189;
+ }
+ 
++/*
++ * A6L 0116: the fine-band noise histogram a6lDetailBand() collects on row y (callers: y % 8 == 0), without the
++ * enhancer: |16 c - B3| (Q4, clipped to 255) on columns x % 4 == 0, rows and columns replicated at the plane edges
++ * as there. Same bins as the detail pass (host test cam/host-0116), so light frames keep the noise estimate current.
++ */
++void a6lNoiseHistRow(const uint8_t *src, size_t stride, unsigned int w, unsigned int h, unsigned int y,
++		     uint32_t *hist)
++{
++	const uint8_t *r3 = src + static_cast<size_t>(y > 0 ? y - 1 : 0) * stride;
++	const uint8_t *r4 = src + static_cast<size_t>(y) * stride;
++	const uint8_t *r5 = src + static_cast<size_t>(y + 1 < h ? y + 1 : h - 1) * stride;
++	const int last = static_cast<int>(w) - 1;
++	auto v3 = [&](int x) {
++		const int cx = std::clamp(x, 0, last);
++		return r3[cx] + 2 * r4[cx] + r5[cx];
++	};
++	for (unsigned int x = 0; x < w; x += 4) {
++		const int xi = static_cast<int>(x);
++		const int b3 = v3(xi - 1) + 2 * v3(xi) + v3(xi + 1);
++		const int d = 16 * r4[x] - b3;
++		hist[std::min(d >= 0 ? d : -d, 255)]++;
++	}
++}
++
+ int openSubdevByName(const std::string &name)
+ {
+ 	DIR *dir = opendir("/sys/class/video4linux");
+@@ -847,6 +871,16 @@
+ 	/* A6L 0112 */
+ 	lnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LNR", "persist.vendor.a6l.hwisp.lnr", 100), 0, 200);
+ 	cnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_CNR", "persist.vendor.a6l.hwisp.cnr", 100), 0, 200);
++	/* A6L 0116 */
++	lightMode_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LIGHT", "persist.vendor.a6l.hwisp.light", 1), 0, 2);
++	frameQuality_ = 2;
++	lightFrames_ = 0;
++	fullFrames_ = 0;
++	qualityLogs_ = 0;
++	lastLight_ = -1;
++	LOG(Debayer, Info) << "A6L_HWISP: 0116 light frames ("
++			   << (lightMode_ == 0 ? "off" : lightMode_ == 1 ? "preview" : "preview + video")
++			   << "): no luma detail pass, no second chroma pass";
+ 	abfFix_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABFFIX", "persist.vendor.a6l.hwisp.abffix", 1) != 0;
+ 	noiseQ4_ = -1;
+ 	lastNoiseLog_ = -1;
+@@ -1117,6 +1151,23 @@
+ 	const bool chroma = chromaStrength > 0 && chromaLimit > 0 && uvRows >= 4 && size_.width >= 32;
+ 	const size_t w = size_.width;
+ 	const size_t outStride = outputConfig_.stride;
++	/*
++	 * A6L 0116: preview-only frames (HAL hint, controls::Sharpness -> SoftwareIsp -> setA6lFrameQuality()) are only
++	 * shown downscaled: copy the luma plane and skip the second chroma pass. Stills (JPEG requests) stay full.
++	 */
++	const bool light = (lightMode_ >= 1 && frameQuality_ == 0) || (lightMode_ >= 2 && frameQuality_ == 1);
++	if (light)
++		lightFrames_++;
++	else
++		fullFrames_++;
++	if (static_cast<int>(light) != lastLight_) {
++		if (qualityLogs_ < 24) {
++			qualityLogs_++;
++			LOG(Debayer, Info) << "A6L_HWISP: 0116 frame " << frame << " seq " << seq
++					   << (light ? " light (preview)" : " full") << " (hint " << frameQuality_ << ")";
++		}
++		lastLight_ = light;
++	}
+ 	/* A6L 0107: luma sharpening strength from the analogue gain */
+ 	int sharpQ8 = 0, sharpTh = 2;
+ 	if (sharpScale_ > 0) {
+@@ -1161,7 +1212,7 @@
+ 	}
+ 	/* A6L 0112: second (a trous) chroma pass from 4x gain, full at 8x */
+ 	int chroma2 = 0;
+-	if (chroma && cnrScale_ > 0 && uvRows >= 16 && w >= 32) {
++	if (chroma && cnrScale_ > 0 && uvRows >= 16 && w >= 32 && !light) {	/* A6L 0116: not on light frames */
+ 		const float g = std::isfinite(params.analogueGain) && params.analogueGain > 1.0f ? params.analogueGain : 1.0f;
+ 		const float t2 = std::clamp(std::log2(g / 4.0f), 0.0f, 1.0f);
+ 		chroma2 = std::clamp<int>(std::lround(chromaStrength * t2 * cnrScale_ / 100.0f), 0, 256);
+@@ -1179,16 +1230,18 @@
+ 		const unsigned int y0 = size_.height * part / parts, y1 = size_.height * (part + 1) / parts;
+ 		const unsigned int h = size_.height;
+ 		uint32_t *hist = hists.empty() ? nullptr : hists[part].data();
+-		if (useDetail) {
++		if (useDetail && !light) {
+ 			if (detail.a2 > 0 || detail.k2 > 0)
+ 				a6lDetailBand<true>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail, hist);
+ 			else
+ 				a6lDetailBand<false>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail, hist);
+ 		}
+-		for (unsigned int y = y0; y < y1 && !useDetail; y++) {
++		for (unsigned int y = y0; y < y1 && (!useDetail || light); y++) {
+ 			const uint8_t *c = srcY + static_cast<size_t>(y) * inputStride_;
+-			if (sharpQ8 <= 0 || y == 0 || y + 1 >= h || w < 3) {
++			if (light || sharpQ8 <= 0 || y == 0 || y + 1 >= h || w < 3) {
+ 				memcpy(dstY + y * outStride, c, w);
++				if (hist && (y & 7) == 0)
++					a6lNoiseHistRow(srcY, inputStride_, w, h, y, hist);	/* A6L 0116: light frame */
+ 				continue;
+ 			}
+ 			a6lSharpenRow(c - inputStride_, c, c + inputStride_, dstY + y * outStride, w, sharpQ8, sharpTh);
+@@ -1316,6 +1369,7 @@
+ void DebayerHwIsp::stop()
+ {
+ 	LOG(Debayer, Info) << "A6L_HWISP: stop after " << frames_ << " frames";
++	LOG(Debayer, Info) << "A6L_HWISP: 0116 frames full " << fullFrames_ << " light " << lightFrames_;
+ 	if (assoc_ && statsFrames_)
+ 		LOG(Debayer, Info) << "A6L_HWSTATE summary: " << statsFrames_ << " stats frames, " << writes_
+ 				   << " state writes, " << uncertainFrames_ << " uncertain, " << modelDiffFrames_
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -438,6 +438,15 @@
+ 		}
+ 	}
+ 
++	/* A6L camera-iq 0116: per-request quality hint, sticky like the AF window */
++	if (const auto sharp = controls.get(controls::Sharpness)) {
++		const unsigned int q = *sharp < 0.25f ? 0 : *sharp < 0.75f ? 1 : 2;
++		if (q != qualityQueued_) {
++			qualityQueued_ = q;
++			qualityChanges_.emplace_back(frame, q);
++		}
++	}
++
+ 	ipa_->queueRequest(frame, controls);
+ }
+ 
+@@ -529,6 +538,10 @@
+ 	debayer_->invokeMethod(&Debayer::setRawCalibrationGeneration, ConnectionTypeBlocking,
+ 			       rawCalibrationA6l_ ? generation : uint64_t(0));
+ 
++	/* A6L camera-iq 0116: every session starts at full quality on both sides (a HAL flush restarts without configure) */
++	qualityQueued_ = qualityCurrent_ = qualityApplied_ = 2;
++	qualityChanges_.clear();
++	debayer_->invokeMethod(&Debayer::setA6lFrameQuality, ConnectionTypeBlocking, 2U);
+ 	ret = debayer_->invokeMethod(&Debayer::start, ConnectionTypeBlocking);
+ 	if (!ret)
+ 		statsOwnership_.start();
+@@ -567,6 +580,7 @@
+ 	if (!afChanges_.empty())
+ 		afCurrent_ = afChanges_.back().second;
+ 	afChanges_.clear();
++	qualityChanges_.clear();	/* A6L camera-iq 0116 */
+ 
+ 	for (auto buffer : queuedOutputBuffers_) {
+ 		buffer->_d()->cancel();
+@@ -614,6 +628,15 @@
+ 		afApplied_ = afCurrent_;
+ 		debayer_->invokeMethod(&Debayer::setAfWindow, ConnectionTypeQueued, afApplied_);
+ 	}
++	/* A6L camera-iq 0116: quality level of this frame, queued before its process() (same thread, in order) */
++	while (!qualityChanges_.empty() && qualityChanges_.front().first <= job.frame) {
++		qualityCurrent_ = qualityChanges_.front().second;
++		qualityChanges_.pop_front();
++	}
++	if (qualityCurrent_ != qualityApplied_) {
++		qualityApplied_ = qualityCurrent_;
++		debayer_->invokeMethod(&Debayer::setA6lFrameQuality, ConnectionTypeQueued, qualityApplied_);
++	}
+ 	debayer_->invokeMethod(&Debayer::process, ConnectionTypeQueued,
+ 			       job.frame, job.input, job.output, debayerParams_);
+ 	profile.add(A6LStageProfile::Total, begin);
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -117,6 +117,11 @@
+ 	Rectangle afCurrent_;		/* statistics window of the frame being processed */
+ 	Rectangle afApplied_;		/* last window sent to the debayer */
+ 	std::deque<std::pair<uint32_t, Rectangle>> afChanges_;	/* (first frame, window) */
++	/* A6L camera-iq 0116: frame quality hint (controls::Sharpness from the HAL): 0 preview, 1 video, 2 full */
++	unsigned int qualityQueued_ = 2;	/* level of the last queued request */
++	unsigned int qualityCurrent_ = 2;	/* level of the frame being processed */
++	unsigned int qualityApplied_ = 2;	/* last level sent to the debayer */
++	std::deque<std::pair<uint32_t, unsigned int>> qualityChanges_;	/* (first frame, level) */
+ 	std::unique_ptr<Debayer> debayer_;
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1829,6 +1829,8 @@
+ 				maxDuration = std::max(duration, std::min<int64_t>(sensorMax, 1000000 / minFps));
+ 			}
+ 			data->a6lTiming_ = { true, pixelRate, lineLength, static_cast<int64_t>(format.size.height) };
++			/* A6L camera-iq 0116: per-request quality hint from the Android HAL (0 preview, 0.5 video, 1 still) */
++			controls.insert_or_assign(&controls::Sharpness, ControlInfo(0.0f, 1.0f, 1.0f));
+ 			LOG(SimplePipeline, Info) << "A6L_HWISP: frame duration " << duration << "-" << maxDuration
+ 						  << " us (line " << lineLength << " px, " << pixelRate << " Hz)";
+ 		}
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -1060,6 +1060,36 @@
+ 	const CameraMetadata &settings = descriptor->settings_;
+ 	descriptor->a6lAfLocked_ = afLocked_;	/* A6L camera-iq 0109 */
+ 	descriptor->a6lAfTriggered_ = afTriggered_;
++
++	/*
++	 * A6L camera-iq 0116: frame quality hint for the hw-ISP debayer (only on cameras that list controls::Sharpness):
++	 * 1.0 = full (a JPEG buffer in the request, a buffer of any non-PRIVATE stream such as a YUV_420_888 ImageReader
++	 * the app may encode itself, or any intent but PREVIEW / VIDEO_RECORD, or no intent), 0.5 = video (VIDEO_RECORD
++	 * intent or a video-encoder stream buffer), 0.0 = preview-only request (PRIVATE display buffers only). Preview
++	 * and JPEG share one libcamera stream (0104), so this is the only way the debayer can tell the frame that feeds
++	 * a still.
++	 */
++	if (camera_->controls().count(&controls::Sharpness)) {
++		bool full = false, encoder = false;
++		for (const auto &buffer : descriptor->buffers_) {
++			const camera3_stream_t *s = buffer.stream ? buffer.stream->camera3Stream() : nullptr;
++			if (!s)
++				continue;
++			full |= s->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;	/* BLOB (JPEG), YUV_420_888, RAW */
++			encoder |= (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
++		}
++		float quality = 1.0f;
++		camera_metadata_ro_entry_t intent;
++		if (!full && settings.isValid() &&
++		    settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &intent) && intent.count) {
++			if (intent.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW)
++				quality = encoder ? 0.5f : 0.0f;
++			else if (intent.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
++				quality = 0.5f;
++		}
++		descriptor->request_->controls().set(controls::Sharpness, quality);
++	}
++
+ 	if (!settings.isValid())
+ 		return 0;
+ 

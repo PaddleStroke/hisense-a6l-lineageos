@@ -1,0 +1,93 @@
+From: A6L camera round 2
+Subject: [PATCH] ipa: simple: awb: tuning-file partial grey world towards reference gains
+
+Optional Awb keys strength (0..1, default 1 = plain grey world) and
+referenceGains [r, b]: gains = reference^(1-strength) * greyworld^strength.
+Independent of 0031/0032 (applies on 0030). Default behaviour unchanged.
+---
+diff -urN a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,7 +7,10 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <numeric>
++#include <vector>
+ #include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -23,6 +26,34 @@
+ 
+ namespace ipa::soft::algorithms {
+ 
++int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	/*
++	 * A6L (0033): optional partial grey world, e.g.
++	 *   - Awb:
++	 *       strength: 0.8                # 1.0 = plain grey world (default)
++	 *       referenceGains: [1.96, 2.10] # red, blue gains of the reference
++	 * The applied gains are reference^(1 - strength) * greyworld^strength
++	 * (per channel, log domain). With strength < 1 a scene dominated by
++	 * one colour (wood, foliage, a T-shirt) keeps part of its colour
++	 * instead of being neutralised, at the cost of leaving part of a
++	 * real illuminant cast. Pick the reference on the sensor's stock
++	 * AWB locus (camera-round2-20261006/rerun/stock-awb-refs-cct-keys.json).
++	 */
++	strength_ = std::clamp(tuningData["strength"].get<float>().value_or(1.0f), 0.0f, 1.0f);
++	const auto ref = tuningData["referenceGains"].get<std::vector<float>>();
++	if (ref && ref->size() == 2) {
++		referenceR_ = std::clamp((*ref)[0], 0.25f, 4.0f);
++		referenceB_ = std::clamp((*ref)[1], 0.25f, 4.0f);
++	} else if (strength_ < 1.0f) {
++		LOG(IPASoftAwb, Warning) << "strength < 1 without referenceGains, ignoring";
++		strength_ = 1.0f;
++	}
++	LOG(IPASoftAwb, Info) << "Grey-world strength " << strength_
++			      << " reference R/B " << referenceR_ << "/" << referenceB_;
++	return 0;
++}
++
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+@@ -84,6 +115,12 @@
+ 		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
+ 	} };
+ 
++	/* A6L (0033): blend towards the reference gains in the log domain. */
++	if (strength_ < 1.0f) {
++		gains.r() = std::pow(referenceR_, 1.0f - strength_) * std::pow(gains.r(), strength_);
++		gains.b() = std::pow(referenceB_, 1.0f - strength_) * std::pow(gains.b(), strength_);
++	}
++
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+ 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+diff -urN a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -19,6 +19,7 @@
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+@@ -29,6 +30,12 @@
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	/* A6L: partial grey world towards a reference (tuning file, 0033) */
++	float strength_ = 1.0f;
++	float referenceR_ = 1.0f;
++	float referenceB_ = 1.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

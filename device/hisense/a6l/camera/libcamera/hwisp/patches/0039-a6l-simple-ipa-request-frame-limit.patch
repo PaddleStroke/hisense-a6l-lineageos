@@ -1,0 +1,194 @@
+diff -ruN a/include/libcamera/internal/a6l_fps_range.h b/include/libcamera/internal/a6l_fps_range.h
+--- a/include/libcamera/internal/a6l_fps_range.h
++++ b/include/libcamera/internal/a6l_fps_range.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L hw-ISP round 7: frame-rate range helpers shared by the Android HAL (camera_device.cpp) and the simple IPA
++ * (Agc). Header-only, no libcamera types, so the host test (hw-isp m4/tests/test_fps_range.cpp) compiles it as is.
++ *
++ * HAL: ANDROID_CONTROL_AE_TARGET_FPS_RANGE [min, max] -> controls::FrameDurationLimits [min, max] in us
++ *      (the shortest frame comes from the highest fps). [30,30] (video template, CameraX video) -> 33333..33333;
++ *      [15,30] (preview/still template) -> 33333..66666.
++ * IPA: the low-light frame extension may lengthen the frame only up to the request's maximum duration; a request
++ *      whose maximum is not longer than the sensor's base frame (1 % tolerance: 33333 us vs 33334-33349 us for the
++ *      three sensors at their 30 fps VBLANK) gets no extension at all, so video stays at 30 fps.
++ */
++#pragma once
++
++#include <stdint.h>
++
++/* false for an invalid range (non-positive, min > max); duration limits in microseconds */
++static inline bool a6l_fps_range_to_frame_duration_us(int32_t minFps, int32_t maxFps, int64_t *minUs, int64_t *maxUs)
++{
++	if (minFps <= 0 || maxFps <= 0 || minFps > maxFps)
++		return false;
++	*minUs = 1000000 / maxFps;
++	*maxUs = 1000000 / minFps;
++	return true;
++}
++
++/*
++ * Longest exposure (lines) the AE may use for this request.
++ *   exposureMax       exposure limit at the base (30 fps) frame
++ *   exposureMaxLong   limit with the configured extension (tuning maxFrameDuration, persist.vendor.a6l.hwisp.minfps)
++ *   requestMaxUs      FrameDurationLimits maximum of the request, <= 0 when the request carries none
++ *   baseFrameUs       base frame duration (VBLANK base) in us
++ *   lineUs            line duration in us
++ *   margin            frame length - maximum exposure, in lines
++ * No FrameDurationLimits in the request (older HAL, test tools) -> no extension (the safe default for video).
++ */
++static inline int32_t a6l_request_exposure_limit(int32_t exposureMax, int32_t exposureMaxLong, int64_t requestMaxUs,
++						 double baseFrameUs, double lineUs, int32_t margin)
++{
++	if (exposureMaxLong <= exposureMax || requestMaxUs <= 0 || lineUs <= 0.0)
++		return exposureMax;
++	if (static_cast<double>(requestMaxUs) <= baseFrameUs * 1.01)
++		return exposureMax;
++	const double lines = static_cast<double>(requestMaxUs) / lineUs - margin;
++	if (lines <= exposureMax)
++		return exposureMax;
++	return lines >= exposureMaxLong ? exposureMaxLong : static_cast<int32_t>(lines);
++}
+diff -ruN a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -18,6 +18,7 @@
+ #include <libcamera/base/log.h>
+ 
+ #include "control_ids.h"
++#include "libcamera/internal/a6l_fps_range.h"
+ 
+ namespace libcamera {
+ 
+@@ -116,6 +117,8 @@
+ 	context.activeState.agc.drcGain = 1.0;
+ 	updated_ = false;
+ 	lastUpdateFrame_ = 0;
++	requestMaxFrameUs_ = 0;
++	loggedLimit_ = -1;
+ 
+ 	/* A6L round 6: longest exposure the frame extension allows */
+ 	auto &cfg = context.configuration.agc;
+@@ -176,6 +179,19 @@
+ 		exposureValue_ = boundedEv;
+ 	}
+ 	frameContext.exposureValue = exposureValue_;
++
++	/* A6L round 7: the app's frame-rate range (HAL: AE target fps range -> FrameDurationLimits) */
++	if (const auto fdl = request.get(controls::FrameDurationLimits); fdl && (*fdl)[1] > 0)
++		requestMaxFrameUs_ = (*fdl)[1];
++}
++
++int32_t Agc::requestExposureLimit(const IPAContext &context) const
++{
++	const auto &cfg = context.configuration.agc;
++	const double lineUs = cfg.lineDuration.get<std::micro>();
++	const double baseFrameUs = static_cast<double>(cfg.height + cfg.vblankBase) * lineUs;
++	return a6l_request_exposure_limit(cfg.exposureMax, cfg.exposureMaxLong, requestMaxFrameUs_, baseFrameUs, lineUs,
++					  cfg.exposureMargin);
+ }
+ 
+ Agc::Agc()
+@@ -190,7 +206,20 @@
+ 
+ 	double error = target - exposureMSV;
+ 
+-	if (std::abs(error) <= target * kRelativeTolerance)
++	/* A6L round 7: frame extension only as far as the request's frame-rate range allows */
++	const bool ladder = context.configuration.agc.exposureMaxLong > context.configuration.agc.exposureMax;
++	const int32_t limit = ladder ? requestExposureLimit(context) : context.configuration.agc.exposureMax;
++	if (ladder && limit != loggedLimit_) {
++		LOG(IPASoftExposure, Info)
++			<< "A6L_AE: request frame limit " << requestMaxFrameUs_ << " us -> exposure limit " << limit
++			<< " lines (" << (limit > context.configuration.agc.exposureMax ? "frame extension allowed"
++										 : "fixed 30 fps frame")
++			<< ")";
++		loggedLimit_ = limit;
++	}
++	const bool overLimit = ladder && exposure > limit;
++
++	if (std::abs(error) <= target * kRelativeTolerance && !overLimit)
+ 		return;
+ 
+ 	/* A RAW histogram bin floor prevents division by zero for a dark frame.
+@@ -198,12 +227,13 @@
+ 	const double floor = 1.0 / (255.0 - context.activeState.blc.level);
+ 	const double ratio = target / std::max(exposureMSV, floor);
+ 	/* A6L round 3: ratio^convergence_ within maxStep_ (defaults: sqrt within 1.5 = deployed) */
+-	const double factor = std::clamp(convergence_ == 0.5 ? std::sqrt(ratio)
+-							     : std::pow(ratio, convergence_),
+-					 1.0 / maxStep_, maxStep_);
++	const double factor = std::abs(error) <= target * kRelativeTolerance
++		? 1.0	/* only re-distribute an exposure above the request limit into gain */
++		: std::clamp(convergence_ == 0.5 ? std::sqrt(ratio) : std::pow(ratio, convergence_),
++			     1.0 / maxStep_, maxStep_);
+ 
+-	if (context.configuration.agc.exposureMaxLong > context.configuration.agc.exposureMax) {
+-		updateExposureLadder(context, frameContext, factor);
++	if (ladder) {
++		updateExposureLadder(context, frameContext, factor, limit);
+ 		LOG(IPASoftExposure, Debug)
+ 			<< "exposureMSV " << exposureMSV << " error " << error << " factor " << factor
+ 			<< " exp " << exposure << " again " << again << " (ladder)";
+@@ -314,7 +344,7 @@
+  * The same function handles both directions, so a brightening scene first returns to 30 fps before the gain
+  * drops below frameExtensionGain_. Same minimum progress as the deployed code (one line or againMinStep).
+  */
+-void Agc::updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor)
++void Agc::updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor, int32_t limit)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+@@ -323,7 +353,7 @@
+ 	const double g0 = std::clamp(cfg.again10, cfg.againMin, cfg.againMax);
+ 	const double gExt = std::clamp(frameExtensionGain_, g0, cfg.againMax);
+ 	const double e30 = cfg.exposureMax;
+-	const double eLong = cfg.exposureMaxLong;
++	const double eLong = limit;
+ 	const double eMin = cfg.exposureMin;
+ 	const double total = std::max(exposure, 1) * std::max(again, cfg.againMin) * factor;
+ 
+@@ -347,7 +377,7 @@
+ 		gainSegment = true;
+ 	}
+ 
+-	int32_t next = std::clamp(static_cast<int32_t>(std::lround(e)), cfg.exposureMin, cfg.exposureMaxLong);
++	int32_t next = std::clamp(static_cast<int32_t>(std::lround(e)), cfg.exposureMin, limit);
+ 	if (gainSegment)
+ 		g = total / std::max(next, 1);
+ 	g = std::clamp(g, cfg.againMin, cfg.againMax);
+@@ -356,7 +386,7 @@
+ 	if (factor > 1.0 && next <= exposure && g - again < cfg.againMinStep) {
+ 		if (gainSegment && again < cfg.againMax)
+ 			g = std::min(again + cfg.againMinStep, cfg.againMax);
+-		else if (next < cfg.exposureMaxLong)
++		else if (next < limit)
+ 			next = exposure + 1;
+ 	} else if (factor < 1.0 && next >= exposure && again - g < cfg.againMinStep) {
+ 		if (gainSegment && again > cfg.againMin)
+@@ -365,7 +395,7 @@
+ 			next = exposure - 1;
+ 	}
+ 
+-	exposure = std::clamp(next, cfg.exposureMin, cfg.exposureMaxLong);
++	exposure = std::clamp(next, cfg.exposureMin, limit);
+ 	again = std::clamp(g, cfg.againMin, cfg.againMax);
+ 	context.activeState.agc.exposure = exposure;
+ 	context.activeState.agc.again = again;
+diff -ruN a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -56,7 +56,11 @@
+ 	uint32_t lastUpdateFrame_ = 0;
+ 	bool updated_ = false;
+ 	/* A6L round 6: low-light frame extension (0 = off) */
+-	void updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor);
++	void updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor, int32_t limit);
++	/* A6L round 7: exposure limit allowed by the request's FrameDurationLimits (0039) */
++	int32_t requestExposureLimit(const IPAContext &context) const;
++	int64_t requestMaxFrameUs_ = 0;	/* FrameDurationLimits maximum of the latest request, 0 = none */
++	int32_t loggedLimit_ = -1;
+ 	double maxFrameDuration_ = 0.0;	/* us */
+ 	double frameExtensionGain_ = 4.0;
+ };

@@ -1,0 +1,222 @@
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-09 11:55:24.659417211 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-09 11:55:24.660660085 +0200
+@@ -85,6 +85,143 @@
+ 		out[w - 1] = c[w - 1];
+ }
+ 
++/*
++ * A6L 0111: two-scale luma detail enhancer (see edit-0111.py / camera-iq README). Q4 = 1/16 code, amounts Q4.
++ * Every pass is a simple loop on 8/16-bit row buffers so that clang vectorises it (NEON, 8-16 lanes).
++ */
++struct A6lDetailParams {
++	int a1;		/* fine band (c - B3) amount, Q4 */
++	int a2;		/* mid band (B3 - B9) amount, Q4; 0 = fine band only (B9 not computed) */
++	int th1;	/* coring thresholds, Q4 */
++	int th2;
++	int lim;	/* soft limit of the delta, Q4 */
++};
++
++/* ramp coring (0 below th, 2 (|d| - th) up to 2 th, then d), result clipped to +-255 (16 codes) */
++inline int16_t a6lCore(int16_t d, int16_t th)
++{
++	const int16_t a = static_cast<int16_t>(d >= 0 ? d : -d);
++	int16_t r = static_cast<int16_t>(2 * a - 2 * th);
++	r = r < 0 ? 0 : r;
++	r = r > a ? a : r;
++	r = r > 255 ? 255 : r;
++	return static_cast<int16_t>(d >= 0 ? r : -r);
++}
++
++/*
++ * Output rows [y0, y1) of a w x h luma plane. Rows and columns outside the plane are replicated. One call per band
++ * thread; scratch is per call. B9 = vertical 9-tap binomial (Q8 -> Q4) then two horizontal [1 4 6 4 1]/16 passes
++ * (Q4, rounded after each). Requires a1 + a2 <= 128 (int16 accumulator).
++ */
++template<bool kMid>
++void a6lDetailBand(const uint8_t *src, size_t srcStride, uint8_t *dst, size_t dstStride, unsigned int w,
++		   unsigned int h, unsigned int y0, unsigned int y1, const A6lDetailParams &p)
++{
++	const unsigned int pw = w + 8;	/* 4 replicated columns on each side */
++	std::vector<uint8_t> ring(9 * pw), vmnBuf(pw), vmxBuf(pw), hmnBuf(w), hmxBuf(w);
++	std::vector<uint16_t> v9Buf(pw), h5Buf(pw), v3Buf(pw), b3Buf(w);
++	std::vector<int16_t> accBuf(w);
++	auto slot = [&](int row) { return ring.data() + static_cast<size_t>((row + 9) % 9) * pw; };
++	auto load = [&](int row) {
++		const int sr = std::clamp(row, 0, static_cast<int>(h) - 1);
++		uint8_t *q = slot(row);
++		memcpy(q + 4, src + static_cast<size_t>(sr) * srcStride, w);
++		for (unsigned int k = 0; k < 4; k++) {
++			q[k] = q[4];
++			q[w + 4 + k] = q[w + 3];
++		}
++	};
++	for (int r = static_cast<int>(y0) - 4; r < static_cast<int>(y0) + 4; r++)
++		load(r);
++	uint16_t *__restrict v9 = v9Buf.data();
++	uint16_t *__restrict h5 = h5Buf.data();
++	uint16_t *__restrict v3 = v3Buf.data();
++	uint16_t *__restrict b3 = b3Buf.data();
++	uint8_t *__restrict vmn = vmnBuf.data();
++	uint8_t *__restrict vmx = vmxBuf.data();
++	uint8_t *__restrict hmn = hmnBuf.data();
++	uint8_t *__restrict hmx = hmxBuf.data();
++	int16_t *__restrict acc = accBuf.data();
++	const int16_t a1 = static_cast<int16_t>(p.a1), a2 = static_cast<int16_t>(p.a2);
++	const int16_t th1 = static_cast<int16_t>(p.th1), th2 = static_cast<int16_t>(p.th2);
++	const int16_t lim = static_cast<int16_t>(p.lim);
++	const int iw = static_cast<int>(w), ipw = static_cast<int>(pw);
++	for (unsigned int y = y0; y < y1; y++) {
++		const int yi = static_cast<int>(y);
++		load(yi + 4);
++		const uint8_t *__restrict r0 = slot(yi - 4), *__restrict r1 = slot(yi - 3), *__restrict r2 = slot(yi - 2);
++		const uint8_t *__restrict r3 = slot(yi - 1), *__restrict r4 = slot(yi), *__restrict r5 = slot(yi + 1);
++		const uint8_t *__restrict r6 = slot(yi + 2), *__restrict r7 = slot(yi + 3), *__restrict r8 = slot(yi + 4);
++		/* vertical: 3-tap sum, 5-row min/max, 9-tap binomial (all fit 16 bits) */
++		for (int x = 0; x < ipw; x++) {
++			v3[x] = static_cast<uint16_t>(r3[x] + 2 * r4[x] + r5[x]);
++			const uint8_t m0 = r2[x] < r3[x] ? r2[x] : r3[x], m1 = r4[x] < r5[x] ? r4[x] : r5[x];
++			const uint8_t m2 = m0 < m1 ? m0 : m1;
++			vmn[x] = m2 < r6[x] ? m2 : r6[x];
++			const uint8_t n0 = r2[x] > r3[x] ? r2[x] : r3[x], n1 = r4[x] > r5[x] ? r4[x] : r5[x];
++			const uint8_t n2 = n0 > n1 ? n0 : n1;
++			vmx[x] = n2 > r6[x] ? n2 : r6[x];
++		}
++		if (kMid) {
++			for (int x = 0; x < ipw; x++) {
++				const uint16_t s = static_cast<uint16_t>(
++					static_cast<uint16_t>(r0[x] + r8[x]) + static_cast<uint16_t>(8 * (r1[x] + r7[x])) +
++					static_cast<uint16_t>(28 * (r2[x] + r6[x])) + static_cast<uint16_t>(56 * (r3[x] + r5[x])) +
++					static_cast<uint16_t>(70 * r4[x]));	/* <= 65280 */
++				v9[x] = static_cast<uint16_t>((s + 8) >> 4);	/* Q4 */
++			}
++			for (int x = 2; x + 2 < ipw; x++)
++				h5[x] = static_cast<uint16_t>(
++					static_cast<uint16_t>(v9[x - 2] + v9[x + 2] + 4 * (v9[x - 1] + v9[x + 1]) + 6 * v9[x] + 8) >> 4);
++		}
++		/* horizontal: B3 (Q4), 5-column min/max */
++		for (int x = 0; x < iw; x++) {
++			const int X = x + 4;
++			b3[x] = static_cast<uint16_t>(v3[X - 1] + 2 * v3[X] + v3[X + 1]);
++			const uint8_t m0 = vmn[X - 2] < vmn[X - 1] ? vmn[X - 2] : vmn[X - 1];
++			const uint8_t m1 = vmn[X] < vmn[X + 1] ? vmn[X] : vmn[X + 1];
++			const uint8_t m2 = m0 < m1 ? m0 : m1;
++			hmn[x] = m2 < vmn[X + 2] ? m2 : vmn[X + 2];
++			const uint8_t n0 = vmx[X - 2] > vmx[X - 1] ? vmx[X - 2] : vmx[X - 1];
++			const uint8_t n1 = vmx[X] > vmx[X + 1] ? vmx[X] : vmx[X + 1];
++			const uint8_t n2 = n0 > n1 ? n0 : n1;
++			hmx[x] = n2 > vmx[X + 2] ? n2 : vmx[X + 2];
++		}
++		/* cored bands times amounts, Q8 */
++		for (int x = 0; x < iw; x++) {
++			const int16_t c16 = static_cast<int16_t>(16 * r4[x + 4]);
++			int16_t s = static_cast<int16_t>(a1 * a6lCore(static_cast<int16_t>(c16 - b3[x]), th1));
++			if (kMid) {
++				const int X = x + 4;
++				const uint16_t b9 = static_cast<uint16_t>(
++					static_cast<uint16_t>(h5[X - 2] + h5[X + 2] + 4 * (h5[X - 1] + h5[X + 1]) + 6 * h5[X] + 8) >> 4);
++				s = static_cast<int16_t>(s + a2 * a6lCore(static_cast<int16_t>(b3[x] - b9), th2));
++			}
++			acc[x] = s;
++		}
++		/* delta (symmetric rounding, soft limit), halo clamp */
++		uint8_t *__restrict out = dst + static_cast<size_t>(y) * dstStride;
++		for (int x = 0; x < iw; x++) {
++			const int16_t s = acc[x];
++			int16_t ad = static_cast<int16_t>(((s >= 0 ? s : -s) + 8) >> 4);	/* |delta|, Q4 */
++			ad = ad > lim ? static_cast<int16_t>(lim + ((ad - lim) >> 2)) : ad;
++			const int16_t d8 = static_cast<int16_t>((ad + 8) >> 4);
++			const int16_t c = r4[x + 4];
++			int16_t v = static_cast<int16_t>(s >= 0 ? c + d8 : c - d8);
++			const int16_t mn = hmn[x], mx = hmx[x];
++			const int16_t range = static_cast<int16_t>(mx - mn);
++			const int16_t o1 = static_cast<int16_t>(2 + (range >> 4)), o2 = static_cast<int16_t>((48 - range) * 4);
++			const int16_t o = o1 > o2 ? o1 : o2;
++			const int16_t lo = static_cast<int16_t>(mn - o), hi = static_cast<int16_t>(mx + o);
++			v = v < lo ? lo : v;
++			v = v > hi ? hi : v;
++			v = v < 0 ? 0 : v;
++			v = v > 255 ? 255 : v;
++			out[x] = static_cast<uint8_t>(v);
++		}
++	}
++}
++
+ int openSubdevByName(const std::string &name)
+ {
+ 	DIR *dir = opendir("/sys/class/video4linux");
+@@ -410,6 +547,17 @@
+ 	}
+ 	sharpScale_ = std::clamp(sharpScale_, 0, 300);
+ 	lastSharp_ = -1;
++	detailMode_ = 2;
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_DETAIL"); env && env[0]) {
++		detailMode_ = atoi(env);
++	} else {
++#if defined(__ANDROID__)
++		char dprop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.detail", dprop) > 0 && dprop[0])
++			detailMode_ = atoi(dprop);
++#endif
++	}
++	detailMode_ = std::clamp(detailMode_, 0, 2);
+ 	threads_ = 4;
+ 	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
+ 		threads_ = std::clamp(atoi(env), 1, 8);
+@@ -592,15 +740,44 @@
+ 		sharpQ8 = std::lround((0.9f - 0.55f * t) * 256.0f * sharpScale_ / 100.0f);
+ 		sharpTh = std::max(2, static_cast<int>(std::lround(2.0f + 1.5f * std::log2(g))));
+ 	}
++	/* A6L 0111: two-scale detail enhancer parameters (detailMode_ 0 keeps the 0107 sharpener above) */
++	A6lDetailParams detail{};
++	const bool useDetail = detailMode_ > 0 && sharpScale_ > 0 && w >= 9 && size_.height >= 9;
++	if (useDetail) {
++		const float g = std::isfinite(params.analogueGain) && params.analogueGain > 1.0f ? params.analogueGain : 1.0f;
++		const float t = std::clamp(std::log2(g / 2.0f) / 3.0f, 0.0f, 1.0f);	/* 0 at <= 2x, 1 at >= 16x */
++		const float s = sharpScale_ / 100.0f;
++		const float a1 = detailMode_ == 1 ? 0.9f * (1.0f - 0.6f * t) * s : 0.6f * (1.0f - 0.65f * t) * s;
++		const float a2 = detailMode_ == 1 ? 0.0f : 2.0f * (1.0f - 0.4f * t) * s;
++		/* Q4 amounts; a1 + a2 <= 128 keeps the kernel's int16 accumulator in range (300 % uses at most 125) */
++		detail.a2 = std::min(static_cast<int>(std::lround(a2 * 16.0f)), 96);
++		detail.a1 = std::min(static_cast<int>(std::lround(a1 * 16.0f)), 128 - detail.a2);
++		detail.th1 = static_cast<int>(std::lround(0.25f * std::sqrt(g) * 16.0f));
++		detail.th2 = static_cast<int>(std::lround(0.18f * std::sqrt(g) * 16.0f));
++		detail.lim = 24 * 16;
++		sharpQ8 = detail.a1 + detail.a2;	/* for the change-detecting log below */
++		sharpTh = detail.th1;
++	}
+ 	if (sharpQ8 != lastSharp_ && (lastSharp_ < 0 || frames_ % 150 == 0)) {
+-		LOG(Debayer, Info) << "A6L_HWISP: luma sharpen " << sharpQ8 << "/256 threshold " << sharpTh << " (gain "
+-				   << params.analogueGain << ", scale " << sharpScale_ << "%)";
++		if (useDetail)
++			LOG(Debayer, Info) << "A6L_HWISP: detail mode " << detailMode_ << " fine " << detail.a1 << "/16 mid "
++					   << detail.a2 << "/16 coring " << detail.th1 << "/" << detail.th2
++					   << " (1/16 code) (gain " << params.analogueGain << ", scale " << sharpScale_ << "%)";
++		else
++			LOG(Debayer, Info) << "A6L_HWISP: luma sharpen " << sharpQ8 << "/256 threshold " << sharpTh
++					   << " (gain " << params.analogueGain << ", scale " << sharpScale_ << "%)";
+ 		lastSharp_ = sharpQ8;
+ 	}
+ 	auto band = [&, srcY, srcUV, dstY, dstUV](unsigned int part, unsigned int parts) {
+ 		const unsigned int y0 = size_.height * part / parts, y1 = size_.height * (part + 1) / parts;
+ 		const unsigned int h = size_.height;
+-		for (unsigned int y = y0; y < y1; y++) {
++		if (useDetail) {
++			if (detail.a2 > 0)
++				a6lDetailBand<true>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail);
++			else
++				a6lDetailBand<false>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail);
++		}
++		for (unsigned int y = y0; y < y1 && !useDetail; y++) {
+ 			const uint8_t *c = srcY + static_cast<size_t>(y) * inputStride_;
+ 			if (sharpQ8 <= 0 || y == 0 || y + 1 >= h || w < 3) {
+ 				memcpy(dstY + y * outStride, c, w);
+--- a/src/libcamera/software_isp/debayer_hwisp.h	2026-10-09 11:55:24.657122400 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.h	2026-10-09 11:55:24.658294702 +0200
+@@ -118,6 +118,7 @@
+ 	int nrScale_ = 100;		/* persist.vendor.a6l.hwisp.nr, percent */
+ 	int sharpScale_ = 100;		/* A6L 0107: persist.vendor.a6l.hwisp.sharp, percent (0 = off) */
+ 	int lastSharp_ = -1;
++	int detailMode_ = 2;		/* A6L 0111: persist.vendor.a6l.hwisp.detail, 2 two-scale, 1 fine, 0 = 0107 */
+ 	unsigned int nrFailures_ = 0;
+ 	int lastChroma_ = -1;
+ 	int controlsNr_ = -1;

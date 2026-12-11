@@ -1,0 +1,404 @@
+From: A6L camera round 3
+Subject: [PATCH] ipa: simple: af: local continuous rescans, scene-stability gate, keep focus on resume
+
+Continuous AF rescans from a focused position climb locally from the current lens position
+(localStep/localMaxSteps/localDrop/localMinRatio) instead of sweeping infinity->macro, falling back
+to the full sweep on a flat or unconfirmed peak. A triggered rescan can wait until two consecutive
+measurements agree (stableRatio/stableWait). keepFocusOnResume keeps a focused result on the
+Auto -> Continuous transition the HAL makes after a trigger lock/cancel instead of a full rescan.
+Every new key defaults to the round-2 behaviour. Applies on 0030-0033.
+---
+diff -urN a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -62,6 +62,14 @@
+ 	tuning_.macroDioptres = tuningData["macroDioptres"].get<double>(tuning_.macroDioptres);
+ 	tuning_.defaultDioptres = tuningData["defaultDioptres"].get<double>(tuning_.defaultDioptres);
+ 	settleFrames_ = tuningData["settleFrames"].get<uint32_t>(settleFrames_);
++	/* A6L round 3: local continuous rescans, scene-stability gate, keep focus on Auto -> Continuous */
++	tuning_.localStep = tuningData["localStep"].get<int32_t>(tuning_.localStep);
++	tuning_.localMaxSteps = tuningData["localMaxSteps"].get<uint32_t>(tuning_.localMaxSteps);
++	tuning_.localDrop = tuningData["localDrop"].get<double>(tuning_.localDrop);
++	tuning_.localMinRatio = tuningData["localMinRatio"].get<double>(tuning_.localMinRatio);
++	tuning_.stableRatio = tuningData["stableRatio"].get<double>(tuning_.stableRatio);
++	tuning_.stableWait = tuningData["stableWait"].get<uint32_t>(tuning_.stableWait);
++	keepFocusOnResume_ = tuningData["keepFocusOnResume"].get<bool>(keepFocusOnResume_);
+ 
+ 	if (tuning_.macroDac <= tuning_.infinityDac || tuning_.macroDioptres <= 0) {
+ 		LOG(IPASoftAf, Error) << "Invalid AF tuning: infinityDac " << tuning_.infinityDac
+@@ -80,7 +88,11 @@
+ 	LOG(IPASoftAf, Info) << "A6L_AF_INIT lens " << tuning_.dacMin << "-" << tuning_.dacMax
+ 			     << " infinity " << tuning_.infinityDac << " macro " << tuning_.macroDac
+ 			     << " scan " << search_.rangeLow() << "-" << search_.rangeHigh()
+-			     << " default " << search_.defaultDac();
++			     << " default " << search_.defaultDac()
++			     << " coarse " << tuning_.coarseSteps << " fine " << tuning_.fineSteps
++			     << " settle " << settleFrames_ << " local " << tuning_.localStep
++			     << "/" << tuning_.localMaxSteps << " stable " << tuning_.stableRatio
++			     << "/" << tuning_.stableWait << " keep " << keepFocusOnResume_;
+ 	return 0;
+ }
+ 
+@@ -122,8 +134,16 @@
+ 		triggered_ = false;
+ 		LOG(IPASoftAf, Debug) << "AfMode " << mode_;
+ 		if (mode_ == controls::AfModeContinuous) {
+-			search_.start();
+-			moveTo(context, search_.target());
++			/*
++			 * A6L round 3: Auto -> Continuous after a trigger lock/cancel (HAL afLocked_) or a capture
++			 * keeps a valid focus and only monitors it, instead of a full rescan from infinity.
++			 */
++			if (keepFocusOnResume_ && search_.state() == a6l_af::State::Focused) {
++				search_.resumeMonitoring();
++			} else if (!(keepFocusOnResume_ && search_.scanning())) {
++				search_.start();
++				moveTo(context, search_.target());
++			}
+ 		} else if (mode_ == controls::AfModeManual) {
+ 			search_.hold(context.activeState.af.dac);
+ 		}
+@@ -175,6 +195,7 @@
+ 	switch (search_.state()) {
+ 	case a6l_af::State::Coarse:
+ 	case a6l_af::State::Fine:
++	case a6l_af::State::Local:
+ 		return controls::AfStateScanning;
+ 	case a6l_af::State::Focused:
+ 		return controls::AfStateFocused;
+@@ -230,7 +251,8 @@
+ 					<< " dioptres=" << search_.dacToDioptres(search_.target())
+ 					<< " peak=" << search_.focusedSharpness()
+ 					<< " coarse=" << search_.coarseSamples().size()
+-					<< " fine=" << search_.fineSamples().size();
++					<< " fine=" << search_.fineSamples().size()
++					<< " local=" << search_.localSamples().size();
+ 			if (moved)
+ 				moveTo(context, search_.target());
+ 		}
+diff -urN a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -42,6 +42,7 @@
+ 	bool triggered_ = false;	/* Auto mode: a scan was triggered since the last AfModeAuto/Cancel */
+ 	unsigned int measurements_ = 0;
+ 	uint32_t settleFrames_ = 3;
++	bool keepFocusOnResume_ = false;	/* A6L round 3 */
+ 	bool warnedNoStats_ = false;
+ };
+ 
+diff -urN a/src/ipa/simple/algorithms/af_search.h b/src/ipa/simple/algorithms/af_search.h
+--- a/src/ipa/simple/algorithms/af_search.h
++++ b/src/ipa/simple/algorithms/af_search.h
+@@ -13,6 +13,10 @@
+  * fine sweep of +-1 coarse step around the best coarse position, then a parabolic fit on the best fine sample and
+  * its neighbours. One measurement per call to measure(); the caller moves the lens to target() after each call and
+  * must only feed measurements taken after the lens settled at the previous target.
++ *
++ * A6L round 3 (optional, tuning keys localStep / stableRatio): continuous-AF rescans from a focused position
++ * use a local bidirectional hill climb from the current lens position instead of the full sweep, and a
++ * triggered rescan first waits until the scene is stable. Every new key defaults to the round-2 behaviour.
+  */
+ 
+ #pragma once
+@@ -41,9 +45,24 @@
+ 	unsigned int rescanCount = 3;	/* consecutive measurements before a rescan */
+ 	double macroDioptres = 10.0;	/* dioptres at macroDac (stock OTP macro is measured at 10 cm) */
+ 	double defaultDioptres = 0.2;	/* hyperfocal-ish rest position (f 3.95 mm, f/1.8) */
++	/*
++	 * A6L round 3 (all defaults = round-2 behaviour):
++	 * localStep > 0: a continuous-AF rescan from a focused position climbs locally (bidirectional hill climb
++	 * from the current lens position, step localStep DAC, doubled after 2 consecutive gains up to the coarse
++	 * step) instead of a full infinity->macro sweep; it falls back to the full sweep after localMaxSteps
++	 * measurements or on a flat curve.
++	 * stableRatio > 0: a triggered rescan waits until two consecutive measurements differ by less than
++	 * stableRatio (the camera stopped moving), at most stableWait measurements.
++	 */
++	int32_t localStep = 0;
++	unsigned int localMaxSteps = 10;
++	double localDrop = 0.90;	/* local climb: peak passed once a sample is below localDrop * best */
++	double localMinRatio = 1.25;	/* local climb: accepted peak / its lower neighbour, else full sweep */
++	double stableRatio = 0.0;
++	unsigned int stableWait = 4;
+ };
+ 
+-enum class State { Idle, Coarse, Fine, Focused, Failed };
++enum class State { Idle, Coarse, Fine, Focused, Failed, Local };
+ 
+ inline const char *stateName(State s)
+ {
+@@ -53,6 +72,7 @@
+ 	case State::Fine: return "fine";
+ 	case State::Focused: return "focused";
+ 	case State::Failed: return "failed";
++	case State::Local: return "local";
+ 	}
+ 	return "?";
+ }
+@@ -82,6 +102,8 @@
+ 		target_ = defaultDac();
+ 		focusedSharpness_ = 0.0;
+ 		deviations_ = 0;
++		waiting_ = 0;
++		lastMonitor_ = -1.0;
+ 	}
+ 
+ 	const Tuning &tuning() const { return t_; }
+@@ -89,7 +111,7 @@
+ 	int32_t rangeHigh() const { return hi_; }
+ 	State state() const { return state_; }
+ 	int32_t target() const { return target_; }
+-	bool scanning() const { return state_ == State::Coarse || state_ == State::Fine; }
++	bool scanning() const { return state_ == State::Coarse || state_ == State::Fine || state_ == State::Local; }
+ 	double focusedSharpness() const { return focusedSharpness_; }
+ 
+ 	int32_t clamp(int32_t dac) const { return std::clamp(dac, t_.dacMin, t_.dacMax); }
+@@ -119,6 +141,45 @@
+ 		state_ = State::Coarse;
+ 		target_ = lo_;
+ 		deviations_ = 0;
++		waiting_ = 0;
++		lastMonitor_ = -1.0;
++	}
++
++	/*
++	 * A6L round 3: start a local climb around the current lens position, whose sharpness `current` was just
++	 * measured (the lens has not moved since). Returns true (target() changed).
++	 */
++	bool startLocal(double current)
++	{
++		local_.clear();
++		local_.push_back({ target_, std::max(0.0, current) });
++		localDir_ = +1;
++		localReversed_ = false;
++		localGains_ = 0;
++		localMisses_ = 0;
++		localStepNow_ = std::max<int32_t>(1, t_.localStep);
++		deviations_ = 0;
++		waiting_ = 0;
++		lastMonitor_ = -1.0;
++		state_ = State::Local;
++		const int32_t next = std::clamp(target_ + localStepNow_, lo_, hi_);
++		if (next == target_) {
++			/* at the macro end: climb towards infinity */
++			localDir_ = -1;
++			localReversed_ = true;
++			target_ = std::clamp(target_ - localStepNow_, lo_, hi_);
++		} else {
++			target_ = next;
++		}
++		return true;
++	}
++
++	/* A6L round 3: keep a focused result (e.g. Auto -> Continuous after a trigger lock): just monitor. */
++	void resumeMonitoring()
++	{
++		deviations_ = 0;
++		waiting_ = 0;
++		lastMonitor_ = -1.0;
+ 	}
+ 
+ 	/* Cancel a scan: keep the lens where it is, back to idle. */
+@@ -162,6 +223,9 @@
+ 			return finish();
+ 		}
+ 
++		if (state_ == State::Local)
++			return measureLocal(sharpness);
++
+ 		return false;
+ 	}
+ 
+@@ -175,9 +239,40 @@
+ 		const double ref = state_ == State::Focused ? focusedSharpness_ : failedSharpness_;
+ 		bool deviates = ref <= 0 ? sharpness > t_.minContrast
+ 					 : (sharpness < ref * t_.rescanDrop || sharpness > ref * t_.rescanRise);
+-		deviations_ = deviates ? deviations_ + 1 : 0;
+-		if (deviations_ < t_.rescanCount)
+-			return false;
++		if (deviations_ >= t_.rescanCount && t_.stableRatio > 0) {
++			/* A6L round 3: rescan pending, wait for the scene to settle (camera stopped moving) */
++			if (!deviates) {
++				/* back to the focused value (shake / brief occlusion): no rescan */
++				deviations_ = 0;
++				waiting_ = 0;
++				lastMonitor_ = sharpness;
++				return false;
++			}
++			const bool stable = lastMonitor_ >= 0 &&
++					    std::fabs(sharpness - lastMonitor_) <
++						    t_.stableRatio * std::max({ sharpness, lastMonitor_, 1e-12 });
++			lastMonitor_ = sharpness;
++			if (!stable && ++waiting_ <= t_.stableWait)
++				return false;
++		} else {
++			const double prev = lastMonitor_;
++			deviations_ = deviates ? deviations_ + 1 : 0;
++			lastMonitor_ = sharpness;
++			if (deviations_ < t_.rescanCount)
++				return false;
++			if (t_.stableRatio > 0) {
++				/* the deviating measurements already agree: the scene is settled, scan now */
++				const bool stable = prev >= 0 &&
++						    std::fabs(sharpness - prev) <
++							    t_.stableRatio * std::max({ sharpness, prev, 1e-12 });
++				if (!stable) {
++					waiting_ = 0;
++					return false;
++				}
++			}
++		}
++		if (t_.localStep > 0 && state_ == State::Focused)
++			return startLocal(sharpness);
+ 		start();
+ 		return true;
+ 	}
+@@ -188,8 +283,132 @@
+ 	};
+ 	const std::vector<Sample> &coarseSamples() const { return coarse_; }
+ 	const std::vector<Sample> &fineSamples() const { return fine_; }
++	const std::vector<Sample> &localSamples() const { return local_; }
+ 
+ private:
++	size_t localBest() const
++	{
++		size_t best = 0;
++		for (size_t i = 1; i < local_.size(); i++)
++			if (local_[i].sharpness > local_[best].sharpness)
++				best = i;
++		return best;
++	}
++
++	/* nearest measured neighbours of the best local sample, -1 if none on that side */
++	void localNeighbours(size_t best, int &left, int &right) const
++	{
++		left = right = -1;
++		const int32_t x = local_[best].dac;
++		for (size_t i = 0; i < local_.size(); i++) {
++			const int32_t d = local_[i].dac;
++			if (d < x && (left < 0 || d > local_[left].dac))
++				left = static_cast<int>(i);
++			if (d > x && (right < 0 || d < local_[right].dac))
++				right = static_cast<int>(i);
++		}
++	}
++
++	bool measureLocal(double sharpness)
++	{
++		local_.push_back({ target_, sharpness });
++		const size_t best = localBest();
++		const bool improved = best == local_.size() - 1;
++		const double peak = local_[best].sharpness;
++
++		if (local_.size() > t_.localMaxSteps + 1) {
++			/* no peak within the local budget: full sweep */
++			start();
++			return true;
++		}
++
++		int left, right;
++		localNeighbours(best, left, right);
++		if (left >= 0 && right >= 0 && !improved)
++			return finishLocal();	/* best position bracketed on both sides */
++
++		if (improved) {
++			localGains_++;
++			localMisses_ = 0;
++			const int32_t coarse = std::max<int32_t>(1, (hi_ - lo_ + static_cast<int32_t>(t_.coarseSteps) - 1) /
++								     static_cast<int32_t>(t_.coarseSteps));
++			if (localGains_ >= 2)
++				localStepNow_ = std::min(coarse, localStepNow_ * 2);
++		} else {
++			localMisses_++;
++			localGains_ = 0;
++			if (local_.size() == 2 && !localReversed_) {
++				/* the first probe got worse: try the other side of the start position */
++				localReversed_ = true;
++				localDir_ = -localDir_;
++				const int32_t next = std::clamp(local_[0].dac + localDir_ * localStepNow_, lo_, hi_);
++				if (next == local_[0].dac)
++					return finishLocal();
++				target_ = next;
++				return true;
++			}
++			if (sharpness < t_.localDrop * peak || localMisses_ >= 2)
++				return finishLocal();
++		}
++
++		const int32_t next = std::clamp(target_ + localDir_ * localStepNow_, lo_, hi_);
++		if (next == target_)
++			return finishLocal();	/* range end */
++		target_ = next;
++		return true;
++	}
++
++	bool finishLocal()
++	{
++		const size_t best = localBest();
++		const double peak = local_[best].sharpness;
++		if (peak < t_.minContrast) {
++			/* flat: let the full sweep decide (it fails properly on a textureless scene) */
++			start();
++			return true;
++		}
++
++		double pos = local_[best].dac;
++		int left, right;
++		localNeighbours(best, left, right);
++		/*
++		 * Accept only a real peak: measured on both sides (or at a range end) and clearly above its lower
++		 * neighbour (minPeakRatio). A climb that stalled on the flat tail of a far-away peak falls back to
++		 * the full sweep.
++		 */
++		const int32_t bdac = local_[best].dac;
++		const bool atEnd = bdac == lo_ || bdac == hi_;
++		double lowSide = peak, highSide = 0.0;
++		for (int i : { left, right }) {
++			if (i < 0)
++				continue;
++			lowSide = std::min(lowSide, local_[i].sharpness);
++			highSide = std::max(highSide, local_[i].sharpness);
++		}
++		if ((!atEnd && (left < 0 || right < 0)) || peak < lowSide * t_.localMinRatio ||
++		    peak < highSide * 1.02) {
++			start();
++			return true;
++		}
++		if (left >= 0 && right >= 0) {
++			/* vertex of the parabola through three (possibly non-uniform) samples */
++			const double x1 = local_[left].dac, y1 = local_[left].sharpness;
++			const double x2 = local_[best].dac, y2 = peak;
++			const double x3 = local_[right].dac, y3 = local_[right].sharpness;
++			const double den = (x1 - x2) * (x1 - x3) * (x2 - x3);
++			const double a = (x3 * (y2 - y1) + x2 * (y1 - y3) + x1 * (y3 - y2)) / den;
++			const double b = (x3 * x3 * (y1 - y2) + x2 * x2 * (y3 - y1) + x1 * x1 * (y2 - y3)) / den;
++			if (a < 0)
++				pos = std::clamp(-b / (2 * a), x1, x3);
++		}
++		const int32_t old = target_;
++		target_ = clamp(static_cast<int32_t>(std::lround(pos)));
++		state_ = State::Focused;
++		focusedSharpness_ = peak;
++		deviations_ = 0;
++		return target_ != old;
++	}
++
+ 	bool coarsePassedPeak() const
+ 	{
+ 		if (coarse_.size() < 4)
+@@ -290,6 +509,15 @@
+ 	std::vector<Sample> coarse_, fine_;
+ 	std::vector<int32_t> finePositions_;
+ 	size_t fineIndex_ = 0;
++	/* A6L round 3 */
++	std::vector<Sample> local_;
++	int32_t localDir_ = 1;
++	int32_t localStepNow_ = 1;
++	bool localReversed_ = false;
++	unsigned int localGains_ = 0;
++	unsigned int localMisses_ = 0;
++	unsigned int waiting_ = 0;
++	double lastMonitor_ = -1.0;
+ };
+ 
+ } /* namespace a6l_af */

@@ -1,0 +1,497 @@
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-09 13:16:33.883375681 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp	2026-10-09 13:16:33.884460384 +0200
+@@ -49,6 +49,19 @@
+  * (2x = 32, 4x = 96, 8x = 160, 16x = 224), times scale percent. BPC threshold follows the same curve with a floor
+  * (hot pixels exist at every gain, more with long exposures).
+  */
++/* A6L 0112: integer knob from env (first) or Android property, def if neither is set */
++int a6lKnob(const char *env, [[maybe_unused]] const char *prop, int def)
++{
++	if (const char *e = getenv(env); e && e[0])
++		return atoi(e);
++#if defined(__ANDROID__)
++	char v[PROP_VALUE_MAX] = {};
++	if (__system_property_get(prop, v) > 0 && v[0])
++		return atoi(v);
++#endif
++	return def;
++}
++
+ int a6lNoiseStrength(float gain, int scale)
+ {
+ 	if (!(gain > 1.4f) || scale <= 0)
+@@ -86,15 +99,17 @@
+ }
+ 
+ /*
+- * A6L 0111: two-scale luma detail enhancer (see edit-0111.py / camera-iq README). Q4 = 1/16 code, amounts Q4.
++ * A6L 0111 + 0112: two-scale luma detail enhancer with band shrinkage (luma NR). Q4 = 1/16 code, amounts Q4.
+  * Every pass is a simple loop on 8/16-bit row buffers so that clang vectorises it (NEON, 8-16 lanes).
+  */
+ struct A6lDetailParams {
+ 	int a1;		/* fine band (c - B3) amount, Q4 */
+-	int a2;		/* mid band (B3 - B9) amount, Q4; 0 = fine band only (B9 not computed) */
+-	int th1;	/* coring thresholds, Q4 */
++	int a2;		/* mid band (B3 - B9) amount, Q4; 0 with k2 = 0: fine band only (B9 not computed) */
++	int th1;	/* coring / shrink thresholds, Q4 (<= 64 when k1/k2 are used) */
+ 	int th2;
+ 	int lim;	/* soft limit of the delta, Q4 */
++	int k1 = 0;	/* A6L 0112: shrink of the fine band below th1, Q4 (<= 16) */
++	int k2 = 0;	/* A6L 0112: shrink of the mid band below th2, Q4 (<= 16) */
+ };
+ 
+ /* ramp coring (0 below th, 2 (|d| - th) up to 2 th, then d), result clipped to +-255 (16 codes) */
+@@ -108,14 +123,25 @@
+ 	return static_cast<int16_t>(d >= 0 ? r : -r);
+ }
+ 
++/* A6L 0112: the part coring leaves out (d below th, fading to 0 at 2 th); |result| <= th */
++inline int16_t a6lShrink(int16_t d, int16_t th)
++{
++	const int16_t a = static_cast<int16_t>(d >= 0 ? d : -d);
++	int16_t r = static_cast<int16_t>(2 * th - a);
++	r = r > a ? a : r;
++	r = r < 0 ? 0 : r;
++	return static_cast<int16_t>(d >= 0 ? r : -r);
++}
++
+ /*
+  * Output rows [y0, y1) of a w x h luma plane. Rows and columns outside the plane are replicated. One call per band
+  * thread; scratch is per call. B9 = vertical 9-tap binomial (Q8 -> Q4) then two horizontal [1 4 6 4 1]/16 passes
+- * (Q4, rounded after each). Requires a1 + a2 <= 128 (int16 accumulator).
++ * (Q4, rounded after each). int16 accumulator: a1 + a2 <= 128 without shrink, a1 + a2 <= 120 and th <= 64, k <= 16
++ * with it. hist (256 bins, may be null): |d1| (Q4, clipped) on rows y % 8 == 0, columns x % 4 == 0 (noise estimate).
+  */
+ template<bool kMid>
+ void a6lDetailBand(const uint8_t *src, size_t srcStride, uint8_t *dst, size_t dstStride, unsigned int w,
+-		   unsigned int h, unsigned int y0, unsigned int y1, const A6lDetailParams &p)
++		   unsigned int h, unsigned int y0, unsigned int y1, const A6lDetailParams &p, uint32_t *hist)
+ {
+ 	const unsigned int pw = w + 8;	/* 4 replicated columns on each side */
+ 	std::vector<uint8_t> ring(9 * pw), vmnBuf(pw), vmxBuf(pw), hmnBuf(w), hmxBuf(w);
+@@ -143,6 +169,7 @@
+ 	uint8_t *__restrict hmx = hmxBuf.data();
+ 	int16_t *__restrict acc = accBuf.data();
+ 	const int16_t a1 = static_cast<int16_t>(p.a1), a2 = static_cast<int16_t>(p.a2);
++	const int16_t k1 = static_cast<int16_t>(p.k1), k2 = static_cast<int16_t>(p.k2);
+ 	const int16_t th1 = static_cast<int16_t>(p.th1), th2 = static_cast<int16_t>(p.th2);
+ 	const int16_t lim = static_cast<int16_t>(p.lim);
+ 	const int iw = static_cast<int>(w), ipw = static_cast<int>(pw);
+@@ -187,18 +214,26 @@
+ 			const uint8_t n2 = n0 > n1 ? n0 : n1;
+ 			hmx[x] = n2 > vmx[X + 2] ? n2 : vmx[X + 2];
+ 		}
+-		/* cored bands times amounts, Q8 */
++		/* cored bands times amounts minus shrunk bands, Q8 */
+ 		for (int x = 0; x < iw; x++) {
+ 			const int16_t c16 = static_cast<int16_t>(16 * r4[x + 4]);
+-			int16_t s = static_cast<int16_t>(a1 * a6lCore(static_cast<int16_t>(c16 - b3[x]), th1));
++			const int16_t d1 = static_cast<int16_t>(c16 - b3[x]);
++			int16_t s = static_cast<int16_t>(a1 * a6lCore(d1, th1) - k1 * a6lShrink(d1, th1));
+ 			if (kMid) {
+ 				const int X = x + 4;
+ 				const uint16_t b9 = static_cast<uint16_t>(
+ 					static_cast<uint16_t>(h5[X - 2] + h5[X + 2] + 4 * (h5[X - 1] + h5[X + 1]) + 6 * h5[X] + 8) >> 4);
+-				s = static_cast<int16_t>(s + a2 * a6lCore(static_cast<int16_t>(b3[x] - b9), th2));
++				const int16_t d2 = static_cast<int16_t>(b3[x] - b9);
++				s = static_cast<int16_t>(s + a2 * a6lCore(d2, th2) - k2 * a6lShrink(d2, th2));
+ 			}
+ 			acc[x] = s;
+ 		}
++		if (hist && (y & 7) == 0) {
++			for (int x = 0; x < iw; x += 4) {
++				const int d = 16 * r4[x + 4] - b3[x];
++				hist[std::min(d >= 0 ? d : -d, 255)]++;
++			}
++		}
+ 		/* delta (symmetric rounding, soft limit), halo clamp */
+ 		uint8_t *__restrict out = dst + static_cast<size_t>(y) * dstStride;
+ 		for (int x = 0; x < iw; x++) {
+@@ -222,6 +257,106 @@
+ 	}
+ }
+ 
++/*
++ * A6L 0112: second chroma pass, the round-6 5x5 binomial "a trous" (taps 2 samples apart). r[0..4] = CbCr rows
++ * y-4, y-2, y, y+2, y+4 (replicated at the plane edges by the caller); horizontal taps 4 bytes apart in the
++ * interleaved row (same channel), replicated at the row ends; out = c + clamp(((f - c) * strength) >> 8, +-limit).
++ */
++void a6lChromaDilatedRow(const uint8_t *const r[5], uint8_t *out, unsigned int width, uint16_t *tmp, int strength256,
++			 int limit)
++{
++	const uint8_t *__restrict r0 = r[0], *__restrict r1 = r[1], *__restrict r2 = r[2], *__restrict r3 = r[3],
++		      *__restrict r4 = r[4];
++	uint16_t *__restrict t = tmp;
++	for (unsigned int x = 0; x < width; x++)
++		t[x] = static_cast<uint16_t>(r0[x] + r4[x] + 4 * (r1[x] + r3[x]) + 6 * r2[x]);
++	auto px = [&](unsigned int i) {
++		const unsigned int a = i >= 8 ? i - 8 : (i & 1);
++		const unsigned int b = i >= 4 ? i - 4 : (i & 1);
++		const unsigned int d = i + 4 < width ? i + 4 : width - 2 + (i & 1);
++		const unsigned int e = i + 8 < width ? i + 8 : width - 2 + (i & 1);
++		const int f = static_cast<int>((t[a] + t[e] + 4 * (t[b] + t[d]) + 6 * t[i] + 128) >> 8);
++		const int c = r2[i];
++		const int dl = std::clamp(((f - c) * strength256) >> 8, -limit, limit);
++		out[i] = static_cast<uint8_t>(c + dl);
++	};
++	const unsigned int x0 = std::min(8U, width), x1 = width > 16 ? width - 8 : x0;
++	for (unsigned int i = 0; i < x0; i++)
++		px(i);
++	for (unsigned int x = x0; x < x1; x++) {
++		const int f = (t[x - 8] + t[x + 8] + 4 * (t[x - 4] + t[x + 4]) + 6 * t[x] + 128) >> 8;
++		const int c = r2[x];
++		int dl = ((f - c) * strength256) >> 8;
++		dl = dl < -limit ? -limit : (dl > limit ? limit : dl);
++		out[x] = static_cast<uint8_t>(c + dl);
++	}
++	for (unsigned int i = std::max(x1, x0); i < width; i++)
++		px(i);
++}
++
++/*
++ * A6L 0112 detail/NR gain table (camera-iq README "Blacks and grain"): knots at analogue gain 1, 2, 4, 8, 16,
++ * interpolated on log2 gain. th in codes.
++ */
++struct A6lDetailKnots {
++	float a1[5], a2[5], th1[5], th2[5], m[5], k1[5], k2[5];
++};
++constexpr A6lDetailKnots kA6lDetail0112 = {
++	{ 0.60f, 0.60f, 0.50f, 0.50f, 0.35f },	/* a1 */
++	{ 2.00f, 2.00f, 1.70f, 1.25f, 0.80f },	/* a2 */
++	{ 0.25f, 0.35f, 0.70f, 2.40f, 3.60f },	/* th1 nominal */
++	{ 0.18f, 0.25f, 0.40f, 0.80f, 1.20f },	/* th2 nominal */
++	{ 1.00f, 1.00f, 1.20f, 2.00f, 2.00f },	/* th1 = m x measured sigma1 (clamped 0.6..1.6 x nominal) */
++	{ 0.00f, 0.00f, 0.25f, 0.80f, 0.85f },	/* k1 */
++	{ 0.00f, 0.00f, 0.00f, 0.50f, 0.60f },	/* k2 */
++};
++
++inline float a6lKnot(const float (&v)[5], float g)
++{
++	const float t = std::clamp(std::log2(g), 0.0f, 4.0f);
++	const int i = std::min(static_cast<int>(t), 3);
++	const float f = t - static_cast<float>(i);
++	return v[i] + (v[i + 1] - v[i]) * f;
++}
++
++/* 0112 parameters for gain g, sharp/lnr percent, fine-band noise estimate sigma1 (Q4, < 0 = none) */
++A6lDetailParams a6lDetailParams0112(float g, int sharpScale, int lnrScale, int sigma1)
++{
++	const A6lDetailKnots &K = kA6lDetail0112;
++	g = std::isfinite(g) && g > 1.0f ? g : 1.0f;
++	const float s = sharpScale / 100.0f, n = lnrScale / 100.0f;
++	A6lDetailParams p{};
++	p.a2 = std::min(static_cast<int>(std::lround(a6lKnot(K.a2, g) * s * 16.0f)), 96);
++	p.a1 = std::min(static_cast<int>(std::lround(a6lKnot(K.a1, g) * s * 16.0f)), 120 - p.a2);
++	const float th1n = a6lKnot(K.th1, g) * 16.0f;
++	const float th1 = sigma1 < 0 ? th1n : std::clamp(a6lKnot(K.m, g) * static_cast<float>(sigma1), 0.6f * th1n, 1.6f * th1n);
++	const float th2 = a6lKnot(K.th2, g) * 16.0f * th1 / th1n;
++	p.th1 = std::clamp(static_cast<int>(std::lround(th1)), 2, 64);
++	p.th2 = std::clamp(static_cast<int>(std::lround(th2)), 2, 64);
++	p.k1 = std::min(static_cast<int>(std::lround(a6lKnot(K.k1, g) * n * 16.0f)), 16);
++	p.k2 = std::min(static_cast<int>(std::lround(a6lKnot(K.k2, g) * n * 16.0f)), 16);
++	p.lim = 24 * 16;
++	return p;
++}
++
++/* fine-band noise from the |d1| histogram: 15th percentile / 0.1891 (Gaussian), Q4; -1 if empty */
++int a6lNoiseFromHist(const uint32_t *hist)
++{
++	uint64_t total = 0;
++	for (unsigned int i = 0; i < 256; i++)
++		total += hist[i];
++	if (total < 1000)
++		return -1;
++	const uint64_t want = (15 * total + 99) / 100;
++	uint64_t cum = 0;
++	for (unsigned int i = 0; i < 256; i++) {
++		cum += hist[i];
++		if (cum >= want)
++			return static_cast<int>(i * 1000 / 189);
++	}
++	return 255 * 1000 / 189;
++}
++
+ int openSubdevByName(const std::string &name)
+ {
+ 	DIR *dir = opendir("/sys/class/video4linux");
+@@ -327,6 +462,22 @@
+ 	return true;
+ }
+ 
++bool A6lVfeIspControls::readNoise(int &nr) const
++{
++	if (fd_ < 0 || !hasNr_)
++		return false;
++	struct v4l2_ext_control c = {};
++	c.id = kCidIspNoise;
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = 1;
++	cs.controls = &c;
++	if (ioctl(fd_, VIDIOC_G_EXT_CTRLS, &cs) < 0)
++		return false;
++	nr = c.value;
++	return true;
++}
++
+ A6lVfeIspControls::~A6lVfeIspControls()
+ {
+ 	if (fd_ >= 0)
+@@ -557,7 +708,23 @@
+ 			detailMode_ = atoi(dprop);
+ #endif
+ 	}
+-	detailMode_ = std::clamp(detailMode_, 0, 2);
++	detailMode_ = std::clamp(detailMode_, 0, 3);
++	/* A6L 0112 */
++	lnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LNR", "persist.vendor.a6l.hwisp.lnr", 100), 0, 200);
++	cnrScale_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_CNR", "persist.vendor.a6l.hwisp.cnr", 100), 0, 200);
++	toeOverride_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_TOE", "persist.vendor.a6l.hwisp.toe", -1), -1, 1000);
++	softToe_ = a6lKnob("LIBCAMERA_A6L_HWISP_SOFTTOE", "persist.vendor.a6l.hwisp.softtoe", 1) != 0;
++	abfFix_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABFFIX", "persist.vendor.a6l.hwisp.abffix", 1) != 0;
++	noiseQ4_ = -1;
++	lastNoiseLog_ = -1;
++	nrTarget_ = -1;
++	nrSession_ = -1;
++	if (controls_->valid() && controls_->hasNoiseFilters() && !controls_->readNoise(nrSession_))
++		nrSession_ = -1;
++	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
++			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
++			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF session "
++			   << nrSession_ << (abfFix_ ? " (strength fix on)" : " (strength fix off)");
+ 	threads_ = 4;
+ 	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
+ 		threads_ = std::clamp(atoi(env), 1, 8);
+@@ -605,6 +772,8 @@
+ 		const float b = std::clamp(blg - k / gg, 0.0f, blMin);
+ 		s.black8 = b * 255.0f;
+ 		s.toe = b < 0.99f ? std::clamp(k / (1.0f - b), 0.0f, 0.2f) : 0.0f;
++		if (toeOverride_ >= 0)
++			s.toe = toeOverride_ / 10000.0f;	/* A6L 0112 */
+ 	}
+ 	s.gains = params.gains;
+ 	s.ccm = params.combinedMatrix;
+@@ -619,14 +788,28 @@
+ 		for (unsigned int c = 0; c < 3; c++)
+ 			ccm[r * 3 + c] = std::clamp<int>(std::lround(s.ccm[r][c] * 128.0f), -2048, 2047);
+ 
+-	/* debayer_cpu.cpp updateGammaTable(): S-curve tan(contrast*pi/4) exponent, then ^gamma */
++	/*
++	 * debayer_cpu.cpp updateGammaTable(): S-curve tan(contrast*pi/4) exponent, then ^gamma.
++	 * A6L 0112 (toe > 0 and softtoe): quadratic toe (x^2 / 4t below 2t, x - t above) instead of 0105's hard
++	 * max(0, x - t), and a soft slope limit near black, v = (C^-4 + (kToeSlope u)^-4)^(-1/4): the power curve alone
++	 * has an infinite slope at 0 and turned the dark floor (veil, black plastic) into 25-35 codes.
++	 */
++	constexpr double kToeSlope = 4.0;
++	const double toe = s.toe;
++	const bool softToe = softToe_ && toe > 0.0;
+ 	std::array<uint16_t, 512> lut;
+ 	for (unsigned int i = 0; i < kLutEntries; i++) {
+ 		double x = i / 512.0;
+-		x = s.toe > 0.0f ? std::max(0.0, (x - s.toe) / (1.0 - s.toe)) : x;	/* A6L 0105 post-WB black point */
++		if (softToe)
++			x = (x < 2.0 * toe ? x * x / (4.0 * toe) : x - toe) / (1.0 - toe);
++		else
++			x = toe > 0.0 ? std::max(0.0, (x - toe) / (1.0 - toe)) : x;	/* A6L 0105 post-WB black point */
++		const double u = x;
+ 		const double e = params.contrastExp;
+ 		x = x < 0.5 ? 0.5 * std::pow(x / 0.5, e) : 1.0 - 0.5 * std::pow((1.0 - x) / 0.5, e);
+-		const double v = std::pow(x, static_cast<double>(params.gamma));
++		double v = std::pow(x, static_cast<double>(params.gamma));
++		if (softToe)
++			v = u > 0.0 && v > 0.0 ? std::pow(std::pow(v, -4.0) + std::pow(kToeSlope * u, -4.0), -0.25) : 0.0;
+ 		s.lutNorm[i] = static_cast<float>(v);
+ 		lut[i] = static_cast<uint16_t>(std::clamp<long>(std::lround(16383.0 * v), 0, 16383));
+ 	}
+@@ -743,11 +926,16 @@
+ 	/* A6L 0111: two-scale detail enhancer parameters (detailMode_ 0 keeps the 0107 sharpener above) */
+ 	A6lDetailParams detail{};
+ 	const bool useDetail = detailMode_ > 0 && sharpScale_ > 0 && w >= 9 && size_.height >= 9;
+-	if (useDetail) {
++	if (useDetail && detailMode_ == 2) {
++		/* A6L 0112: revised table, band shrink, coring from the measured noise */
++		detail = a6lDetailParams0112(params.analogueGain, sharpScale_, lnrScale_, noiseQ4_);
++		sharpQ8 = detail.a1 + detail.a2 + 8 * detail.k1 + 256 * detail.th1;	/* change detector for the log */
++		sharpTh = detail.th1;
++	} else if (useDetail) {
+ 		const float g = std::isfinite(params.analogueGain) && params.analogueGain > 1.0f ? params.analogueGain : 1.0f;
+ 		const float t = std::clamp(std::log2(g / 2.0f) / 3.0f, 0.0f, 1.0f);	/* 0 at <= 2x, 1 at >= 16x */
+ 		const float s = sharpScale_ / 100.0f;
+-		const float a1 = detailMode_ == 1 ? 0.9f * (1.0f - 0.6f * t) * s : 0.6f * (1.0f - 0.65f * t) * s;
++		const float a1 = detailMode_ == 1 ? 0.9f * (1.0f - 0.6f * t) * s : 0.6f * (1.0f - 0.65f * t) * s;	/* 3 = 0111 */
+ 		const float a2 = detailMode_ == 1 ? 0.0f : 2.0f * (1.0f - 0.4f * t) * s;
+ 		/* Q4 amounts; a1 + a2 <= 128 keeps the kernel's int16 accumulator in range (300 % uses at most 125) */
+ 		detail.a2 = std::min(static_cast<int>(std::lround(a2 * 16.0f)), 96);
+@@ -762,20 +950,38 @@
+ 		if (useDetail)
+ 			LOG(Debayer, Info) << "A6L_HWISP: detail mode " << detailMode_ << " fine " << detail.a1 << "/16 mid "
+ 					   << detail.a2 << "/16 coring " << detail.th1 << "/" << detail.th2
++					   << " shrink " << detail.k1 << "/" << detail.k2 << " noise " << noiseQ4_
+ 					   << " (1/16 code) (gain " << params.analogueGain << ", scale " << sharpScale_ << "%)";
+ 		else
+ 			LOG(Debayer, Info) << "A6L_HWISP: luma sharpen " << sharpQ8 << "/256 threshold " << sharpTh
+ 					   << " (gain " << params.analogueGain << ", scale " << sharpScale_ << "%)";
+ 		lastSharp_ = sharpQ8;
+ 	}
++	/* A6L 0112: second (a trous) chroma pass from 4x gain, full at 8x */
++	int chroma2 = 0;
++	if (chroma && cnrScale_ > 0 && uvRows >= 16 && w >= 32) {
++		const float g = std::isfinite(params.analogueGain) && params.analogueGain > 1.0f ? params.analogueGain : 1.0f;
++		const float t2 = std::clamp(std::log2(g / 4.0f), 0.0f, 1.0f);
++		chroma2 = std::clamp<int>(std::lround(chromaStrength * t2 * cnrScale_ / 100.0f), 0, 256);
++	}
++	const int chromaLimit2 = std::max(1, chromaLimit * 2 / 3);
++	if (chroma2 > 0)
++		chromaPass_.resize(static_cast<size_t>(uvRows) * w);
++	uint8_t *const uvOut = chroma2 > 0 ? chromaPass_.data() : dstUV;
++	const size_t uvOutStride = chroma2 > 0 ? w : outStride;
++	const unsigned int nParts = std::clamp(threads_, 1U, 8U);
++	std::vector<std::array<uint32_t, 256>> hists(useDetail && detailMode_ == 2 ? nParts : 0);
++	for (auto &hh : hists)
++		hh.fill(0);
+ 	auto band = [&, srcY, srcUV, dstY, dstUV](unsigned int part, unsigned int parts) {
+ 		const unsigned int y0 = size_.height * part / parts, y1 = size_.height * (part + 1) / parts;
+ 		const unsigned int h = size_.height;
++		uint32_t *hist = hists.empty() ? nullptr : hists[part].data();
+ 		if (useDetail) {
+-			if (detail.a2 > 0)
+-				a6lDetailBand<true>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail);
++			if (detail.a2 > 0 || detail.k2 > 0)
++				a6lDetailBand<true>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail, hist);
+ 			else
+-				a6lDetailBand<false>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail);
++				a6lDetailBand<false>(srcY, inputStride_, dstY, outStride, w, h, y0, y1, detail, hist);
+ 		}
+ 		for (unsigned int y = y0; y < y1 && !useDetail; y++) {
+ 			const uint8_t *c = srcY + static_cast<size_t>(y) * inputStride_;
+@@ -806,19 +1012,54 @@
+ 				const int yy = std::clamp(static_cast<int>(y) + k, 0, static_cast<int>(uvRows) - 1);
+ 				r[k + 2] = slot(yy);
+ 			}
+-			a6l_chroma_denoise_row_fast(r, dstUV + y * outStride, size_.width, tmp.data(), chromaStrength,
++			a6l_chroma_denoise_row_fast(r, uvOut + y * uvOutStride, size_.width, tmp.data(), chromaStrength,
+ 						    chromaLimit);
+ 		}
+ 	};
+ 	{
+-		const unsigned int parts = std::clamp(threads_, 1U, 8U);
+ 		std::vector<std::thread> workers;
+-		for (unsigned int i = 1; i < parts; i++)
+-			workers.emplace_back(band, i, parts);
+-		band(0, parts);
++		for (unsigned int i = 1; i < nParts; i++)
++			workers.emplace_back(band, i, nParts);
++		band(0, nParts);
+ 		for (auto &t : workers)
+ 			t.join();
+ 	}
++	if (chroma2 > 0) {
++		/* A6L 0112: second pass, first-pass plane (chromaPass_) -> output buffer */
++		auto band2 = [&, dstUV](unsigned int part, unsigned int parts2) {
++			const unsigned int u0 = uvRows * part / parts2, u1 = uvRows * (part + 1) / parts2;
++			std::vector<uint16_t> tmp(w);
++			const int last = static_cast<int>(uvRows) - 1;
++			for (unsigned int y = u0; y < u1; y++) {
++				const uint8_t *r[5];
++				for (int k = -2; k <= 2; k++)
++					r[k + 2] = chromaPass_.data() +
++						   static_cast<size_t>(std::clamp(static_cast<int>(y) + 2 * k, 0, last)) * w;
++				a6lChromaDilatedRow(r, dstUV + y * outStride, w, tmp.data(), chroma2, chromaLimit2);
++			}
++		};
++		std::vector<std::thread> workers;
++		for (unsigned int i = 1; i < nParts; i++)
++			workers.emplace_back(band2, i, nParts);
++		band2(0, nParts);
++		for (auto &t : workers)
++			t.join();
++	}
++	if (!hists.empty()) {
++		/* A6L 0112: fine-band noise of this frame, used for the next frames' coring/shrink thresholds */
++		std::array<uint32_t, 256> all{};
++		for (const auto &hh : hists)
++			for (unsigned int i = 0; i < 256; i++)
++				all[i] += hh[i];
++		const int n = a6lNoiseFromHist(all.data());
++		if (n >= 0)
++			noiseQ4_ = noiseQ4_ < 0 ? n : (3 * noiseQ4_ + n + 2) / 4;
++		if (noiseQ4_ >= 0 && (lastNoiseLog_ < 0 || (frames_ % 150 == 0 && std::abs(noiseQ4_ - lastNoiseLog_) >= 2))) {
++			LOG(Debayer, Info) << "A6L_HWISP: luma noise " << noiseQ4_ << "/16 code, chroma pass 2 " << chroma2
++					   << "/256 limit " << chromaLimit2 << " (gain " << params.analogueGain << ")";
++			lastNoiseLog_ = noiseQ4_;
++		}
++	}
+ 	if ((chromaStrength > 0) != (lastChroma_ > 0) || (frames_ % 150 == 0 && chromaStrength != lastChroma_)) {
+ 		LOG(Debayer, Info) << "A6L_HWISP: chroma denoise " << chromaStrength << "/256 limit " << chromaLimit
+ 				   << " (gain " << params.analogueGain << ")";
+@@ -841,12 +1082,22 @@
+ 		int nr = a6lNoiseStrength(params.analogueGain, nrScale_);
+ 		nr = (nr + 8) & ~15;	/* 16-step quantisation: no register traffic for small gain changes */
+ 		const int bpc = nrScale_ > 0 ? std::max(nr, 64) : 0;
++		nrTarget_ = nr;
++		/*
++		 * A6L 0112: kernel 0004 latches the ABF noise LUT at stream start (nrSession_) and then only sets the blend
++		 * register to 80 nr / nrSession_, which is abf48's noise-PRESERVE weight: a higher control value weakened
++		 * the filter, 0 made it maximal. Write nrSession_^2 / target instead (blend 80 nrSession_ / target);
++		 * stop() restores the true target for the next stream start.
++		 */
++		if (abfFix_ && nrSession_ > 0)
++			nr = std::clamp<int>(std::lround(static_cast<double>(nrSession_) * nrSession_ / std::max(nr, 16)), 1, 255);
+ 		const bool changed = nr != controlsNr_ || bpc != controlsBpc_;
+ 		if (!changed) {
+ 		} else if (controls_->applyNoise(std::min(nr, 255), std::min(bpc, 255))) {
+ 			if (frames_ <= 8 || frames_ % 30 == 0)
+ 				LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << nr << " bpc " << bpc << " (gain "
+-						   << params.analogueGain << ", scale " << nrScale_ << "%)";
++						   << params.analogueGain << ", scale " << nrScale_ << "%, target " << nrTarget_
++						   << ", session " << nrSession_ << ")";
+ 			controlsNr_ = nr;
+ 			controlsBpc_ = bpc;
+ 			nrFailures_ = 0;
+@@ -863,6 +1114,15 @@
+ void DebayerHwIsp::stop()
+ {
+ 	LOG(Debayer, Info) << "A6L_HWISP: stop after " << frames_ << " frames";
++	/* A6L 0112: leave the true ABF strength for the LUT the kernel latches at the next stream start */
++	if (abfFix_ && nrSession_ > 0 && nrTarget_ >= 0 && controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
++		const int bpc = controlsBpc_ >= 0 ? controlsBpc_ : (nrScale_ > 0 ? std::max(nrTarget_, 64) : 0);
++		if (controls_->applyNoise(std::min(nrTarget_, 255), std::min(bpc, 255))) {
++			controlsNr_ = nrTarget_;
++			LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << nrTarget_ << " for the next stream start";
++		}
++	}
++	nrSession_ = -1;
+ 	inputMappings_.clear();
+ 	outputMappings_.clear();
+ }
+--- a/src/libcamera/software_isp/debayer_hwisp.h	2026-10-09 13:16:33.881230319 +0200
++++ b/src/libcamera/software_isp/debayer_hwisp.h	2026-10-09 13:16:33.882300285 +0200
+@@ -54,6 +54,8 @@
+ 	void invalidate() { first_ = true; nr_ = -1; bpc_ = -1; }
+ 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
+ 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
++	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
++	bool readNoise(int &nr) const;
+ 
+ private:
+ 	int fd_ = -1;
+@@ -119,7 +121,18 @@
+ 	int nrScale_ = 100;		/* persist.vendor.a6l.hwisp.nr, percent */
+ 	int sharpScale_ = 100;		/* A6L 0107: persist.vendor.a6l.hwisp.sharp, percent (0 = off) */
+ 	int lastSharp_ = -1;
+-	int detailMode_ = 2;		/* A6L 0111: persist.vendor.a6l.hwisp.detail, 2 two-scale, 1 fine, 0 = 0107 */
++	int detailMode_ = 2;		/* A6L 0111/0112: persist.vendor.a6l.hwisp.detail, 2 0112, 3 0111, 1 fine, 0 = 0107 */
++	/* A6L 0112 */
++	int lnrScale_ = 100;		/* persist.vendor.a6l.hwisp.lnr: luma band shrink, percent */
++	int cnrScale_ = 100;		/* persist.vendor.a6l.hwisp.cnr: second chroma pass, percent */
++	int toeOverride_ = -1;		/* persist.vendor.a6l.hwisp.toe: 1/10000 linear, -1 = tuning */
++	bool softToe_ = true;		/* persist.vendor.a6l.hwisp.softtoe */
++	bool abfFix_ = true;		/* persist.vendor.a6l.hwisp.abffix */
++	int noiseQ4_ = -1;		/* fine-band luma noise estimate (EMA over frames), 1/16 code */
++	int nrSession_ = -1;		/* ABF control value latched by the kernel at this stream start */
++	int nrTarget_ = -1;		/* ABF strength wanted for the current gain */
++	int lastNoiseLog_ = -1;
++	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */
+ 	unsigned int nrFailures_ = 0;
+ 	int lastChroma_ = -1;
+ 	int controlsNr_ = -1;

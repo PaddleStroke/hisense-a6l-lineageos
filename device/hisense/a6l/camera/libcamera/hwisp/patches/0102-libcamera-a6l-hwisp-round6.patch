@@ -1,0 +1,505 @@
+diff -ruN a/include/libcamera/internal/a6l_chroma_denoise_neon.h b/include/libcamera/internal/a6l_chroma_denoise_neon.h
+--- a/include/libcamera/internal/a6l_chroma_denoise_neon.h
++++ b/include/libcamera/internal/a6l_chroma_denoise_neon.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++/*
++ * A6L hw-ISP round 6: NEON version of a6l_chroma_denoise_row() (a6l_chroma_denoise.h, camera round 3), same maths
++ * (5x5 binomial on the interleaved CbCr row, blend by strength/256, change clamped to +-limit) up to the rounding of
++ * the blend (arithmetic shift instead of truncating division: at most 1 code). The scalar version measured 24 ms on
++ * a 2880x1078 plane on the phone (poorly auto-vectorised); this one does 16 bytes per step.
++ */
++
++#include <stdint.h>
++
++#include "libcamera/internal/a6l_chroma_denoise.h"
++
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++static inline void a6l_chroma_denoise_row_fast(const uint8_t *const r[5], uint8_t *out, unsigned int width,
++					       uint16_t *tmp, int strength256, int limit)
++{
++#if defined(__aarch64__)
++	if (width < 32) {
++		a6l_chroma_denoise_row(r, out, width, tmp, strength256, limit);
++		return;
++	}
++	const uint8_t *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3], *r4 = r[4];
++	unsigned int x = 0;
++	/* vertical [1 4 6 4 1] into tmp (u16, max 16 x 255) */
++	for (; x + 16 <= width; x += 16) {
++		const uint8x16_t a = vld1q_u8(r0 + x), b = vld1q_u8(r1 + x), c = vld1q_u8(r2 + x);
++		const uint8x16_t d = vld1q_u8(r3 + x), e = vld1q_u8(r4 + x);
++		uint16x8_t lo = vaddl_u8(vget_low_u8(a), vget_low_u8(e));
++		uint16x8_t hi = vaddl_u8(vget_high_u8(a), vget_high_u8(e));
++		const uint16x8_t bdl = vaddl_u8(vget_low_u8(b), vget_low_u8(d));
++		const uint16x8_t bdh = vaddl_u8(vget_high_u8(b), vget_high_u8(d));
++		lo = vmlaq_n_u16(lo, bdl, 4);
++		hi = vmlaq_n_u16(hi, bdh, 4);
++		lo = vmlal_u8(lo, vget_low_u8(c), vdup_n_u8(6));
++		hi = vmlal_u8(hi, vget_high_u8(c), vdup_n_u8(6));
++		vst1q_u16(tmp + x, lo);
++		vst1q_u16(tmp + x + 8, hi);
++	}
++	for (; x < width; x++)
++		tmp[x] = static_cast<uint16_t>(r0[x] + 4 * r1[x] + 6 * r2[x] + 4 * r3[x] + r4[x]);
++
++	/* horizontal [1 4 6 4 1] per channel (taps 2 bytes apart), blend, clamp */
++	const int16x8_t vlim = vdupq_n_s16(static_cast<int16_t>(limit));
++	const int16x8_t vnlim = vdupq_n_s16(static_cast<int16_t>(-limit));
++	const int16x4_t vs = vdup_n_s16(static_cast<int16_t>(strength256));
++	x = 4;
++	for (; x + 8 <= width - 4; x += 8) {
++		uint16x8_t s = vaddq_u16(vld1q_u16(tmp + x - 4), vld1q_u16(tmp + x + 4));
++		s = vmlaq_n_u16(s, vaddq_u16(vld1q_u16(tmp + x - 2), vld1q_u16(tmp + x + 2)), 4);
++		s = vmlaq_n_u16(s, vld1q_u16(tmp + x), 6);
++		const int16x8_t f = vreinterpretq_s16_u16(vrshrq_n_u16(s, 8));
++		const int16x8_t cur = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r2 + x)));
++		const int16x8_t dlt = vsubq_s16(f, cur);
++		const int32x4_t pl = vmull_s16(vget_low_s16(dlt), vs);
++		const int32x4_t ph = vmull_s16(vget_high_s16(dlt), vs);
++		int16x8_t d = vcombine_s16(vshrn_n_s32(pl, 8), vshrn_n_s32(ph, 8));
++		d = vmaxq_s16(vminq_s16(d, vlim), vnlim);
++		vst1_u8(out + x, vqmovun_s16(vaddq_s16(cur, d)));
++	}
++	/* borders (4 bytes each side) and the tail: scalar, same replication rule as a6l_chroma_denoise_row() */
++	auto px = [&](unsigned int i) {
++		const unsigned int a = i >= 4 ? i - 4 : (i & 1);
++		const unsigned int b = i >= 2 ? i - 2 : (i & 1);
++		const unsigned int d = i + 2 < width ? i + 2 : width - 2 + (i & 1);
++		const unsigned int e = i + 4 < width ? i + 4 : width - 2 + (i & 1);
++		const unsigned int sum = tmp[a] + 4 * tmp[b] + 6 * tmp[i] + 4 * tmp[d] + tmp[e];
++		const int c = r2[i];
++		int dl = (static_cast<int>((sum + 128) >> 8) - c) * strength256 / 256;
++		dl = dl < -limit ? -limit : (dl > limit ? limit : dl);
++		out[i] = static_cast<uint8_t>(c + dl);
++	};
++	for (unsigned int i = 0; i < 4; i++)
++		px(i);
++	for (; x < width; x++)
++		px(x);
++#else
++	a6l_chroma_denoise_row(r, out, width, tmp, strength256, limit);
++#endif
++}
+diff -ruN a/include/libcamera/internal/a6l_hwisp.h b/include/libcamera/internal/a6l_hwisp.h
+--- a/include/libcamera/internal/a6l_hwisp.h
++++ b/include/libcamera/internal/a6l_hwisp.h
+@@ -47,9 +47,11 @@
+  * Per camera: only sensors in the list use the PIX path; the others keep RDI + the CPU soft ISP (the PIX line
+  * is skipped for them), so selecting the front or wide camera never depends on PIX support.
+  * List: LIBCAMERA_A6L_HWISP_SENSORS (environment) or persist.vendor.a6l.hwisp.sensors (property), comma
+- * separated sensor-name substrings, or "all". Default "imx576": the main camera, the one validated on VFE0
+- * PIX (the front S5K3T1 mode failed the VFE pixel-clock check on VFE1; neither secondary camera was streamed
+- * through PIX).
++ * separated sensor-name substrings, or "all".
++ * Default (round 6): all three cameras when the kernel has the PIX link-rate clock fix (camss patch 0004,
++ * parameter a6l_pix_linkcap: the S5K3T1 driver reports its 799.6 MHz VT pixel rate, which the upstream VFE clock
++ * check refused on the PIX line), otherwise "imx576" (the main camera, the one validated before round 6).
++ * All cameras share VFE0 PIX (one camera streams at a time).
+  */
+ inline bool a6lHwIspForSensor(const char *name)
+ {
+@@ -57,6 +59,12 @@
+ 		return false;
+ 
+ 	char list[96] = "imx576";
++	if (FILE *f = fopen("/sys/module/qcom_camss/parameters/a6l_pix_linkcap", "re")) {
++		char v[8] = {};
++		if (fgets(v, sizeof(v), f) && atoi(v) > 0)
++			strncpy(list, "imx576,s5k3t1,hi846", sizeof(list) - 1);
++		fclose(f);
++	}
+ 	const char *env = getenv("LIBCAMERA_A6L_HWISP_SENSORS");
+ 	if (env && env[0]) {
+ 		strncpy(list, env, sizeof(list) - 1);
+@@ -77,4 +85,25 @@
+ 	return false;
+ }
+ 
++/*
++ * A6L round 6: lowest frame rate the IPA may use to lengthen the exposure in low light on the PIX path
++ * (FrameDurationLimits maximum; the IPA tuning key Agc.maxFrameDuration decides whether it does).
++ * LIBCAMERA_A6L_HWISP_MINFPS or persist.vendor.a6l.hwisp.minfps, default 15; 30 = fixed 30 fps.
++ */
++inline int a6lHwIspMinFps()
++{
++	int fps = 15;
++	const char *env = getenv("LIBCAMERA_A6L_HWISP_MINFPS");
++	if (env && env[0]) {
++		fps = atoi(env);
++	} else {
++#if defined(__ANDROID__)
++		char prop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.minfps", prop) > 0 && prop[0])
++			fps = atoi(prop);
++#endif
++	}
++	return fps < 1 ? 1 : (fps > 30 ? 30 : fps);
++}
++
+ } /* namespace libcamera */
+diff -ruN a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -31,6 +31,8 @@
+ 	 */
+ 	float chromaDenoise = 0.0f;
+ 	float chromaDenoiseLimit = 6.0f;
++	/* A6L round 6: AE analogue gain (VFE noise filter strength on the hw-ISP path); 1.0 from an older IPA */
++	float analogueGain = 1.0f;
+ };
+ 
+ } /* namespace libcamera */
+diff -ruN a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -381,6 +381,13 @@
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 	int64_t frameDuration_ = 0;
++	/* A6L round 6: per-frame duration from the delayed VBLANK (IPA low-light frame extension) */
++	struct A6lTiming {
++		bool valid = false;
++		int64_t pixelRate = 0;
++		int64_t lineLength = 0;
++		int64_t height = 0;
++	} a6lTiming_;
+ 	uint32_t qualityFrame_ = 0;
+ 
+ private:
+@@ -609,6 +616,13 @@
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
+ 	};
++	/*
++	 * A6L round 6: on the VFE PIX path the IPA may lengthen the frame (VBLANK) in low light so the exposure can
++	 * exceed 1/30 s. Priority write: the new VBLANK (which widens the driver's exposure range) is applied
++	 * before the exposure of the same frame.
++	 */
++	if (a6lHw_ && sensor_->controls().count(V4L2_CID_VBLANK))
++		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+ 	LOG(SimplePipeline, Debug)
+@@ -1017,8 +1031,20 @@
+ 				<< " waiting_requests=" << conversionQueue_.size();
+ 		request->_d()->metadata().set(controls::SensorTimestamp,
+ 					      buffer->metadata().timestamp);
+-		if (frameDuration_)
+-			request->_d()->metadata().set(controls::FrameDuration, frameDuration_);
++		int64_t duration = frameDuration_;
++		if (a6lTiming_.valid) {
++			/* A6L round 6: the frame length this frame was exposed with (VBLANK may follow the AE) */
++			const ControlList timing = delayedCtrls_->get(buffer->metadata().sequence);
++			const ControlValue &vb = timing.get(V4L2_CID_VBLANK);
++			if (vb.type() == ControlTypeInteger32) {
++				const int64_t lines = a6lTiming_.height + vb.get<int32_t>();
++				if (lines > 0)
++					duration = (a6lTiming_.lineLength * lines * 1000000 + a6lTiming_.pixelRate - 1) /
++						   a6lTiming_.pixelRate;
++			}
++		}
++		if (duration)
++			request->_d()->metadata().set(controls::FrameDuration, duration);
+ 	}
+ 
+ 	/*
+@@ -1755,10 +1781,19 @@
+ 		/* Match the Android HAL's 30 fps cap using real sensor blanking. */
+ 		const int64_t targetLines = (pixelRate + lineLength * 30 - 1) /
+ 					    (lineLength * 30);
+-		if (frameLength < targetLines) {
++		/* A6L round 6: hw-ISP path, back to max(mode default, 30 fps) (the AE may have lengthened it) */
++		int64_t a6lBaseLines = 0;
++		if (data->a6lHw_) {
++			const ControlInfo &vb = data->sensor_->controls().at(V4L2_CID_VBLANK);
++			a6lBaseLines = std::min<int64_t>(std::max<int64_t>(format.size.height + vb.def().get<int32_t>(),
++									   targetLines),
++							 format.size.height + vb.max().get<int32_t>());
++		}
++		if (frameLength < targetLines || (a6lBaseLines && frameLength != a6lBaseLines)) {
+ 			const ControlInfo &vblank = data->sensor_->controls().at(V4L2_CID_VBLANK);
+-			const int32_t lines = std::min<int64_t>(
+-				targetLines - format.size.height, vblank.max().get<int32_t>());
++			const int32_t lines = a6lBaseLines ? static_cast<int32_t>(a6lBaseLines - format.size.height)
++							   : std::min<int64_t>(targetLines - format.size.height,
++									       vblank.max().get<int32_t>());
+ 			ControlList blanking(data->sensor_->controls());
+ 			blanking.set(V4L2_CID_VBLANK, lines);
+ 			ret = data->sensor_->setControls(&blanking);
+@@ -1776,8 +1811,29 @@
+ 		for (const auto &entry : data->controlInfo_)
+ 			controls.insert(entry);
+ 		const int64_t duration = data->frameDuration_;
++		int64_t maxDuration = duration;
++		data->a6lTiming_ = {};
++		if (data->a6lHw_) {
++			/*
++			 * A6L round 6: the exposure range the IPA configures from must match the 30 fps VBLANK set above
++			 * (the driver widened it when VBLANK changed, the cached ControlInfoMap still has the range of the
++			 * mode default), and the IPA may lengthen the frame in low light down to
++			 * persist.vendor.a6l.hwisp.minfps (default 15; 30 = never). Report that range.
++			 */
++			data->sensor_->device()->updateControlInfo();
++			const int minFps = a6lHwIspMinFps();
++			const auto vbIt = data->sensor_->controls().find(V4L2_CID_VBLANK);
++			if (minFps > 0 && minFps < 30 && vbIt != data->sensor_->controls().end()) {
++				const int64_t maxLines = format.size.height + vbIt->second.max().get<int32_t>();
++				const int64_t sensorMax = (lineLength * maxLines * 1000000) / pixelRate;
++				maxDuration = std::max(duration, std::min<int64_t>(sensorMax, 1000000 / minFps));
++			}
++			data->a6lTiming_ = { true, pixelRate, lineLength, static_cast<int64_t>(format.size.height) };
++			LOG(SimplePipeline, Info) << "A6L_HWISP: frame duration " << duration << "-" << maxDuration
++						  << " us (line " << lineLength << " px, " << pixelRate << " Hz)";
++		}
+ 		controls.insert_or_assign(&controls::FrameDurationLimits,
+-			ControlInfo(duration, duration, duration));
++			ControlInfo(duration, maxDuration, duration));
+ 		data->controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
+ 	}
+ 
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.cpp b/src/libcamera/software_isp/debayer_hwisp.cpp
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -12,14 +12,19 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#include <thread>
+ #include <unistd.h>
+ 
+ #include <linux/v4l2-controls.h>
+ #include <linux/videodev2.h>
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
+ 
+ #include <libcamera/base/log.h>
+ #include <libcamera/formats.h>
+ 
++#include "libcamera/internal/a6l_chroma_denoise_neon.h"
+ #include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+@@ -35,6 +40,22 @@
+ constexpr uint32_t kCidIspGamma = kCidIspBase + 2;
+ constexpr uint32_t kCidIspLut = kCidIspBase + 3;
+ constexpr uint32_t kCidIspCcm0 = kCidIspBase + 0x10;
++/* camss 0004 (round 6): VFE noise filters, 0 = off, 1..255 strength */
++constexpr uint32_t kCidIspNoise = kCidIspBase + 4;
++constexpr uint32_t kCidIspBpc = kCidIspBase + 5;
++
++/*
++ * VFE noise filter strength from the analogue gain: off up to 1.4x, then 64 per doubling
++ * (2x = 32, 4x = 96, 8x = 160, 16x = 224), times scale percent. BPC threshold follows the same curve with a floor
++ * (hot pixels exist at every gain, more with long exposures).
++ */
++int a6lNoiseStrength(float gain, int scale)
++{
++	if (!(gain > 1.4f) || scale <= 0)
++		return 0;
++	const double s = 64.0 * std::log2(gain / 1.4f) + 32.0;
++	return std::clamp<int>(std::lround(s * scale / 100.0), 0, 255);
++}
+ constexpr unsigned int kLutEntries = 512;
+ 
+ int openSubdevByName(const std::string &name)
+@@ -88,8 +109,37 @@
+ 	struct v4l2_queryctrl q = {};
+ 	q.id = kCidIspLut;
+ 	hasLut_ = ioctl(fd_, VIDIOC_QUERYCTRL, &q) == 0;
++	q = {};
++	q.id = kCidIspNoise;
++	hasNr_ = ioctl(fd_, VIDIOC_QUERYCTRL, &q) == 0;
+ 	LOG(Debayer, Info) << "A6L_HWISP: controls on " << entityName
+-			   << (hasLut_ ? " (custom gamma LUT)" : " (sRGB LUT only, kernel without 0002)");
++			   << (hasLut_ ? " (custom gamma LUT)" : " (sRGB LUT only, kernel without 0002)")
++			   << (hasNr_ ? " (VFE noise filters)" : " (no VFE noise filters, kernel without 0004)");
++}
++
++bool A6lVfeIspControls::applyNoise(int nr, int bpc)
++{
++	if (fd_ < 0 || !hasNr_)
++		return false;
++	if (nr == nr_ && bpc == bpc_)
++		return true;
++
++	struct v4l2_ext_control c[2] = {};
++	c[0].id = kCidIspNoise;
++	c[0].value = nr;
++	c[1].id = kCidIspBpc;
++	c[1].value = bpc;
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = 2;
++	cs.controls = c;
++	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
++		LOG(Debayer, Error) << "A6L_HWISP: noise filter controls failed: " << strerror(errno);
++		return false;
++	}
++	nr_ = nr;
++	bpc_ = bpc;
++	return true;
+ }
+ 
+ A6lVfeIspControls::~A6lVfeIspControls()
+@@ -265,6 +315,24 @@
+ 	lastParams_.reset();
+ 	frames_ = 0;
+ 	ctrlFailures_ = 0;
++	nrFailures_ = 0;
++	lastChroma_ = -1;
++	controlsNr_ = -1;
++	controlsBpc_ = -1;
++	nrScale_ = 100;
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_NR"); env && env[0]) {
++		nrScale_ = atoi(env);
++	} else {
++#if defined(__ANDROID__)
++		char prop[PROP_VALUE_MAX] = {};
++		if (__system_property_get("persist.vendor.a6l.hwisp.nr", prop) > 0 && prop[0])
++			nrScale_ = atoi(prop);
++#endif
++	}
++	nrScale_ = std::clamp(nrScale_, 0, 400);
++	threads_ = 4;
++	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
++		threads_ = std::clamp(atoi(env), 1, 8);
+ 
+ 	LOG(Debayer, Info) << "A6L_HWISP: " << size_ << " NV12, input stride " << inputStride_
+ 			   << ", output stride " << stride << ", LUT " << (sessionLutValid_ ? "custom" : "sRGB")
+@@ -403,13 +471,61 @@
+ 	}
+ 	stats_->processFrame(frame, 0, const_cast<MappedFrameBuffer &>(in));
+ 
+-	/* NV12 copy (row by row: input and output strides may differ) */
+-	for (unsigned int y = 0; y < size_.height; y++)
+-		memcpy(dstY + static_cast<size_t>(y) * outputConfig_.stride,
+-		       srcY + static_cast<size_t>(y) * inputStride_, size_.width);
+-	for (unsigned int y = 0; y < size_.height / 2; y++)
+-		memcpy(dstUV + static_cast<size_t>(y) * outputConfig_.stride,
+-		       srcUV + static_cast<size_t>(y) * inputStride_, size_.width);
++	/*
++	 * NV12 copy (row by row: input and output strides may differ). A6L round 6: the CbCr plane goes through the
++	 * camera round 3 chroma low-pass (5x5 binomial on the half-resolution plane, edge-limited; NEON) while it is
++	 * copied, strength from the IPA (Adjust chromaDenoise* keys, gain dependent). Copy and filter run in row bands
++	 * on threads_ threads (the capture memory is slow to read and the CPU runs without cpufreq scaling).
++	 */
++	const unsigned int uvRows = size_.height / 2;
++	const int chromaStrength = std::clamp<int>(std::lround(params.chromaDenoise * 256.0f), 0, 256);
++	const int chromaLimit = std::clamp<int>(std::lround(params.chromaDenoiseLimit), 0, 255);
++	const bool chroma = chromaStrength > 0 && chromaLimit > 0 && uvRows >= 4 && size_.width >= 32;
++	const size_t w = size_.width;
++	const size_t outStride = outputConfig_.stride;
++	auto band = [&, srcY, srcUV, dstY, dstUV](unsigned int part, unsigned int parts) {
++		const unsigned int y0 = size_.height * part / parts, y1 = size_.height * (part + 1) / parts;
++		for (unsigned int y = y0; y < y1; y++)
++			memcpy(dstY + y * outStride, srcY + static_cast<size_t>(y) * inputStride_, w);
++		const unsigned int u0 = uvRows * part / parts, u1 = uvRows * (part + 1) / parts;
++		if (!chroma) {
++			for (unsigned int y = u0; y < u1; y++)
++				memcpy(dstUV + y * outStride, srcUV + static_cast<size_t>(y) * inputStride_, w);
++			return;
++		}
++		std::vector<uint8_t> ring(5 * w);
++		std::vector<uint16_t> tmp(w);
++		auto slot = [&](int row) { return ring.data() + static_cast<size_t>(row % 5) * w; };
++		int loaded = std::max(static_cast<int>(u0) - 3, -1);
++		for (unsigned int y = u0; y < u1; y++) {
++			const int need = std::min(static_cast<int>(y) + 2, static_cast<int>(uvRows) - 1);
++			while (loaded < need) {
++				loaded++;
++				memcpy(slot(loaded), srcUV + static_cast<size_t>(loaded) * inputStride_, w);
++			}
++			const uint8_t *r[5];
++			for (int k = -2; k <= 2; k++) {
++				const int yy = std::clamp(static_cast<int>(y) + k, 0, static_cast<int>(uvRows) - 1);
++				r[k + 2] = slot(yy);
++			}
++			a6l_chroma_denoise_row_fast(r, dstUV + y * outStride, size_.width, tmp.data(), chromaStrength,
++						    chromaLimit);
++		}
++	};
++	{
++		const unsigned int parts = std::clamp(threads_, 1U, 8U);
++		std::vector<std::thread> workers;
++		for (unsigned int i = 1; i < parts; i++)
++			workers.emplace_back(band, i, parts);
++		band(0, parts);
++		for (auto &t : workers)
++			t.join();
++	}
++	if ((chromaStrength > 0) != (lastChroma_ > 0) || (frames_ % 150 == 0 && chromaStrength != lastChroma_)) {
++		LOG(Debayer, Info) << "A6L_HWISP: chroma denoise " << chromaStrength << "/256 limit " << chromaLimit
++				   << " (gain " << params.analogueGain << ")";
++		lastChroma_ = chromaStrength;
++	}
+ 
+ 	for (unsigned int i = 0; i < metadata.planes().size() && i < out.planes().size(); i++)
+ 		metadata.planes()[i].bytesused = out.planes()[i].size();
+@@ -422,6 +538,25 @@
+ 	active_ = pending_;
+ 	applyParams(params);
+ 
++	/* A6L round 6: VFE noise filters (ABF + BPC, kernel 0004) from the AE gain, written only when they change */
++	if (controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
++		int nr = a6lNoiseStrength(params.analogueGain, nrScale_);
++		nr = (nr + 8) & ~15;	/* 16-step quantisation: no register traffic for small gain changes */
++		const int bpc = nrScale_ > 0 ? std::max(nr, 64) : 0;
++		const bool changed = nr != controlsNr_ || bpc != controlsBpc_;
++		if (!changed) {
++		} else if (controls_->applyNoise(std::min(nr, 255), std::min(bpc, 255))) {
++			if (frames_ <= 8 || frames_ % 30 == 0)
++				LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << nr << " bpc " << bpc << " (gain "
++						   << params.analogueGain << ", scale " << nrScale_ << "%)";
++			controlsNr_ = nr;
++			controlsBpc_ = bpc;
++			nrFailures_ = 0;
++		} else if (++nrFailures_ >= 3) {
++			LOG(Debayer, Error) << "A6L_HWISP: noise filter controls failed 3 times, stopped writing them";
++		}
++	}
++
+ 	bench_.finishFrame();
+ 	outputBufferReady.emit(output);
+ 	inputBufferReady.emit(input);
+diff -ruN a/src/libcamera/software_isp/debayer_hwisp.h b/src/libcamera/software_isp/debayer_hwisp.h
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -43,9 +43,16 @@
+ 	bool apply(int black14, const std::array<int, 3> &wbQ7, const std::array<int, 9> &ccmQ7,
+ 		   const std::array<uint16_t, 512> *lut);
+ 
++	/* A6L round 6: VFE noise filters (kernel 0004); false if the kernel lacks them or a write failed */
++	bool hasNoiseFilters() const { return hasNr_; }
++	bool applyNoise(int nr, int bpc);
++
+ private:
+ 	int fd_ = -1;
+ 	bool hasLut_ = false;
++	bool hasNr_ = false;
++	int nr_ = -1;
++	int bpc_ = -1;
+ 	bool first_ = true;
+ 	int black_ = -1;
+ 	std::array<int, 3> wb_{};
+@@ -96,6 +103,14 @@
+ 	bool liveLut_ = false;
+ 	unsigned int ctrlFailures_ = 0;
+ 	unsigned int frames_ = 0;
++	/* A6L round 6 */
++	std::vector<uint16_t> chromaTmp_;
++	unsigned int threads_ = 4;	/* NV12 copy / chroma filter bands (LIBCAMERA_A6L_HWISP_THREADS) */
++	int nrScale_ = 100;		/* persist.vendor.a6l.hwisp.nr, percent */
++	unsigned int nrFailures_ = 0;
++	int lastChroma_ = -1;
++	int controlsNr_ = -1;
++	int controlsBpc_ = -1;
+ };
+ 
+ } /* namespace libcamera */

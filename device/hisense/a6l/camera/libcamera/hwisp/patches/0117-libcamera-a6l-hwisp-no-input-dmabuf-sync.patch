@@ -1,0 +1,51 @@
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -163,6 +163,7 @@
+ 	int lastChroma_ = -1;
+ 	int controlsNr_ = -1;
+ 	int controlsBpc_ = -1;
++	bool inSync_ = false;		/* A6L 0117: persist.vendor.a6l.hwisp.insync (DMA-BUF sync of the VFE buffer) */
+ 	/* A6L camera-iq 0116: preview-only frames skip the luma detail pass and the second chroma pass */
+ 	unsigned int frameQuality_ = 2;	/* level of the next frames (SoftwareIsp): 0 preview, 1 video, 2 full */
+ 	int lightMode_ = 1;		/* persist.vendor.a6l.hwisp.light: 0 never, 1 preview frames, 2 preview + video */
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -882,6 +882,9 @@
+ 			   << (lightMode_ == 0 ? "off" : lightMode_ == 1 ? "preview" : "preview + video")
+ 			   << "): no luma detail pass, no second chroma pass";
+ 	abfFix_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABFFIX", "persist.vendor.a6l.hwisp.abffix", 1) != 0;
++	/* A6L 0117: vb2 (MMAP queue) already invalidates the capture buffer at buffer done and cleans it at QBUF */
++	inSync_ = a6lKnob("LIBCAMERA_A6L_HWISP_INSYNC", "persist.vendor.a6l.hwisp.insync", 0) != 0;
++	LOG(Debayer, Info) << "A6L_HWISP: 0117 input dma-buf sync " << (inSync_ ? "on" : "off (vb2 MMAP finish/prepare)");
+ 	noiseQ4_ = -1;
+ 	lastNoiseLog_ = -1;
+ 	nrTarget_ = -1;
+@@ -1022,7 +1025,27 @@
+ 	metadata.timestamp = input->metadata().timestamp;
+ 
+ 	std::vector<DmaSyncer> dmaSyncers;
+-	dmaSyncBegin(dmaSyncers, input, output);
++	/*
++	 * A6L 0117: the input is a V4L2 MMAP capture buffer (simple pipeline allocateBuffers()), mapped read only:
++	 * vb2 invalidated it at buffer done (vb2_buffer_done -> finish) and cleans it at QBUF (prepare), on the same
++	 * device and sg table as the dma-buf sync. Sync only the output (CPU writes), unless the knob asks for the r13
++	 * behaviour or the buffers alias. A DMABUF-imported capture queue would need the input sync again.
++	 */
++	bool outputOnly = !inSync_;
++	std::vector<SharedFD> outFds;
++	for (const FrameBuffer::Plane &plane : output->planes()) {
++		for (const FrameBuffer::Plane &in : input->planes())
++			outputOnly &= plane.fd != in.fd;
++		if (std::find(outFds.begin(), outFds.end(), plane.fd) == outFds.end())
++			outFds.push_back(plane.fd);
++	}
++	if (outputOnly) {
++		dmaSyncers.reserve(outFds.size());
++		for (const SharedFD &fd : outFds)
++			dmaSyncers.emplace_back(fd, DmaSyncer::SyncType::Write);
++	} else {
++		dmaSyncBegin(dmaSyncers, input, output);
++	}
+ 
+ 	const auto inputMapping = inputMappings_.get(*input);
+ 	const auto outputMapping = outputMappings_.get(*output);

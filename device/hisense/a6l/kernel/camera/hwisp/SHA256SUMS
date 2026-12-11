@@ -1,0 +1,8 @@
+ee4b702146444ab188eda6db31872e406a40908e2202286f6007f28aac6ec96c *./README.md
+3eb66f4f6c6b27eb10bcb37cc7516574a4dc62de5640c1e3cee130f42d1bf567 *./patches/0001-camss-vfe48-hw-isp-m1-rom1.patch
+ce9645f2d1677784412647d950eb58e8e0ecc9c21b748e9065ae05a49f93051a *./patches/0002-camss-vfe48-hw-isp-m2a-rom1.patch
+006866b696050f68b0ff8e0f3ca1c332835d9c024407f71eed94105a4fc02536 *./patches/0003-camss-vfe48-hw-isp-m3-defensive-rom1.patch
+8d913f1d887aa687fa5cb142d6fafe74109cd1cbfb771fe267d7e3e93fba3fe9 *./patches/0004-camss-vfe48-hw-isp-m4-rom1.patch
+51ce58f216740cb01833fb52168e0d0e94805e8f1bd3d44da284363be7ff7d36 *./src/camss-vfe-4-8-isp-gamma.h
+c9bca9b2db31bf5186b22dfbcd7669494622e41129a655c6353d486fa9cd7e91 *./src/camss-vfe-4-8-isp.c
+d7ba6ce3e318b76d4665ea99790311f5d466914020fa9035d5bac17c311fe29a *./src/camss-vfe-4-8-isp.h

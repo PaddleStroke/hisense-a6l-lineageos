@@ -1,0 +1,84 @@
+From: A6L camera round 3
+Subject: [PATCH] ipa: simple: adjust: gain-dependent NV12 chroma denoise control
+
+Adjust keys chromaDenoise / chromaDenoiseHighGain / chromaDenoiseLimit / chromaDenoiseLimitHighGain /
+chromaDenoiseGainStart / chromaDenoiseGainEnd set DebayerParams.chromaDenoise(Limit) from the current
+analogue gain (log interpolation). Needs 0036 (DebayerParams fields) and 0030-0033. Default off.
+---
+diff -urN a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -62,6 +62,26 @@
+ 				  0.0f, 1.0f);
+ 	drcPivot_ = std::clamp(tuningData["drcPivot"].get<float>().value_or(0.18f),
+ 			       0.02f, 0.5f);
++	/*
++	 * A6L round 3 (needs the core NV12 chroma denoise, patch 0036; an older core ignores it):
++	 *   chromaDenoise: 0.6             blend strength 0..1 at gain <= chromaDenoiseGainStart
++	 *   chromaDenoiseHighGain: 1.0     strength at gain >= chromaDenoiseGainEnd (log-gain interpolation)
++	 *   chromaDenoiseLimit: 6          maximum chroma change in 8-bit codes (edge protection), low gain
++	 *   chromaDenoiseLimitHighGain: 12 the same at high gain
++	 *   chromaDenoiseGainStart: 2.0, chromaDenoiseGainEnd: 8.0
++	 * Default 0 = off (DebayerParams defaults).
++	 */
++	chromaDenoise_ = std::clamp(tuningData["chromaDenoise"].get<float>().value_or(0.0f), 0.0f, 1.0f);
++	chromaDenoiseHighGain_ = std::clamp(tuningData["chromaDenoiseHighGain"].get<float>().value_or(chromaDenoise_),
++					    0.0f, 1.0f);
++	chromaDenoiseLimit_ = std::clamp(tuningData["chromaDenoiseLimit"].get<float>().value_or(6.0f), 0.0f, 64.0f);
++	chromaDenoiseLimitHighGain_ =
++		std::clamp(tuningData["chromaDenoiseLimitHighGain"].get<float>().value_or(chromaDenoiseLimit_),
++			   0.0f, 64.0f);
++	chromaDenoiseGainStart_ = std::clamp(tuningData["chromaDenoiseGainStart"].get<float>().value_or(2.0f),
++					     1.0f, 64.0f);
++	chromaDenoiseGainEnd_ = std::clamp(tuningData["chromaDenoiseGainEnd"].get<float>().value_or(8.0f),
++					   chromaDenoiseGainStart_ * 1.01f, 128.0f);
+ 
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, defaultGamma_);
+@@ -77,7 +97,10 @@
+ 		<< ", saturation " << defaultSaturation_
+ 		<< (context.ccmEnabled ? "" : " (saturation inactive: no Ccm)")
+ 		<< ", blackPoint " << blackPoint_
+-		<< ", drcStrength " << drcStrength_ << " (pivot " << drcPivot_ << ")";
++		<< ", drcStrength " << drcStrength_ << " (pivot " << drcPivot_ << ")"
++		<< ", chromaDenoise " << chromaDenoise_ << "/" << chromaDenoiseHighGain_
++		<< " limit " << chromaDenoiseLimit_ << "/" << chromaDenoiseLimitHighGain_
++		<< " gain " << chromaDenoiseGainStart_ << "-" << chromaDenoiseGainEnd_;
+ 	return 0;
+ }
+ 
+@@ -186,6 +209,16 @@
+ 				blackPoint_ / gain * (1.0f - params->blackLevel[i]);
+ 		}
+ 	}
++
++	/* A6L round 3: gain-dependent NV12 chroma denoise (core patch 0036) */
++	float t = 0.0f;
++	const double again = context.activeState.agc.again;
++	if (std::isfinite(again) && again > chromaDenoiseGainStart_)
++		t = std::clamp(static_cast<float>(std::log(again / chromaDenoiseGainStart_) /
++						  std::log(chromaDenoiseGainEnd_ / chromaDenoiseGainStart_)),
++			       0.0f, 1.0f);
++	params->chromaDenoise = chromaDenoise_ + t * (chromaDenoiseHighGain_ - chromaDenoise_);
++	params->chromaDenoiseLimit = chromaDenoiseLimit_ + t * (chromaDenoiseLimitHighGain_ - chromaDenoiseLimit_);
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff -urN a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -53,6 +53,14 @@
+ 	float blackPoint_ = 0.0f;
+ 	float drcStrength_ = 0.0f;
+ 	float drcPivot_ = 0.18f;
++
++	/* A6L round 3: NV12 chroma denoise (needs core patch 0036), gain-dependent */
++	float chromaDenoise_ = 0.0f;
++	float chromaDenoiseHighGain_ = 0.0f;
++	float chromaDenoiseLimit_ = 6.0f;
++	float chromaDenoiseLimitHighGain_ = 6.0f;
++	float chromaDenoiseGainStart_ = 2.0f;
++	float chromaDenoiseGainEnd_ = 8.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

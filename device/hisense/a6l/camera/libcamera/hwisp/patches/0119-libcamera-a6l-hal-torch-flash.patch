@@ -1,0 +1,917 @@
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -16,6 +16,7 @@
+ #include <fstream>
+ #include <optional>
+ #include <set>
++#include <pthread.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <vector>
+@@ -286,7 +287,13 @@
+ 	}
+ }
+ 
+-CameraDevice::~CameraDevice() = default;
++/* A6L camera-iq 0119: the flash LED belongs to the first BACK camera added (HAL id order = provider torch camera) */
++static std::atomic<bool> a6lFlashClaimed{ false };
++
++CameraDevice::~CameraDevice()
++{
++	a6lFlashWatchdogStop();	/* A6L camera-iq 0119 */
++}
+ 
+ std::unique_ptr<CameraDevice> CameraDevice::create(unsigned int id,
+ 						   std::shared_ptr<Camera> cam)
+@@ -387,7 +394,32 @@
+ 		orientation_ = 0;
+ 	}
+ 
+-	return capabilities_.initialize(camera_, orientation_, facing_, cameraConfigData);
++	/*
++	 * A6L camera-iq 0119: the first BACK camera added owns the flash LED. Cameras are added in HAL id order and the
++	 * provider gives its quick-settings torch (A6lTorch) to the first BACK camera id: the same camera.
++	 */
++	a6lFlashOwner_ = false;
++	if (facing_ == CAMERA_FACING_BACK && !a6lFlashClaimed &&
++	    a6l_flash::knob("persist.vendor.a6l.camflash", 1) != 0 && a6lLed_.probe()) {
++		a6lFlashClaimed = true;
++		a6lFlashOwner_ = true;
++		/* a previous provider process can have left the LED on (torch / flash state is per process) */
++		const int was = a6lLed_.readBrightness();
++		if (was > 0)
++			a6lLed_.set(0);
++		LOG(HAL, Info) << "A6L_FLASH: 0119 camera " << id_ << " owns " << a6lLed_.path() << " (max_brightness "
++			       << a6lLed_.maxBrightness() << ", " << a6lLed_.maxUa() / 1000 << " mA"
++			       << (a6lLed_.dtMaxUa() ? "" : " fallback: DT led-max-microamp not readable")
++			       << (was > 0 ? "; was on: switched off" : "") << ")";
++	}
++	capabilities_.setA6lFlash(a6lFlashOwner_);
++
++	int ret = capabilities_.initialize(camera_, orientation_, facing_, cameraConfigData);
++	if (ret && a6lFlashOwner_) {
++		a6lFlashOwner_ = false;
++		a6lFlashClaimed = false;
++	}
++	return ret;
+ }
+ 
+ /*
+@@ -415,12 +447,15 @@
+ 	camera3Device_.ops = &hal_dev_ops;
+ 	camera3Device_.priv = this;
+ 
++	a6lFlashWatchdogStart();	/* A6L camera-iq 0119 */
++
+ 	return 0;
+ }
+ 
+ void CameraDevice::close()
+ {
+ 	stop();
++	a6lFlashWatchdogStop();	/* A6L camera-iq 0119 */
+ 
+ 	camera_->release();
+ }
+@@ -438,6 +473,7 @@
+ 	camera_->stop();
+ 	for (CameraStream &stream : streams_)
+ 		stream.flush();
++	a6lFlashOff("flush");	/* A6L camera-iq 0119 */
+ 
+ 	MutexLocker stateLock(stateMutex_);
+ 	state_ = State::Stopped;
+@@ -451,6 +487,7 @@
+ 	}
+ 
+ 	camera_->stop();
++	a6lFlashOff("stop");	/* A6L camera-iq 0119 */
+ 	if (a6lRequests_) {
+ 		LOG(HAL, Info) << "A6L_HAL: 0118 session requests " << a6lRequests_ << ", NULL settings "
+ 			       << a6lNullSettings_ << " (reused)";
+@@ -555,6 +592,7 @@
+ 	stop();
+ 	/* A6L camera-iq 0118: the first request after a configuration carries its settings (camera3 contract) */
+ 	lastSettings_ = {};
++	a6lFlashConfigure();	/* A6L camera-iq 0119 */
+ 
+ 	if (stream_list->num_streams == 0) {
+ 		LOG(HAL, Error) << "No streams in configuration";
+@@ -1063,6 +1101,147 @@
+ 	return std::make_unique<HALFrameBuffer>(planes, camera3buffer);
+ }
+ 
++/*
++ * A6L camera-iq 0119: in-session torch / still flash. a6l_flash::Logic decides (request order on the request thread,
++ * completion order on the CameraManager thread, watchdog ticks), this glue writes the LED on each change.
++ */
++void CameraDevice::a6lFlashConfigure()
++{
++	if (!a6lFlashOwner_)
++		return;
++	a6l_flash::Config cfg;
++	const int maxMa = std::max(a6lLed_.maxUa() / 1000, 5);
++	cfg.torchUa = std::clamp(a6l_flash::knob("persist.vendor.a6l.camflash.torch", 200), 5, maxMa) * 1000;
++	cfg.flashUa = std::clamp(a6l_flash::knob("persist.vendor.a6l.camflash.flash", 500), 5, maxMa) * 1000;
++	const int autoOn = std::clamp(a6l_flash::knob("persist.vendor.a6l.camflash.auto", 400), 1, 100000);
++	cfg.autoOnMsGain = autoOn;
++	cfg.autoOffMsGain = autoOn * 0.75;
++	cfg.minLit = static_cast<unsigned int>(std::clamp(a6l_flash::knob("persist.vendor.a6l.camflash.minlit", 12), 1, 60));
++	cfg.maxPrecaptureNs = std::clamp(a6l_flash::knob("persist.vendor.a6l.camflash.maxpre", 1500), 200, 2800) * 1000000LL;
++	MutexLocker lock(a6lFlashMutex_);
++	a6lFlash_.configure(cfg);
++	LOG(HAL, Info) << "A6L_FLASH: 0119 torch " << cfg.torchUa / 1000 << " mA, flash " << cfg.flashUa / 1000
++		       << " mA (max " << maxMa << " mA), auto flash at exposure x gain " << autoOn
++		       << " ms, precapture " << cfg.minLit << " lit frames / " << cfg.maxPrecaptureNs / 1000000 << " ms";
++}
++
++void CameraDevice::a6lFlashApplyLocked(int64_t now)
++{
++	for (const std::string &e : a6lFlash_.takeEvents())
++		LOG(HAL, Info) << "A6L_FLASH: " << e;
++	a6l_flash::Led led;
++	if (!a6lFlash_.takeLedChange(now, &led))
++		return;
++	const a6l_flash::Config &cfg = a6lFlash_.config();
++	const int ua = led == a6l_flash::Led::Flash ? cfg.flashUa : led == a6l_flash::Led::Torch ? cfg.torchUa : 0;
++	const bool ok = a6lLed_.set(ua);
++	LOG(HAL, Info) << "A6L_FLASH: LED " << a6l_flash::ledName(led) << " " << ua / 1000 << " mA (brightness "
++		       << a6lLed_.brightnessFor(ua) << ")" << (ok ? "" : ": WRITE FAILED");
++}
++
++void CameraDevice::a6lFlashRequest(Camera3RequestDescriptor *descriptor)
++{
++	const CameraMetadata &settings = descriptor->settings_;
++	a6l_flash::RequestInfo info;
++	camera_metadata_ro_entry_t entry;
++	if (settings.getEntry(ANDROID_CONTROL_AE_MODE, &entry) && entry.count)
++		info.aeMode = entry.data.u8[0];
++	if (settings.getEntry(ANDROID_FLASH_MODE, &entry) && entry.count)
++		info.flashMode = entry.data.u8[0];
++	if (settings.getEntry(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &entry) && entry.count)
++		info.trigger = entry.data.u8[0];
++	if (settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry) && entry.count)
++		info.intent = entry.data.u8[0];
++
++	MutexLocker lock(a6lFlashMutex_);
++	const int64_t now = a6l_flash::monoNs();
++	descriptor->a6lFlashTag_ = a6lFlash_.onRequest(info, now);
++	a6lFlashApplyLocked(now);
++}
++
++void CameraDevice::a6lFlashResult(Camera3RequestDescriptor *descriptor, int64_t sensorTimestamp)
++{
++	if (!a6lFlashOwner_ || !descriptor->a6lFlashTag_.valid)
++		return;
++	const ControlList &metadata = descriptor->request_->metadata();
++	a6l_flash::ResultInfo info;
++	info.ipaConverged = metadata.get(controls::AeState).value_or(controls::AeStateSearching) ==
++			    controls::AeStateConverged;
++	const auto exposure = metadata.get(controls::ExposureTime);
++	const auto gain = metadata.get(controls::AnalogueGain);
++	const auto duration = metadata.get(controls::FrameDuration);
++	info.frameEndNs = sensorTimestamp;
++	info.frameDurationNs = duration ? *duration * 1000 : 0;
++	info.exposureNs = exposure ? static_cast<int64_t>(*exposure) * 1000 : 0;
++	info.exposureValid = exposure && gain && *exposure > 0 && std::isfinite(*gain);
++	info.exposureMsGain = info.exposureValid ? *exposure / 1000.0 * *gain : 0.0;
++
++	MutexLocker lock(a6lFlashMutex_);
++	const int64_t now = a6l_flash::monoNs();
++	const a6l_flash::ResultOut out = a6lFlash_.onResult(descriptor->a6lFlashTag_, info, now);
++	descriptor->a6lAeState_ = out.aeState;
++	descriptor->a6lFlashState_ = out.flashState;
++	descriptor->a6lFlashResult_ = true;
++	a6lFlashApplyLocked(now);
++}
++
++void CameraDevice::a6lFlashAbort(Camera3RequestDescriptor *descriptor)
++{
++	if (!a6lFlashOwner_ || !descriptor->a6lFlashTag_.valid)
++		return;
++	MutexLocker lock(a6lFlashMutex_);
++	const int64_t now = a6l_flash::monoNs();
++	a6lFlash_.onAbort(descriptor->a6lFlashTag_, now);
++	a6lFlashApplyLocked(now);
++}
++
++void CameraDevice::a6lFlashOff(const char *why)
++{
++	if (!a6lFlashOwner_)
++		return;
++	MutexLocker lock(a6lFlashMutex_);
++	const bool on = a6lFlash_.applied() != a6l_flash::Led::Off;
++	a6lFlash_.reset();
++	a6lFlashApplyLocked(a6l_flash::monoNs());
++	if (on)
++		LOG(HAL, Info) << "A6L_FLASH: LED off at " << why;
++}
++
++void CameraDevice::a6lFlashWatchdogStart()
++{
++	if (!a6lFlashOwner_ || a6lWd_.joinable())
++		return;
++	{
++		std::lock_guard<std::mutex> wdLock(a6lWdMutex_);
++		a6lWdStop_ = false;
++	}
++	a6lWd_ = std::thread([this] {
++		pthread_setname_np(pthread_self(), "A6lFlashWd");
++		std::unique_lock<std::mutex> wdLock(a6lWdMutex_);
++		while (!a6lWdStop_) {
++			a6lWdCv_.wait_for(wdLock, std::chrono::milliseconds(250));
++			if (a6lWdStop_)
++				break;
++			MutexLocker lock(a6lFlashMutex_);
++			const int64_t now = a6l_flash::monoNs();
++			a6lFlash_.tick(now);
++			a6lFlashApplyLocked(now);
++		}
++	});
++}
++
++void CameraDevice::a6lFlashWatchdogStop()
++{
++	if (!a6lWd_.joinable())
++		return;
++	{
++		std::lock_guard<std::mutex> wdLock(a6lWdMutex_);
++		a6lWdStop_ = true;
++	}
++	a6lWdCv_.notify_all();
++	a6lWd_.join();
++}
++
+ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ {
+ 	const CameraMetadata &settings = descriptor->settings_;
+@@ -1101,6 +1280,9 @@
+ 	if (!settings.isValid())
+ 		return 0;
+ 
++	if (a6lFlashOwner_)
++		a6lFlashRequest(descriptor);	/* A6L camera-iq 0119 */
++
+ 	/* Translate the Android request settings to libcamera controls. */
+ 	ControlList &controls = descriptor->request_->controls();
+ 	camera_metadata_ro_entry_t entry;
+@@ -1524,6 +1706,7 @@
+ 			MutexLocker descriptorsLock(descriptorsMutex_);
+ 			descriptors_.push(std::move(descriptor));
+ 		}
++		a6lFlashAbort(rawDescriptor);	/* A6L camera-iq 0119 */
+ 		abortRequest(rawDescriptor);
+ 		completeDescriptor(rawDescriptor);
+ 
+@@ -1601,6 +1784,7 @@
+ 				<< " not successfully completed: "
+ 				<< request->status();
+ 
++		a6lFlashAbort(descriptor);	/* A6L camera-iq 0119 */
+ 		abortRequest(descriptor);
+ 		completeDescriptor(descriptor);
+ 
+@@ -1620,6 +1804,7 @@
+ 		LOG(HAL, Error) << "A6L invalid capture frame " << descriptor->frameNumber_
+ 				<< " timestamp=" << sensorTimestampValue.value_or(0)
+ 				<< " failed-buffer=" << failedBuffer;
++		a6lFlashAbort(descriptor);	/* A6L camera-iq 0119 */
+ 		abortRequest(descriptor);
+ 		completeDescriptor(descriptor);
+ 		return;
+@@ -1636,6 +1821,7 @@
+ 	 * Notify if the metadata generation has failed, but continue processing
+ 	 * buffers and return an empty metadata pack.
+ 	 */
++	a6lFlashResult(descriptor, static_cast<int64_t>(sensorTimestamp));	/* A6L camera-iq 0119 */
+ 	descriptor->resultMetadata_ = getResultMetadata(*descriptor);
+ 	if (!descriptor->resultMetadata_) {
+ 		notifyError(descriptor->frameNumber_, nullptr, CAMERA3_MSG_ERROR_RESULT);
+@@ -1935,7 +2121,9 @@
+ 	value = ANDROID_CONTROL_AE_LOCK_OFF;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_LOCK, value);
+ 
+-	value = ANDROID_CONTROL_AE_MODE_ON;
++	/* A6L camera-iq 0119: the flash camera echoes the AE mode (CameraX waits for it after a flash mode change) */
++	value = a6lFlashOwner_ && descriptor.a6lFlashTag_.valid ? descriptor.a6lFlashTag_.aeMode
++								: ANDROID_CONTROL_AE_MODE_ON;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_MODE, value);
+ 
+ 	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry))
+@@ -1955,6 +2143,8 @@
+ 	value = metadata.get(controls::AeState).value_or(controls::AeStateSearching) ==
+ 		controls::AeStateConverged ? ANDROID_CONTROL_AE_STATE_CONVERGED :
+ 		ANDROID_CONTROL_AE_STATE_SEARCHING;
++	if (descriptor.a6lFlashResult_)
++		value = descriptor.a6lAeState_;	/* A6L camera-iq 0119: precapture / flash required */
+ 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
+ 
+ 	/* A6L AF: report the libcamera AfState / LensPosition in Android terms */
+@@ -2032,10 +2222,12 @@
+ 	value = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+ 	resultMetadata->addEntry(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, value);
+ 
+-	value = ANDROID_FLASH_MODE_OFF;
++	/* A6L camera-iq 0119: flash mode echo and flash state on the flash camera */
++	value = a6lFlashOwner_ && descriptor.a6lFlashTag_.valid ? descriptor.a6lFlashTag_.flashMode
++								: ANDROID_FLASH_MODE_OFF;
+ 	resultMetadata->addEntry(ANDROID_FLASH_MODE, value);
+ 
+-	value = ANDROID_FLASH_STATE_UNAVAILABLE;
++	value = descriptor.a6lFlashResult_ ? descriptor.a6lFlashState_ : ANDROID_FLASH_STATE_UNAVAILABLE;
+ 	resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
+ 
+ 	float aperture = capabilities_.aperture();
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -27,6 +27,11 @@
+ #include <libcamera/request.h>
+ #include <libcamera/stream.h>
+ 
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++
++#include "a6l_flash.h"
+ #include "camera_capabilities.h"
+ #include "camera_metadata.h"
+ #include "camera_stream.h"
+@@ -98,6 +103,15 @@
+ 	void notifyError(uint32_t frameNumber, camera3_stream_t *stream,
+ 			 camera3_error_msg_code code) const;
+ 	int processControls(Camera3RequestDescriptor *descriptor);
++	/* A6L camera-iq 0119: in-session torch / still flash (a6l_flash.h) */
++	void a6lFlashConfigure();
++	void a6lFlashRequest(Camera3RequestDescriptor *descriptor);
++	void a6lFlashResult(Camera3RequestDescriptor *descriptor, int64_t sensorTimestamp);
++	void a6lFlashAbort(Camera3RequestDescriptor *descriptor);
++	void a6lFlashOff(const char *why);
++	void a6lFlashApplyLocked(int64_t now);
++	void a6lFlashWatchdogStart();
++	void a6lFlashWatchdogStop();
+ 	void completeDescriptor(Camera3RequestDescriptor *descriptor)
+ 		LIBCAMERA_TSA_EXCLUDES(descriptorsMutex_);
+ 	void sendCaptureResults() LIBCAMERA_TSA_REQUIRES(descriptorsMutex_);
+@@ -138,6 +152,16 @@
+ 	int orientation_;
+ 
+ 	CameraMetadata lastSettings_;
++
++	/* A6L camera-iq 0119: flash LED owner (first BACK camera), its logic and the watchdog */
++	bool a6lFlashOwner_ = false;
++	libcamera::Mutex a6lFlashMutex_;
++	a6l_flash::Logic a6lFlash_;
++	a6l_flash::LedSysfs a6lLed_;
++	std::thread a6lWd_;
++	std::mutex a6lWdMutex_;
++	std::condition_variable a6lWdCv_;
++	bool a6lWdStop_ = false;
+ 	/* A6L camera-iq 0118: requests / requests with NULL settings in this session (logged at stop) */
+ 	unsigned int a6lRequests_ = 0;
+ 	unsigned int a6lNullSettings_ = 0;
+--- a/src/android/camera_request.h
++++ b/src/android/camera_request.h
+@@ -21,6 +21,7 @@
+ 
+ #include <hardware/camera3.h>
+ 
++#include "a6l_flash.h"
+ #include "camera_metadata.h"
+ #include "hal_framebuffer.h"
+ 
+@@ -93,6 +94,11 @@
+ 	/* A6L camera-iq 0109: CameraDevice AF lock / trigger state when this request was queued (for its result) */
+ 	bool a6lAfLocked_ = false;
+ 	bool a6lAfTriggered_ = false;
++	/* A6L camera-iq 0119: flash state at queue time, AE / flash state for the result */
++	a6l_flash::Tag a6lFlashTag_;
++	bool a6lFlashResult_ = false;
++	uint8_t a6lAeState_ = 0;
++	uint8_t a6lFlashState_ = 0;
+ 
+ private:
+ 	LIBCAMERA_DISABLE_COPY(Camera3RequestDescriptor)
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -967,6 +967,11 @@
+ 	std::vector<uint8_t> aeAvailableModes = {
+ 		ANDROID_CONTROL_AE_MODE_ON,
+ 	};
++	/* A6L camera-iq 0119: flash AE modes on the camera that owns the flash LED (a6l_flash.h) */
++	if (a6lFlash_) {
++		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH);
++		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
++	}
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES,
+ 				  aeAvailableModes);
+ 
+@@ -1286,7 +1291,8 @@
+ 		    ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
+ 
+ 	/* Flash static metadata. */
+-	char flashAvailable = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
++	char flashAvailable = a6lFlash_ ? ANDROID_FLASH_INFO_AVAILABLE_TRUE	/* A6L camera-iq 0119 */
++				: ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+ 	staticMetadata_->addEntry(ANDROID_FLASH_INFO_AVAILABLE,
+ 				  flashAvailable);
+ 
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -25,6 +25,8 @@
+ {
+ public:
+ 	CameraCapabilities() = default;
++	/* A6L camera-iq 0119: this camera drives the flash LED (set before initialize()) */
++	void setA6lFlash(bool flash) { a6lFlash_ = flash; }
+ 
+ 	int initialize(std::shared_ptr<libcamera::Camera> camera,
+ 		       int orientation, int facing, const CameraConfigData *config = nullptr);
+@@ -78,6 +80,7 @@
+ 	int orientation_;
+ 	bool rawStreamAvailable_;
+ 	int64_t maxFrameDuration_;
++	bool a6lFlash_ = false;	/* A6L camera-iq 0119 */
+ 	camera_metadata_enum_android_info_supported_hardware_level hwLevel_;
+ 	std::set<camera_metadata_enum_android_request_available_capabilities> capabilities_;
+ 
+--- a/src/android/a6l_flash.h
++++ b/src/android/a6l_flash.h
+@@ -0,0 +1,478 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L camera-iq 0119: in-session torch and still-capture flash for the libcamera Android HAL.
++ *
++ * The rear LED is the PM660L flash module (leds-qcom-flash, LED class device "white:flash"). While no camera is open
++ * the provider's A6lTorch owns it (quick-settings torch); while the torch camera is open the provider refuses torch
++ * calls (CAMERA_IN_USE) and this HAL drives the same LED through the same node (brightness = torch current, linear
++ * 0..max_brightness -> 0..led-max-microamp, DT led-max-microamp; same mapping and probe as A6lTorch).
++ *
++ * Simplified flash: the LED is used in torch mode for the whole flash sequence (pre-flash during the AE precapture,
++ * kept on through the still frame, off when the still completes). AE and AWB converge under the light that the still
++ * is taken with, so no main-flash exposure prediction is needed. No strobe (flash_strobe): the DT caps the flash
++ * current at the torch maximum (500 mA), so a strobe would add timing risk and no light.
++ *
++ * Android contract implemented (CameraX / Camera2 apps):
++ *  - FLASH_MODE_TORCH with AE_MODE ON/OFF: LED at the torch current while requests ask for it;
++ *  - AE_MODE_ON_ALWAYS_FLASH, or ON_AUTO_FLASH in a dark scene (exposure x gain, hysteresis): AE_PRECAPTURE_TRIGGER
++ *    START turns the LED on at the flash current; results of the trigger request and later report
++ *    AE_STATE_PRECAPTURE until enough fully lit frames (minLit) with the IPA AE converged, or maxPrecapture; then
++ *    CONVERGED (ALWAYS) / FLASH_REQUIRED (AUTO). A STILL_CAPTURE request in a flash AE mode keeps the LED on until it
++ *    completes. CANCEL ends the sequence (a pending flash still keeps the LED until it completes);
++ *  - preview in ON_AUTO_FLASH: AE_STATE_FLASH_REQUIRED instead of CONVERGED while the scene is dark;
++ *  - FLASH_STATE: FIRED for frames exposed entirely with the LED on, PARTIAL across a change, READY otherwise; the
++ *    request's AE_MODE and FLASH_MODE are echoed (CameraX waits for them after a torch / flash mode change).
++ *
++ * Frame lighting uses the sensor timestamp (vb2 buffer timestamp, CLOCK_MONOTONIC, frame end) against the LED change
++ * time: a frame is entirely after the change if end - frame duration - exposure - margin >= change time.
++ * Pure logic (Logic) is host-tested (hal-test/test_a6l_flash.cpp); LedSysfs takes its class directory as a parameter.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <ctime>
++#include <string>
++#include <vector>
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <system/camera_metadata.h>
++
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
++
++namespace a6l_flash {
++
++inline int64_t monoNs()
++{
++	struct timespec ts = {};
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
++}
++
++/* persist.vendor.a6l.camflash* (vendor_a6l_prop, readable by hal_camera_default) */
++inline int knob([[maybe_unused]] const char *prop, int def)
++{
++#if defined(__ANDROID__)
++	char v[PROP_VALUE_MAX] = {};
++	if (__system_property_get(prop, v) > 0 && v[0])
++		return atoi(v);
++#endif
++	return def;
++}
++
++struct Config {
++	int torchUa = 200000;			/* in-app torch: stock torch_0 default 200 mA */
++	int flashUa = 500000;			/* pre-flash + still: the torch ceiling (DT led-max-microamp) */
++	double autoOnMsGain = 400.0;		/* AUTO_FLASH fires at exposure(ms) x gain >= this (62 ms x 6.5) ... */
++	double autoOffMsGain = 300.0;		/* ... and stops below this (hysteresis) */
++	unsigned int minLit = 12;		/* fully lit frames before the precapture may end: 3 IPA AE/AWB statistics frames (1 in 4) */
++	int64_t maxPrecaptureNs = 1500000000;	/* precapture ends at the latest after this */
++	int64_t maxReadyNs = 3000000000;	/* LED off if no still follows a finished precapture */
++	int64_t maxStillNs = 5000000000;	/* failsafe for a flash still that never completes */
++	int64_t ledLatencyNs = 5000000;		/* sysfs write -> LED current (leds core work + SPMI) */
++};
++
++enum class Led { Off = 0, Torch = 1, Flash = 2 };
++
++inline const char *ledName(Led l)
++{
++	return l == Led::Flash ? "flash" : l == Led::Torch ? "torch" : "off";
++}
++
++struct RequestInfo {
++	uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
++	uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
++	uint8_t trigger = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
++	uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
++};
++
++/* Kept in the request descriptor from queue time to its result. */
++struct Tag {
++	bool valid = false;
++	uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
++	uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
++	bool precapture = false;	/* queued while a flash precapture was running */
++	bool flashStill = false;	/* a still the LED is kept on for */
++};
++
++struct ResultInfo {
++	bool ipaConverged = false;	/* libcamera AeState == Converged */
++	bool exposureValid = false;
++	double exposureMsGain = 0.0;	/* ExposureTime (ms) x AnalogueGain */
++	int64_t frameEndNs = 0;		/* SensorTimestamp */
++	int64_t frameDurationNs = 0;
++	int64_t exposureNs = 0;
++};
++
++struct ResultOut {
++	uint8_t aeState = ANDROID_CONTROL_AE_STATE_SEARCHING;
++	uint8_t flashState = ANDROID_FLASH_STATE_READY;
++};
++
++class Logic
++{
++public:
++	enum class Phase { Idle, Precapture, Ready };
++
++	explicit Logic(const Config &cfg = Config()) : cfg_(cfg) {}
++
++	void configure(const Config &cfg) { cfg_ = cfg; }
++	const Config &config() const { return cfg_; }
++	Phase phase() const { return phase_; }
++	bool dark() const { return dark_; }
++	unsigned int pendingStills() const { return pendingStills_; }
++
++	/* Session end (stop, flush, close): sequence dropped, LED wanted off. The scene estimate is kept. */
++	void reset()
++	{
++		if (phase_ != Phase::Idle || pendingStills_)
++			event("sequence dropped (session stop/flush)");
++		phase_ = Phase::Idle;
++		pendingStills_ = 0;
++		torch_ = false;
++	}
++
++	Tag onRequest(const RequestInfo &r, int64_t now)
++	{
++		expire(now);
++		Tag t;
++		t.valid = true;
++		t.aeMode = r.aeMode;
++		t.flashMode = r.flashMode;
++		const bool flashAe = isFlashAe(r.aeMode);
++		const bool fire = r.aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH ||
++				  (r.aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH && dark_);
++		torch_ = !flashAe && r.flashMode == ANDROID_FLASH_MODE_TORCH;
++
++		if (r.trigger == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START) {
++			if (fire) {
++				phase_ = Phase::Precapture;
++				precaptureNs_ = now;
++				litFrames_ = 0;
++				event(std::string("precapture start (") +
++				      (r.aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH ? "always" : "auto, dark") + ")");
++			} else if (phase_ != Phase::Idle) {
++				phase_ = Phase::Idle;
++				event("precapture without flash: flash sequence dropped");
++			}
++		} else if (r.trigger == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL && phase_ != Phase::Idle) {
++			phase_ = Phase::Idle;
++			event("precapture cancel");
++		}
++
++		if (r.intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE && flashAe &&
++		    (phase_ != Phase::Idle || fire)) {
++			t.flashStill = true;
++			pendingStills_++;
++			stillNs_ = now;
++			if (phase_ == Phase::Idle)
++				event("flash still without precapture (LED on now: the frame may be unlit or partly lit)");
++		}
++		t.precapture = phase_ == Phase::Precapture;
++		return t;
++	}
++
++	ResultOut onResult(const Tag &t, const ResultInfo &r, int64_t now)
++	{
++		expire(now);
++		ResultOut o;
++
++		/* LED level over this frame's exposure (all rows) */
++		Led level;
++		const bool whole = frameLevel(r, &level);
++		o.flashState = !whole ? ANDROID_FLASH_STATE_PARTIAL
++				      : level == Led::Off ? ANDROID_FLASH_STATE_READY : ANDROID_FLASH_STATE_FIRED;
++
++		/* scene brightness for AUTO_FLASH, from unlit frames only */
++		if (whole && level == Led::Off && r.exposureValid) {
++			const bool was = dark_;
++			dark_ = dark_ ? r.exposureMsGain > cfg_.autoOffMsGain : r.exposureMsGain >= cfg_.autoOnMsGain;
++			if (dark_ != was)
++				event(std::string("scene ") + (dark_ ? "dark" : "bright") + " (exposure x gain " +
++				      std::to_string(static_cast<int>(r.exposureMsGain)) + " ms)");
++		}
++
++		const uint8_t base = r.ipaConverged ? ANDROID_CONTROL_AE_STATE_CONVERGED
++						    : ANDROID_CONTROL_AE_STATE_SEARCHING;
++		o.aeState = base;
++		if (t.precapture && phase_ == Phase::Precapture) {
++			if (whole && level == Led::Flash)
++				litFrames_++;
++			const bool converged = litFrames_ >= cfg_.minLit && r.ipaConverged;
++			if (converged || now - precaptureNs_ >= cfg_.maxPrecaptureNs) {
++				phase_ = Phase::Ready;
++				readyNs_ = now;
++				event(std::string("precapture done after ") +
++				      std::to_string((now - precaptureNs_) / 1000000) + " ms, " +
++				      std::to_string(litFrames_) + " lit frames" + (converged ? "" : " (timeout)"));
++				o.aeState = afterPrecapture(t.aeMode);
++			} else {
++				o.aeState = ANDROID_CONTROL_AE_STATE_PRECAPTURE;
++			}
++		} else if (phase_ == Phase::Ready || t.flashStill) {
++			o.aeState = afterPrecapture(t.aeMode);
++		} else if (t.aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH && dark_ &&
++			   base == ANDROID_CONTROL_AE_STATE_CONVERGED) {
++			o.aeState = ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED;
++		}
++
++		if (t.flashStill)
++			releaseStill("flash still done");
++		return o;
++	}
++
++	/* A request that failed or was aborted (no frame): release its flash still. */
++	void onAbort(const Tag &t, int64_t now)
++	{
++		expire(now);
++		if (t.flashStill)
++			releaseStill("flash still aborted");
++	}
++
++	/* Watchdog / idle check */
++	void tick(int64_t now) { expire(now); }
++
++	Led wanted() const
++	{
++		if (phase_ != Phase::Idle || pendingStills_)
++			return Led::Flash;
++		return torch_ ? Led::Torch : Led::Off;
++	}
++
++	Led applied() const { return applied_; }
++
++	/* The LED level to write now, if it differs from the last one; recorded as applied at \a now. */
++	bool takeLedChange(int64_t now, Led *led)
++	{
++		const Led w = wanted();
++		if (w == applied_)
++			return false;
++		previous_ = applied_;
++		applied_ = w;
++		changeNs_ = now;
++		*led = w;
++		return true;
++	}
++
++	/* The LED was forced off outside the logic (session start): no change pending. */
++	void forceApplied(Led led, int64_t now)
++	{
++		previous_ = applied_;
++		applied_ = led;
++		changeNs_ = now;
++	}
++
++	std::vector<std::string> takeEvents()
++	{
++		std::vector<std::string> e;
++		e.swap(events_);
++		return e;
++	}
++
++	/* LED level over the whole exposure of a frame; false = it changed during it (or unknown timing). */
++	bool frameLevel(const ResultInfo &r, Led *level) const
++	{
++		if (changeNs_ == 0) {
++			*level = applied_;
++			return true;
++		}
++		if (r.frameEndNs <= 0) {
++			*level = applied_;
++			return false;
++		}
++		const int64_t fd = r.frameDurationNs > 0 ? r.frameDurationNs : 66667000;
++		const int64_t exp = r.exposureNs > 0 ? r.exposureNs : fd;
++		const int64_t start = r.frameEndNs - fd - exp;
++		if (start >= changeNs_ + cfg_.ledLatencyNs) {
++			*level = applied_;
++			return true;
++		}
++		if (r.frameEndNs <= changeNs_) {
++			*level = previous_;
++			return true;
++		}
++		*level = applied_;
++		return false;
++	}
++
++private:
++	static bool isFlashAe(uint8_t aeMode)
++	{
++		return aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH ||
++		       aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH;
++	}
++
++	static uint8_t afterPrecapture(uint8_t aeMode)
++	{
++		return aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH ? ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED
++								       : ANDROID_CONTROL_AE_STATE_CONVERGED;
++	}
++
++	void releaseStill(const char *why)
++	{
++		if (pendingStills_)
++			pendingStills_--;
++		if (!pendingStills_ && phase_ != Phase::Idle) {
++			phase_ = Phase::Idle;
++		}
++		event(why);
++	}
++
++	void expire(int64_t now)
++	{
++		if (pendingStills_ && now - stillNs_ > cfg_.maxStillNs) {
++			pendingStills_ = 0;
++			phase_ = Phase::Idle;
++			event("flash still not completed in time: LED released");
++		}
++		if (phase_ == Phase::Ready && !pendingStills_ && now - readyNs_ > cfg_.maxReadyNs) {
++			phase_ = Phase::Idle;
++			event("no still after the precapture: LED off");
++		}
++		if (phase_ == Phase::Precapture && now - precaptureNs_ > cfg_.maxPrecaptureNs + cfg_.maxReadyNs) {
++			phase_ = Phase::Idle;
++			event("precapture without results: LED off");
++		}
++	}
++
++	void event(const std::string &e) { events_.push_back(e); }
++
++	Config cfg_;
++	Phase phase_ = Phase::Idle;
++	bool torch_ = false;
++	bool dark_ = false;
++	unsigned int pendingStills_ = 0;
++	unsigned int litFrames_ = 0;
++	int64_t precaptureNs_ = 0;
++	int64_t readyNs_ = 0;
++	int64_t stillNs_ = 0;
++	Led applied_ = Led::Off;
++	Led previous_ = Led::Off;
++	int64_t changeNs_ = 0;
++	std::vector<std::string> events_;
++};
++
++/*
++ * The LED node, probed as A6lTorch does (camera/provider/device/A6lTorch.cpp): first of white:flash, white:torch,
++ * led:torch_0 with a brightness file; max_brightness; led-max-microamp of the LED's DT child (big-endian u32 under
++ * <led>/device/of_node/<child>/), 100 mA fallback (= A6lTorch kFallbackMaxUa).
++ */
++class LedSysfs
++{
++public:
++	static constexpr int kFallbackMaxUa = 100000;
++	static constexpr int kKernelMaxUa = 500000;	/* leds-qcom-flash TORCH_CURRENT_MAX_UA */
++
++	bool probe(const std::string &classDir = "/sys/class/leds")
++	{
++		static const char *const kNames[] = { "white:flash", "white:torch", "led:torch_0" };
++		for (const char *n : kNames) {
++			const std::string dir = classDir + "/" + n;
++			if (::access((dir + "/brightness").c_str(), F_OK) != 0)
++				continue;
++			path_ = dir;
++			int mb = 0;
++			if (readInt(dir + "/max_brightness", &mb) && mb > 0)
++				maxBrightness_ = mb;
++			int ua = 0;
++			const std::string on = dir + "/device/of_node";
++			if (DIR *d = ::opendir(on.c_str())) {
++				while (dirent *e = ::readdir(d)) {
++					if (e->d_name[0] == '.')
++						continue;
++					if (readDtU32(on + "/" + e->d_name + "/led-max-microamp", &ua) && ua > 0)
++						break;
++					ua = 0;
++				}
++				::closedir(d);
++			}
++			dtMaxUa_ = ua > 0;
++			maxUa_ = ua > 0 ? std::clamp(ua, 5000, kKernelMaxUa) : kFallbackMaxUa;
++			return true;
++		}
++		return false;
++	}
++
++	bool present() const { return !path_.empty(); }
++	const std::string &path() const { return path_; }
++	int maxUa() const { return maxUa_; }
++	bool dtMaxUa() const { return dtMaxUa_; }
++	int maxBrightness() const { return maxBrightness_; }
++
++	/* A6lTorch::brightnessForLevel in uA: rounded up so the current is never one step below the nominal */
++	int brightnessFor(int ua) const
++	{
++		if (ua <= 0 || maxUa_ <= 0 || maxBrightness_ <= 0)
++			return 0;
++		const long long b = (static_cast<long long>(std::min(ua, maxUa_)) * maxBrightness_ + maxUa_ - 1) / maxUa_;
++		return static_cast<int>(std::clamp<long long>(b, 1, maxBrightness_));
++	}
++
++	bool set(int ua)
++	{
++		if (path_.empty())
++			return false;
++		const std::string v = std::to_string(brightnessFor(ua));
++		int fd = ::open((path_ + "/brightness").c_str(), O_WRONLY | O_CLOEXEC);
++		if (fd < 0)
++			return false;
++		const ssize_t n = ::write(fd, v.c_str(), v.size());
++		::close(fd);
++		return n == static_cast<ssize_t>(v.size());
++	}
++
++	int readBrightness() const
++	{
++		int b = -1;
++		return path_.empty() || !readInt(path_ + "/brightness", &b) ? -1 : b;
++	}
++
++private:
++	static bool readInt(const std::string &p, int *out)
++	{
++		int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
++		if (fd < 0)
++			return false;
++		char buf[32] = {};
++		const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
++		::close(fd);
++		if (n <= 0)
++			return false;
++		char *end = nullptr;
++		errno = 0;
++		const long v = strtol(buf, &end, 10);
++		if (errno || end == buf)
++			return false;
++		*out = static_cast<int>(v);
++		return true;
++	}
++
++	static bool readDtU32(const std::string &p, int *out)
++	{
++		int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
++		if (fd < 0)
++			return false;
++		uint8_t b[4];
++		const ssize_t n = ::read(fd, b, sizeof(b));
++		::close(fd);
++		if (n != 4)
++			return false;
++		*out = static_cast<int>((uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3]);
++		return true;
++	}
++
++	std::string path_;
++	int maxBrightness_ = 255;
++	int maxUa_ = kFallbackMaxUa;
++	bool dtMaxUa_ = false;
++};
++
++} /* namespace a6l_flash */

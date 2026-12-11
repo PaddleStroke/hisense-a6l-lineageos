@@ -1,0 +1,110 @@
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index 8bf39c4..7272ac7 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,22 +27,42 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/*
++	 * A6L: optional per-sensor defaults, e.g.
++	 *   - Adjust:
++	 *       contrast: 1.2
++	 * Android has no contrast/saturation/gamma request controls, so without
++	 * this the simple IPA always renders contrast 1.0 (no S-curve).
++	 */
++	defaultGamma_ = std::clamp(tuningData["gamma"].get<float>().value_or(kDefaultGamma),
++				   0.1f, 10.0f);
++	defaultContrast_ = std::clamp(tuningData["contrast"].get<float>().value_or(kDefaultContrast),
++				      0.0f, 2.0f);
++	defaultSaturation_ = std::clamp(tuningData["saturation"].get<float>().value_or(kDefaultSaturation),
++					0.0f, 2.0f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+-		ControlInfo(0.1f, 10.0f, kDefaultGamma);
++		ControlInfo(0.1f, 10.0f, defaultGamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
++		ControlInfo(0.0f, 2.0f, defaultContrast_);
+ 	if (context.ccmEnabled)
+ 		context.ctrlMap[&controls::Saturation] =
+-			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
++			ControlInfo(0.0f, 2.0f, defaultSaturation_);
++
++	LOG(IPASoftAdjust, Info)
++		<< "Defaults: gamma " << defaultGamma_
++		<< ", contrast " << defaultContrast_
++		<< ", saturation " << defaultSaturation_
++		<< (context.ccmEnabled ? "" : " (saturation inactive: no Ccm)");
+ 	return 0;
+ }
+ 
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	context.activeState.knobs.gamma = kDefaultGamma;
++	context.activeState.knobs.gamma = defaultGamma_;
+ 	context.activeState.knobs.contrast = std::optional<float>();
+ 	context.activeState.knobs.saturation = std::optional<float>();
+ 
+@@ -98,16 +121,17 @@ void Adjust::prepare(IPAContext &context,
+ 		     DebayerParams *params)
+ {
+ 	frameContext.gamma = context.activeState.knobs.gamma;
+-	frameContext.contrast = context.activeState.knobs.contrast;
++	frameContext.contrast = context.activeState.knobs.contrast.value_or(defaultContrast_);
+ 
+-	auto &saturation = context.activeState.knobs.saturation;
+-	if (context.ccmEnabled && saturation) {
+-		applySaturation(context.activeState.combinedMatrix, saturation.value());
++	const float saturation =
++		context.activeState.knobs.saturation.value_or(defaultSaturation_);
++	if (context.ccmEnabled && saturation != kDefaultSaturation) {
++		applySaturation(context.activeState.combinedMatrix, saturation);
+ 		frameContext.saturation = saturation;
+ 	}
+ 
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
+-	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
++	const float contrast = context.activeState.knobs.contrast.value_or(defaultContrast_);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
+ }
+ 
+@@ -121,7 +145,7 @@ void Adjust::process([[maybe_unused]] IPAContext &context,
+ 	metadata.set(controls::Gamma, gamma);
+ 
+ 	const auto &contrast = frameContext.contrast;
+-	metadata.set(controls::Contrast, contrast.value_or(kDefaultContrast));
++	metadata.set(controls::Contrast, contrast.value_or(defaultContrast_));
+ 
+ 	const auto &saturation = frameContext.saturation;
+ 	metadata.set(controls::Saturation, saturation.value_or(kDefaultSaturation));
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index 49c1f26..f828e02 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -43,6 +43,11 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	/* A6L: per-sensor defaults from the tuning file (Adjust: gamma/contrast/saturation) */
++	float defaultGamma_ = kDefaultGamma;
++	float defaultContrast_ = 1.0f;
++	float defaultSaturation_ = 1.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

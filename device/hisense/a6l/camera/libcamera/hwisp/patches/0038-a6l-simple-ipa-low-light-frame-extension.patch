@@ -1,0 +1,263 @@
+diff -ruN a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -31,6 +31,8 @@
+ 	 */
+ 	float chromaDenoise = 0.0f;
+ 	float chromaDenoiseLimit = 6.0f;
++	/* A6L round 6: AE analogue gain (VFE noise filter strength on the hw-ISP path); 1.0 from an older IPA */
++	float analogueGain = 1.0f;
+ };
+ 
+ } /* namespace libcamera */
+diff -ruN a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -219,6 +219,8 @@
+ 			       0.0f, 1.0f);
+ 	params->chromaDenoise = chromaDenoise_ + t * (chromaDenoiseHighGain_ - chromaDenoise_);
+ 	params->chromaDenoiseLimit = chromaDenoiseLimit_ + t * (chromaDenoiseLimitHighGain_ - chromaDenoiseLimit_);
++	/* A6L round 6: the hw-ISP backend picks the VFE noise filter strength from the gain */
++	params->analogueGain = std::isfinite(again) ? static_cast<float>(again) : 1.0f;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff -ruN a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -10,6 +10,10 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <stdint.h>
++#include <stdlib.h>
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -85,6 +89,13 @@
+ 	maxStep_ = std::clamp(tuningData["maxStep"].get<double>().value_or(kMaxFactor), 1.05, 8.0);
+ 	splitExposureGain_ = tuningData["splitExposureGain"].get<bool>().value_or(false);
+ 	updateInterval_ = std::clamp(tuningData["updateInterval"].get<uint32_t>().value_or(0u), 0u, 64u);
++	/*
++	 * A6L round 6: low-light frame extension, e.g.
++	 *   maxFrameDuration: 66667   # us (15 fps); 0 = off. Needs core 0102 (VBLANK delayed control, hw-ISP path)
++	 *   frameExtensionGain: 4.0   # gain at the 30 fps exposure limit before the frame is lengthened
++	 */
++	maxFrameDuration_ = std::clamp(tuningData["maxFrameDuration"].get<double>().value_or(0.0), 0.0, 1000000.0);
++	frameExtensionGain_ = std::clamp(tuningData["frameExtensionGain"].get<double>().value_or(4.0), 1.0, 64.0);
+ 
+ 	LOG(IPASoftExposure, Info)
+ 		<< "Target " << target_ << " (low light " << lowLightTarget_
+@@ -105,6 +116,41 @@
+ 	context.activeState.agc.drcGain = 1.0;
+ 	updated_ = false;
+ 	lastUpdateFrame_ = 0;
++
++	/* A6L round 6: longest exposure the frame extension allows */
++	auto &cfg = context.configuration.agc;
++	cfg.exposureMaxLong = cfg.exposureMax;
++	/* persist.vendor.a6l.hwisp.minfps (or LIBCAMERA_A6L_HWISP_MINFPS) caps it: 30 = never lengthen the frame */
++	double maxFrame = maxFrameDuration_;
++	{
++		int minFps = 15;
++		const char *env = getenv("LIBCAMERA_A6L_HWISP_MINFPS");
++		if (env && env[0]) {
++			minFps = atoi(env);
++		} else {
++#if defined(__ANDROID__)
++			char prop[PROP_VALUE_MAX] = {};
++			if (__system_property_get("persist.vendor.a6l.hwisp.minfps", prop) > 0 && prop[0])
++				minFps = atoi(prop);
++#endif
++		}
++		minFps = std::clamp(minFps, 1, 30);
++		maxFrame = std::min(maxFrame, 1e6 / minFps);
++	}
++	if (maxFrame > 0.0 && cfg.vblank && context.sensorInfo.pixelRate && context.sensorInfo.minLineLength) {
++		const double lines = maxFrame * 1e-6 * context.sensorInfo.pixelRate /
++				     context.sensorInfo.minLineLength;
++		const int64_t frameLines = std::min<int64_t>(static_cast<int64_t>(lines), cfg.height + cfg.vblankMax);
++		const int64_t longMax = frameLines - cfg.exposureMargin;
++		if (longMax > cfg.exposureMax)
++			cfg.exposureMaxLong = static_cast<int32_t>(longMax);
++	}
++	LOG(IPASoftExposure, Info)
++		<< "A6L_AE: exposure limit " << cfg.exposureMax << " lines"
++		<< (cfg.exposureMaxLong > cfg.exposureMax
++			    ? ", frame extension to " + std::to_string(cfg.exposureMaxLong) + " lines above gain " +
++				      std::to_string(frameExtensionGain_)
++			    : std::string(", no frame extension"));
+ 	return 0;
+ }
+ 
+@@ -156,6 +202,14 @@
+ 							     : std::pow(ratio, convergence_),
+ 					 1.0 / maxStep_, maxStep_);
+ 
++	if (context.configuration.agc.exposureMaxLong > context.configuration.agc.exposureMax) {
++		updateExposureLadder(context, frameContext, factor);
++		LOG(IPASoftExposure, Debug)
++			<< "exposureMSV " << exposureMSV << " error " << error << " factor " << factor
++			<< " exp " << exposure << " again " << again << " (ladder)";
++		return;
++	}
++
+ 	if (splitExposureGain_) {
+ 		updateExposureSplit(context, frameContext, factor);
+ 		LOG(IPASoftExposure, Debug)
+@@ -252,6 +306,70 @@
+ 	context.activeState.agc.exposure = exposure;
+ 	context.activeState.agc.again = again;
+ }
++
++/*
++ * A6L round 6: AE ladder with the low-light frame extension. The total exposure (lines x gain) times the factor
++ * is distributed as: exposure up to the 30 fps limit at gain 1 (again10), gain up to frameExtensionGain_,
++ * exposure up to exposureMaxLong (the pipeline lengthens the frame through VBLANK), then gain up to the maximum.
++ * The same function handles both directions, so a brightening scene first returns to 30 fps before the gain
++ * drops below frameExtensionGain_. Same minimum progress as the deployed code (one line or againMinStep).
++ */
++void Agc::updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor)
++{
++	int32_t &exposure = frameContext.sensor.exposure;
++	double &again = frameContext.sensor.gain;
++	const auto &cfg = context.configuration.agc;
++
++	const double g0 = std::clamp(cfg.again10, cfg.againMin, cfg.againMax);
++	const double gExt = std::clamp(frameExtensionGain_, g0, cfg.againMax);
++	const double e30 = cfg.exposureMax;
++	const double eLong = cfg.exposureMaxLong;
++	const double eMin = cfg.exposureMin;
++	const double total = std::max(exposure, 1) * std::max(again, cfg.againMin) * factor;
++
++	double e, g;
++	bool gainSegment;
++	if (total <= e30 * g0) {
++		e = std::max(total / g0, eMin);
++		g = e > eMin ? g0 : std::clamp(total / eMin, cfg.againMin, g0);
++		gainSegment = e <= eMin;
++	} else if (total <= e30 * gExt) {
++		e = e30;
++		g = total / e30;
++		gainSegment = true;
++	} else if (total <= eLong * gExt) {
++		e = total / gExt;
++		g = gExt;
++		gainSegment = false;
++	} else {
++		e = eLong;
++		g = total / eLong;
++		gainSegment = true;
++	}
++
++	int32_t next = std::clamp(static_cast<int32_t>(std::lround(e)), cfg.exposureMin, cfg.exposureMaxLong);
++	if (gainSegment)
++		g = total / std::max(next, 1);
++	g = std::clamp(g, cfg.againMin, cfg.againMax);
++
++	/* minimum progress, as the deployed exposure-or-gain update */
++	if (factor > 1.0 && next <= exposure && g - again < cfg.againMinStep) {
++		if (gainSegment && again < cfg.againMax)
++			g = std::min(again + cfg.againMinStep, cfg.againMax);
++		else if (next < cfg.exposureMaxLong)
++			next = exposure + 1;
++	} else if (factor < 1.0 && next >= exposure && again - g < cfg.againMinStep) {
++		if (gainSegment && again > cfg.againMin)
++			g = std::max(again - cfg.againMinStep, cfg.againMin);
++		else if (next > cfg.exposureMin)
++			next = exposure - 1;
++	}
++
++	exposure = std::clamp(next, cfg.exposureMin, cfg.exposureMaxLong);
++	again = std::clamp(g, cfg.againMin, cfg.againMax);
++	context.activeState.agc.exposure = exposure;
++	context.activeState.agc.again = again;
++}
+ 
+ void Agc::process(IPAContext &context,
+ 		  const uint32_t frame,
+diff -ruN a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -55,6 +55,10 @@
+ 	uint32_t updateInterval_ = 0;	/* minimum frames between updates (0 = every valid stats frame) */
+ 	uint32_t lastUpdateFrame_ = 0;
+ 	bool updated_ = false;
++	/* A6L round 6: low-light frame extension (0 = off) */
++	void updateExposureLadder(IPAContext &context, IPAFrameContext &frameContext, double factor);
++	double maxFrameDuration_ = 0.0;	/* us */
++	double frameExtensionGain_ = 4.0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff -ruN a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -29,6 +29,16 @@
+ 		int32_t exposureMin, exposureMax;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
++		/*
++		 * A6L round 6: low-light frame extension. vblank = the sensor has V4L2_CID_VBLANK; vblankBase = the
++		 * 30 fps value the pipeline configured; exposureMargin = frame length - maximum exposure (lines);
++		 * exposureMaxLong > exposureMax only when Agc enabled the extension.
++		 */
++		bool vblank;
++		int32_t vblankMin, vblankMax, vblankBase;
++		int32_t height;
++		int32_t exposureMargin;
++		int32_t exposureMaxLong;
+ 	} agc;
+ 	struct {
+ 		std::optional<uint8_t> level;
+diff -ruN a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -237,6 +237,31 @@
+ 		context_.configuration.agc.exposureMin = 1;
+ 	}
+ 
++	/*
++	 * A6L round 6: frame timing for the optional low-light frame extension (Agc maxFrameDuration). The base
++	 * frame length is the one the pipeline set (0010: at least the mode default, at most 30 fps); the pipeline
++	 * refreshes the exposure range after setting it (0102), so margin = frame length - exposure max.
++	 */
++	context_.configuration.agc.exposureMaxLong = context_.configuration.agc.exposureMax;
++	if (const auto vb = sensorInfoMap_.find(V4L2_CID_VBLANK); vb != sensorInfoMap_.end() &&
++	    context_.sensorInfo.pixelRate && context_.sensorInfo.minLineLength) {
++		auto &agc = context_.configuration.agc;
++		agc.vblankMin = vb->second.min().get<int32_t>();
++		agc.vblankMax = vb->second.max().get<int32_t>();
++		agc.height = context_.sensorInfo.outputSize.height;
++		const int64_t lineLength = context_.sensorInfo.minLineLength;
++		const int64_t target30 = (static_cast<int64_t>(context_.sensorInfo.pixelRate) + lineLength * 30 - 1) /
++					 (lineLength * 30);
++		int64_t frameLength = std::max<int64_t>(agc.height + vb->second.def().get<int32_t>(), target30);
++		frameLength = std::min<int64_t>(frameLength, agc.height + agc.vblankMax);
++		agc.vblankBase = static_cast<int32_t>(frameLength - agc.height);
++		agc.exposureMargin = static_cast<int32_t>(frameLength - agc.exposureMax);
++		agc.vblank = agc.vblankMax > agc.vblankMin && agc.exposureMargin >= 1 && agc.exposureMargin <= 128;
++		LOG(IPASoft, Info) << "A6L_AE: VBLANK " << agc.vblankMin << "-" << agc.vblankMax
++				   << " base " << agc.vblankBase << " (frame " << frameLength << " lines), exposure margin "
++				   << agc.exposureMargin << (agc.vblank ? "" : " (frame extension unavailable)");
++	}
++
+ 	int32_t againMin = gainInfo.min().get<int32_t>();
+ 	int32_t againMax = gainInfo.max().get<int32_t>();
+ 	int32_t againDef = gainInfo.def().get<int32_t>();
+@@ -372,6 +397,13 @@
+ 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
+ 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
+ 		  static_cast<int32_t>(camHelper_ ? camHelper_->gainCode(againNew) : againNew));
++	/* A6L round 6: frame length that fits the exposure (low-light frame extension), never below the 30 fps base */
++	if (const auto &agcCfg = context_.configuration.agc; agcCfg.exposureMaxLong > agcCfg.exposureMax) {
++		const int32_t vblank = std::clamp(std::max(agcCfg.vblankBase, frameContext.sensor.exposure +
++							   agcCfg.exposureMargin - agcCfg.height),
++						  agcCfg.vblankMin, agcCfg.vblankMax);
++		ctrls.set(V4L2_CID_VBLANK, vblank);
++	}
+ 
+ 	setSensorControls.emit(ctrls);
+ 

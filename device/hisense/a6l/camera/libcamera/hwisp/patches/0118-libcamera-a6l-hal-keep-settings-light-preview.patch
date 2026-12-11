@@ -1,0 +1,89 @@
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -451,6 +451,12 @@
+ 	}
+ 
+ 	camera_->stop();
++	if (a6lRequests_) {
++		LOG(HAL, Info) << "A6L_HAL: 0118 session requests " << a6lRequests_ << ", NULL settings "
++			       << a6lNullSettings_ << " (reused)";
++		a6lRequests_ = 0;
++		a6lNullSettings_ = 0;
++	}
+ 	/* Callbacks require descriptors and internal buffers to remain alive.
+ 	 * Join with neither state nor descriptor mutex held. */
+ 	for (CameraStream &stream : streams_)
+@@ -547,6 +553,8 @@
+ {
+ 	/* Before any configuration attempt, stop the camera. */
+ 	stop();
++	/* A6L camera-iq 0118: the first request after a configuration carries its settings (camera3 contract) */
++	lastSettings_ = {};
+ 
+ 	if (stream_list->num_streams == 0) {
+ 		LOG(HAL, Error) << "No streams in configuration";
+@@ -1096,7 +1104,9 @@
+ 	/* Translate the Android request settings to libcamera controls. */
+ 	ControlList &controls = descriptor->request_->controls();
+ 	camera_metadata_ro_entry_t entry;
+-	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
++	/* A6L camera-iq 0118: only controls the camera lists (the validator logs an ERROR per rejected control) */
++	if (camera_->controls().count(&controls::ScalerCrop) &&
++	    settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
+ 		const int32_t *data = entry.data.i32;
+ 		Rectangle cropRegion{ data[0], data[1],
+ 				      static_cast<unsigned int>(data[2]),
+@@ -1104,7 +1114,8 @@
+ 		controls.set(controls::ScalerCrop, cropRegion);
+ 	}
+ 
+-	if (settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
++	if (camera_->controls().count(&controls::draft::FaceDetectMode) &&
++	    settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
+ 		const uint8_t *data = entry.data.u8;
+ 		controls.set(controls::draft::FaceDetectMode, data[0]);
+ 	}
+@@ -1253,7 +1264,8 @@
+ 			return -EINVAL;
+ 		}
+ 
+-		controls.set(controls::draft::TestPatternMode, testPatternMode);
++		if (camera_->controls().count(&controls::draft::TestPatternMode))	/* A6L camera-iq 0118 */
++			controls.set(controls::draft::TestPatternMode, testPatternMode);
+ 	}
+ 
+ 	return 0;
+@@ -1360,6 +1372,9 @@
+ 	 */
+ 	if (camera3Request->settings)
+ 		lastSettings_ = camera3Request->settings;
++	else
++		a6lNullSettings_++;	/* A6L camera-iq 0118 */
++	a6lRequests_++;
+ 
+ 	descriptor->settings_ = lastSettings_;
+ 
+@@ -1516,7 +1531,12 @@
+ 	}
+ 
+ 	if (state_ == State::Stopped) {
+-		lastSettings_ = {};
++		/*
++		 * A6L camera-iq 0118: lastSettings_ is NOT cleared here. This request already copied it, and the next
++		 * requests of a repeating request come with NULL settings (= the same as the last one): clearing it
++		 * left them without settings (no control translation, no 0116 hint, AF state INACTIVE in results).
++		 * configureStreams() clears it instead.
++		 */
+ 
+ 		for (CameraStream &stream : streams_)
+ 			stream.start();
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -138,4 +138,7 @@
+ 	int orientation_;
+ 
+ 	CameraMetadata lastSettings_;
++	/* A6L camera-iq 0118: requests / requests with NULL settings in this session (logged at stop) */
++	unsigned int a6lRequests_ = 0;
++	unsigned int a6lNullSettings_ = 0;
+ };

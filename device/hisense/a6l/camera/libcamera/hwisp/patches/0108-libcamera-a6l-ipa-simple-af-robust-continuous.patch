@@ -1,0 +1,612 @@
+diff -ruN a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -19,11 +19,17 @@
+  *
+  * Log lines (category IPASoftAf): Debug "A6L_AF pos=<dac> sharp=<v> state=<s>" per measurement,
+  * Info "A6L_AF_RESULT state=<focused|failed> dac=<n> dioptres=<d> peak=<v> coarse=<n> fine=<n>" per scan.
++ *
++ * A6L camera-iq 0108: stats are not used while a lens move requested from queueRequest() is still pending (the
++ * move is emitted after process(): those stats show the previous lens position). Optional settle discards
++ * (settleStats, largeMoveDac, startupSkipStats) and the robust search/monitor keys of af_search.h.
+  */
+ 
+ #include "af.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -70,6 +76,20 @@
+ 	tuning_.stableRatio = tuningData["stableRatio"].get<double>(tuning_.stableRatio);
+ 	tuning_.stableWait = tuningData["stableWait"].get<uint32_t>(tuning_.stableWait);
+ 	keepFocusOnResume_ = tuningData["keepFocusOnResume"].get<bool>(keepFocusOnResume_);
++	/* A6L camera-iq 0108: noise-robust scan and monitoring (every default = round 3) */
++	tuning_.samplesCoarse = tuningData["samplesCoarse"].get<uint32_t>(tuning_.samplesCoarse);
++	tuning_.samplesFine = tuningData["samplesFine"].get<uint32_t>(tuning_.samplesFine);
++	tuning_.samplesLocal = tuningData["samplesLocal"].get<uint32_t>(tuning_.samplesLocal);
++	tuning_.peakFit = tuningData["peakFit"].get<bool>(tuning_.peakFit);
++	tuning_.fineMinRatio = tuningData["fineMinRatio"].get<double>(tuning_.fineMinRatio);
++	tuning_.lumaSkipRatio = tuningData["lumaSkipRatio"].get<double>(tuning_.lumaSkipRatio);
++	tuning_.monitorWindow = tuningData["monitorWindow"].get<uint32_t>(tuning_.monitorWindow);
++	tuning_.refSamples = tuningData["refSamples"].get<uint32_t>(tuning_.refSamples);
++	tuning_.rescanHysteresis = tuningData["rescanHysteresis"].get<double>(tuning_.rescanHysteresis);
++	tuning_.sceneChange = tuningData["sceneChange"].get<double>(tuning_.sceneChange);
++	settleStats_ = tuningData["settleStats"].get<uint32_t>(settleStats_);
++	largeMoveDac_ = tuningData["largeMoveDac"].get<int32_t>(largeMoveDac_);
++	startupSkip_ = tuningData["startupSkipStats"].get<uint32_t>(startupSkip_);
+ 
+ 	if (tuning_.macroDac <= tuning_.infinityDac || tuning_.macroDioptres <= 0) {
+ 		LOG(IPASoftAf, Error) << "Invalid AF tuning: infinityDac " << tuning_.infinityDac
+@@ -93,6 +113,14 @@
+ 			     << " settle " << settleFrames_ << " local " << tuning_.localStep
+ 			     << "/" << tuning_.localMaxSteps << " stable " << tuning_.stableRatio
+ 			     << "/" << tuning_.stableWait << " keep " << keepFocusOnResume_;
++	LOG(IPASoftAf, Info) << "A6L_AF_INIT2 samples " << tuning_.samplesCoarse << "/" << tuning_.samplesFine
++			     << "/" << tuning_.samplesLocal << " fit " << tuning_.peakFit
++			     << " fineMin " << tuning_.fineMinRatio << " lumaSkip " << tuning_.lumaSkipRatio
++			     << " window " << tuning_.monitorWindow << " ref " << tuning_.refSamples
++			     << " hyst " << tuning_.rescanHysteresis << " scene " << tuning_.sceneChange
++			     << " rescan " << tuning_.rescanDrop << "/" << tuning_.rescanRise << "/"
++			     << tuning_.rescanCount << " settle+ " << settleStats_ << "/" << largeMoveDac_
++			     << " startup " << startupSkip_;
+ 	return 0;
+ }
+ 
+@@ -106,6 +134,10 @@
+ 	triggered_ = false;
+ 	measurements_ = 0;
+ 	search_.configure(tuning_);
++	/* A6L camera-iq 0108: the lens starts wherever the previous session left it (gt9769 resume) */
++	discard_ = startupSkip_;
++	moveSeen_ = false;
++	emittedDac_ = -1;
+ 	/* known rest position at stream start */
+ 	moveTo(context, search_.defaultDac());
+ 	return 0;
+@@ -190,6 +222,16 @@
+ 	return msd / (meanG * meanG);
+ }
+ 
++double Af::meanSignal(const SwIspStats *stats, unsigned int blackLevel)
++{
++	uint64_t samples = 0;
++	for (uint32_t v : stats->yHistogram)
++		samples += v;
++	if (!samples)
++		return -1.0;
++	return std::max(0.0, static_cast<double>(stats->sum_.g()) / samples - blackLevel);
++}
++
+ int32_t Af::afStateControl() const
+ {
+ 	switch (search_.state()) {
+@@ -215,11 +257,40 @@
+ 		return;
+ 
+ 	const auto &af = context.activeState.af;
++	/*
++	 * A6L camera-iq 0108: a move was emitted since the last call (processStats() emits after the algorithms):
++	 * discard settleStats valid stats, one more after a move of at least largeMoveDac DAC or after the first
++	 * move of a session (from the unknown position the previous session left the lens at).
++	 */
++	if (af.moveEmitted && !af.moveRequested && (!moveSeen_ || af.moveFrame != seenMoveFrame_)) {
++		const bool large = largeMoveDac_ > 0 &&
++				   (emittedDac_ < 0 || std::abs(af.dac - emittedDac_) >= largeMoveDac_);
++		moveSeen_ = true;
++		seenMoveFrame_ = af.moveFrame;
++		emittedDac_ = af.dac;
++		discard_ = std::max(discard_, settleStats_ + (large ? 1u : 0u));
++	}
+ 	const bool settling = af.moveEmitted && frame < af.moveFrame + settleFrames_;
+-	if (stats->valid && settling) {
++	if (stats->valid && af.moveRequested) {
++		/*
++		 * A6L camera-iq 0108: a move requested from queueRequest() (scan start on AfMode / AfTrigger, stream
++		 * start) is only emitted after this call: these stats were exposed at the previous lens position.
++		 */
++		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens move to " << af.dac << " pending)";
++	} else if (stats->valid && settling) {
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens moved at " << af.moveFrame << ")";
++	} else if (stats->valid && discard_ > 0) {
++		discard_--;
++		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (settle, " << discard_ << " more)";
+ 	} else if (stats->valid) {
+ 		double sharp = normalisedSharpness(stats, context.activeState.blc.level);
++		/* A6L camera-iq 0108: AE-step detection (scan) and scene brightness (continuous monitor) */
++		const double luma = meanSignal(stats, context.activeState.blc.level);
++		double scene = -1.0;
++		const auto expUs = metadata.get(controls::ExposureTime);
++		const auto gain = metadata.get(controls::AnalogueGain);
++		if (luma > 0 && expUs && gain && *expUs > 0 && *gain > 0)
++			scene = luma / (static_cast<double>(*expUs) * *gain);
+ 		if (sharp < 0) {
+ 			if (!warnedNoStats_)
+ 				LOG(IPASoftAf, Warning) << "No sharpness statistic for this format, AF manual only";
+@@ -235,14 +306,15 @@
+ 			const bool wasScanning = search_.scanning();
+ 			bool moved = false;
+ 			if (wasScanning)
+-				moved = search_.measure(sharp);
++				moved = search_.measure(sharp, luma);
+ 			else if (mode_ == controls::AfModeContinuous)
+-				moved = search_.monitor(sharp);
++				moved = search_.monitor(sharp, scene);
+ 
+ 			measurements_++;
+ 			LOG(IPASoftAf, Debug) << "A6L_AF pos=" << context.activeState.af.dac
+ 					      << " sharp=" << sharp
+-					      << " state=" << a6l_af::stateName(search_.state());
++					      << " state=" << a6l_af::stateName(search_.state())
++					      << " luma=" << luma;
+ 
+ 			if (wasScanning && !search_.scanning())
+ 				LOG(IPASoftAf, Info)
+@@ -252,7 +324,8 @@
+ 					<< " peak=" << search_.focusedSharpness()
+ 					<< " coarse=" << search_.coarseSamples().size()
+ 					<< " fine=" << search_.fineSamples().size()
+-					<< " local=" << search_.localSamples().size();
++					<< " local=" << search_.localSamples().size()
++					<< " retry=" << search_.retries();
+ 			if (moved)
+ 				moveTo(context, search_.target());
+ 		}
+diff -ruN a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -30,6 +30,8 @@
+ 
+ 	/* normalised focus measure: mean squared green difference / (mean green - black)^2 */
+ 	static double normalisedSharpness(const SwIspStats *stats, unsigned int blackLevel);
++	/* A6L camera-iq 0108: mean green - black of the statistics window, < 0 if unknown */
++	static double meanSignal(const SwIspStats *stats, unsigned int blackLevel);
+ 
+ private:
+ 	void moveTo(IPAContext &context, int32_t dac);
+@@ -44,6 +46,14 @@
+ 	uint32_t settleFrames_ = 3;
+ 	bool keepFocusOnResume_ = false;	/* A6L round 3 */
+ 	bool warnedNoStats_ = false;
++	/* A6L camera-iq 0108: stats discarded after lens moves / stream start */
++	uint32_t settleStats_ = 0;
++	int32_t largeMoveDac_ = 0;
++	uint32_t startupSkip_ = 0;
++	uint32_t discard_ = 0;
++	bool moveSeen_ = false;
++	uint32_t seenMoveFrame_ = 0;
++	int32_t emittedDac_ = -1;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff -ruN a/src/ipa/simple/algorithms/af_search.h b/src/ipa/simple/algorithms/af_search.h
+--- a/src/ipa/simple/algorithms/af_search.h
++++ b/src/ipa/simple/algorithms/af_search.h
+@@ -17,12 +17,19 @@
+  * A6L round 3 (optional, tuning keys localStep / stableRatio): continuous-AF rescans from a focused position
+  * use a local bidirectional hill climb from the current lens position instead of the full sweep, and a
+  * triggered rescan first waits until the scene is stable. Every new key defaults to the round-2 behaviour.
++ *
++ * A6L camera-iq 0108 (optional, every key defaults to the round-3 behaviour): several measurements per position
++ * (upper median), parabolic peak fit over coarse + fine samples, one rescan when the fine pass contradicts the coarse
++ * peak, AE-step sample rejection, and a smoothed, hysteretic continuous-AF monitor with a measured reference and an
++ * optional scene-brightness trigger.
+  */
+ 
+ #pragma once
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstddef>
++#include <cstdlib>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -60,6 +67,30 @@
+ 	double localMinRatio = 1.25;	/* local climb: accepted peak / its lower neighbour, else full sweep */
+ 	double stableRatio = 0.0;
+ 	unsigned int stableWait = 4;
++	/*
++	 * A6L camera-iq 0108 (all defaults = round-3 behaviour):
++	 * samplesCoarse/Fine/Local: measurements per lens position, combined by their upper median (2: max, 3: median).
++	 * peakFit: fine pass centred on the parabola through the coarse peak and its neighbours; final position =
++	 * least-squares parabola through every coarse + fine sample within one coarse step of the best fine sample.
++	 * fineMinRatio > 0: best fine sample < fineMinRatio x coarse peak = outlier coarse peak: one full rescan.
++	 * lumaSkipRatio > 0: drop a scan sample whose mean raw green differs from the previous one by more than this
++	 * ratio (AE step in progress), at most 2 in a row.
++	 * monitorWindow: continuous AF compares the median of the last monitorWindow measurements.
++	 * refSamples > 0: monitoring reference = median of the first refSamples measurements at the final position.
++	 * rescanHysteresis h: the deviation count only resets inside [drop + h(1 - drop), rise - h(rise - 1)] x ref.
++	 * sceneChange > 0: scene brightness (raw green / (exposure x gain)) off its value at the reference by more
++	 * than this ratio counts as a deviation.
++	 */
++	unsigned int samplesCoarse = 1;
++	unsigned int samplesFine = 1;
++	unsigned int samplesLocal = 1;
++	bool peakFit = false;
++	double fineMinRatio = 0.0;
++	double lumaSkipRatio = 0.0;
++	unsigned int monitorWindow = 1;
++	unsigned int refSamples = 0;
++	double rescanHysteresis = 0.0;
++	double sceneChange = 0.0;
+ };
+ 
+ enum class State { Idle, Coarse, Fine, Focused, Failed, Local };
+@@ -93,6 +124,11 @@
+ 			t_.coarseSteps = 2;
+ 		if (t_.fineSteps < 1)
+ 			t_.fineSteps = 1;
++		/* A6L camera-iq 0108 */
++		t_.samplesCoarse = std::max(1u, t_.samplesCoarse);
++		t_.samplesFine = std::max(1u, t_.samplesFine);
++		t_.samplesLocal = std::max(1u, t_.samplesLocal);
++		t_.monitorWindow = std::max(1u, t_.monitorWindow);
+ 		const double span = t_.macroDac - t_.infinityDac;
+ 		lo_ = clamp(static_cast<int32_t>(std::lround(t_.infinityDac + t_.infinityMargin * span)));
+ 		hi_ = clamp(static_cast<int32_t>(std::lround(t_.macroDac + t_.macroMargin * span)));
+@@ -104,9 +140,16 @@
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+ 		lastMonitor_ = -1.0;
++		/* A6L camera-iq 0108 */
++		pend_.clear();
++		retries_ = 0;
++		lastScanLuma_ = -1.0;
++		lumaSkips_ = 0;
++		resetMonitor();
+ 	}
+ 
+ 	const Tuning &tuning() const { return t_; }
++	unsigned int retries() const { return retries_; }	/* A6L camera-iq 0108 */
+ 	int32_t rangeLow() const { return lo_; }
+ 	int32_t rangeHigh() const { return hi_; }
+ 	State state() const { return state_; }
+@@ -143,6 +186,10 @@
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+ 		lastMonitor_ = -1.0;
++		/* A6L camera-iq 0108 */
++		retries_ = 0;
++		lastScanLuma_ = -1.0;
++		lumaSkips_ = 0;
+ 	}
+ 
+ 	/*
+@@ -161,6 +208,8 @@
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+ 		lastMonitor_ = -1.0;
++		lastScanLuma_ = -1.0;	/* A6L camera-iq 0108 */
++		lumaSkips_ = 0;
+ 		state_ = State::Local;
+ 		const int32_t next = std::clamp(target_ + localStepNow_, lo_, hi_);
+ 		if (next == target_) {
+@@ -180,6 +229,7 @@
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+ 		lastMonitor_ = -1.0;
++		resetMonitor();	/* A6L camera-iq 0108: measure a fresh reference */
+ 	}
+ 
+ 	/* Cancel a scan: keep the lens where it is, back to idle. */
+@@ -198,12 +248,38 @@
+ 
+ 	/*
+ 	 * Feed the sharpness measured at target(). Returns true when target() changed (the caller moves the lens).
+-	 * Ignored outside a scan.
++	 * Ignored outside a scan. A6L camera-iq 0108: luma = mean raw green above black of the same stats (<= 0:
++	 * unknown); a position is only evaluated after samples{Coarse,Fine,Local} accepted measurements.
+ 	 */
+-	bool measure(double sharpness)
++	bool measure(double sharpness, double luma = -1.0)
+ 	{
+ 		if (!std::isfinite(sharpness) || sharpness < 0)
+ 			sharpness = 0;
++		if (!scanning())
++			return false;
++
++		/* A6L camera-iq 0108: drop a sample taken while AE steps (mean raw green jumped), at most 2 in a row */
++		if (t_.lumaSkipRatio > 0 && luma > 0) {
++			if (lastScanLuma_ > 0 && lumaSkips_ < 2 &&
++			    std::fabs(luma / lastScanLuma_ - 1.0) > t_.lumaSkipRatio) {
++				lumaSkips_++;
++				return false;
++			}
++			lumaSkips_ = 0;
++			lastScanLuma_ = luma;
++		}
++
++		/* A6L camera-iq 0108: several measurements per position, combined by their upper median */
++		if (pend_.empty() || pendDac_ != target_ || pendState_ != state_) {
++			pend_.clear();
++			pendDac_ = target_;
++			pendState_ = state_;
++		}
++		pend_.push_back(sharpness);
++		if (pend_.size() < samplesNeeded())
++			return false;
++		sharpness = upperMedian(pend_);
++		pend_.clear();
+ 
+ 		if (state_ == State::Coarse) {
+ 			coarse_.push_back({ target_, sharpness });
+@@ -232,39 +308,82 @@
+ 	/*
+ 	 * Continuous AF: feed sharpness while focused. Returns true when a rescan was started (target() = scan start).
+ 	 */
+-	bool monitor(double sharpness)
++	bool monitor(double sharpness, double scene = -1.0)
+ 	{
+ 		if (state_ != State::Focused && state_ != State::Failed)
+ 			return false;
++		if (!std::isfinite(sharpness) || sharpness < 0)
++			sharpness = 0;
++
++		/* A6L camera-iq 0108: reference = median of the first refSamples measurements at the final position */
++		if (state_ == State::Focused && refPend_.size() < t_.refSamples) {
++			refPend_.push_back(sharpness);
++			if (scene > 0)
++				scenePend_.push_back(scene);
++			if (refPend_.size() == t_.refSamples) {
++				focusedSharpness_ = upperMedian(refPend_);
++				if (!scenePend_.empty())
++					refScene_ = upperMedian(scenePend_);
++				const size_t n = std::min<size_t>(refPend_.size(), t_.monitorWindow);
++				win_.assign(refPend_.end() - static_cast<std::ptrdiff_t>(n), refPend_.end());
++			}
++			return false;
++		}
++		if (refScene_ <= 0 && scene > 0)
++			refScene_ = scene;
++
++		/* A6L camera-iq 0108: compare the median of the last monitorWindow measurements */
++		win_.push_back(sharpness);
++		while (win_.size() > t_.monitorWindow)
++			win_.erase(win_.begin());
++		const double s = win_.size() > 1 ? upperMedian(win_) : sharpness;
++
+ 		const double ref = state_ == State::Focused ? focusedSharpness_ : failedSharpness_;
+-		bool deviates = ref <= 0 ? sharpness > t_.minContrast
+-					 : (sharpness < ref * t_.rescanDrop || sharpness > ref * t_.rescanRise);
++		bool deviates = ref <= 0 ? s > t_.minContrast
++					 : (s < ref * t_.rescanDrop || s > ref * t_.rescanRise);
++		bool recovered = !deviates;
++		if (!deviates && ref > 0 && t_.rescanHysteresis > 0) {
++			/* A6L camera-iq 0108: between the trigger and the recovery thresholds the count holds */
++			const double h = std::min(t_.rescanHysteresis, 1.0);
++			recovered = s >= ref * (t_.rescanDrop + h * (1.0 - t_.rescanDrop)) &&
++				    s <= ref * (t_.rescanRise - h * (t_.rescanRise - 1.0));
++		}
++		if (t_.sceneChange > 0 && scene > 0 && refScene_ > 0 &&
++		    std::fabs(std::log(scene / refScene_)) > std::log1p(t_.sceneChange)) {
++			/* A6L camera-iq 0108: lasting scene brightness change (pan, light switched) */
++			deviates = true;
++			recovered = false;
++		}
+ 		if (deviations_ >= t_.rescanCount && t_.stableRatio > 0) {
+ 			/* A6L round 3: rescan pending, wait for the scene to settle (camera stopped moving) */
+-			if (!deviates) {
++			if (recovered) {
+ 				/* back to the focused value (shake / brief occlusion): no rescan */
+ 				deviations_ = 0;
+ 				waiting_ = 0;
+-				lastMonitor_ = sharpness;
++				lastMonitor_ = s;
++				return false;
++			}
++			if (!deviates) {
++				lastMonitor_ = s;	/* A6L camera-iq 0108: hysteresis band, keep pending */
+ 				return false;
+ 			}
+ 			const bool stable = lastMonitor_ >= 0 &&
+-					    std::fabs(sharpness - lastMonitor_) <
+-						    t_.stableRatio * std::max({ sharpness, lastMonitor_, 1e-12 });
+-			lastMonitor_ = sharpness;
++					    std::fabs(s - lastMonitor_) <
++						    t_.stableRatio * std::max({ s, lastMonitor_, 1e-12 });
++			lastMonitor_ = s;
+ 			if (!stable && ++waiting_ <= t_.stableWait)
+ 				return false;
+ 		} else {
+ 			const double prev = lastMonitor_;
+-			deviations_ = deviates ? deviations_ + 1 : 0;
+-			lastMonitor_ = sharpness;
++			deviations_ = deviates ? deviations_ + 1 : (recovered ? 0 : deviations_);
++			lastMonitor_ = s;
+ 			if (deviations_ < t_.rescanCount)
+ 				return false;
+ 			if (t_.stableRatio > 0) {
+ 				/* the deviating measurements already agree: the scene is settled, scan now */
+ 				const bool stable = prev >= 0 &&
+-						    std::fabs(sharpness - prev) <
+-							    t_.stableRatio * std::max({ sharpness, prev, 1e-12 });
++						    std::fabs(s - prev) <
++							    t_.stableRatio * std::max({ s, prev, 1e-12 });
+ 				if (!stable) {
+ 					waiting_ = 0;
+ 					return false;
+@@ -272,7 +391,7 @@
+ 			}
+ 		}
+ 		if (t_.localStep > 0 && state_ == State::Focused)
+-			return startLocal(sharpness);
++			return startLocal(s);
+ 		start();
+ 		return true;
+ 	}
+@@ -286,6 +405,91 @@
+ 	const std::vector<Sample> &localSamples() const { return local_; }
+ 
+ private:
++	/* A6L camera-iq 0108: upper median (n = 1: the value, 2: the larger, 3: the median) */
++	static double upperMedian(std::vector<double> v)
++	{
++		std::sort(v.begin(), v.end());
++		return v.empty() ? 0.0 : v[v.size() / 2];
++	}
++
++	unsigned int samplesNeeded() const
++	{
++		switch (state_) {
++		case State::Coarse: return t_.samplesCoarse;
++		case State::Fine: return t_.samplesFine;
++		case State::Local: return t_.samplesLocal;
++		default: return 1;
++		}
++	}
++
++	void resetMonitor()
++	{
++		win_.clear();
++		refPend_.clear();
++		scenePend_.clear();
++		refScene_ = -1.0;
++	}
++
++	/*
++	 * A6L camera-iq 0108: vertex of the least-squares parabola through every coarse and fine sample within one
++	 * coarse step of `centre` (samples at the same position averaged), limited to the sampled interval. False
++	 * without 3 distinct positions or without a maximum.
++	 */
++	bool fitPeak(int32_t centre, double &pos) const
++	{
++		std::vector<int32_t> xs;
++		std::vector<double> ys;
++		std::vector<int> ns;
++		const auto add = [&](const Sample &s) {
++			if (std::abs(s.dac - centre) > coarseStep_)
++				return;
++			for (size_t i = 0; i < xs.size(); i++) {
++				if (xs[i] == s.dac) {
++					ys[i] += s.sharpness;
++					ns[i]++;
++					return;
++				}
++			}
++			xs.push_back(s.dac);
++			ys.push_back(s.sharpness);
++			ns.push_back(1);
++		};
++		for (const auto &s : coarse_)
++			add(s);
++		for (const auto &s : fine_)
++			add(s);
++		if (xs.size() < 3)
++			return false;
++
++		const double scale = std::max<int32_t>(1, coarseStep_);
++		double m[5] = {}, r[3] = {};
++		double umin = 1e9, umax = -1e9;
++		for (size_t i = 0; i < xs.size(); i++) {
++			const double u = (xs[i] - centre) / scale, y = ys[i] / ns[i];
++			umin = std::min(umin, u);
++			umax = std::max(umax, u);
++			double p = 1.0;
++			for (int k = 0; k < 5; k++) {
++				m[k] += p;
++				if (k < 3)
++					r[k] += p * y;
++				p *= u;
++			}
++		}
++		/* normal equations of y = c0 + c1 u + c2 u^2, Cramer's rule */
++		const auto det3 = [](double a, double b, double c, double d, double e, double f, double g, double h,
++				     double i) { return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g); };
++		const double det = det3(m[0], m[1], m[2], m[1], m[2], m[3], m[2], m[3], m[4]);
++		if (std::fabs(det) < 1e-12)
++			return false;
++		const double c1 = det3(m[0], r[0], m[2], m[1], r[1], m[3], m[2], r[2], m[4]) / det;
++		const double c2 = det3(m[0], m[1], r[0], m[1], m[2], r[1], m[2], m[3], r[2]) / det;
++		if (!(c2 < 0))
++			return false;
++		pos = centre + std::clamp(-c1 / (2 * c2), umin, umax) * scale;
++		return true;
++	}
++
+ 	size_t localBest() const
+ 	{
+ 		size_t best = 0;
+@@ -406,6 +610,7 @@
+ 		state_ = State::Focused;
+ 		focusedSharpness_ = peak;
+ 		deviations_ = 0;
++		resetMonitor();	/* A6L camera-iq 0108 */
+ 		return target_ != old;
+ 	}
+ 
+@@ -442,7 +647,18 @@
+ 		if (peak < t_.minContrast || peak < worst * t_.minPeakRatio)
+ 			return fail(peak);
+ 
+-		const int32_t centre = coarse_[best].dac;
++		int32_t centre = coarse_[best].dac;
++		coarsePeak_ = peak;	/* A6L camera-iq 0108 */
++		if (t_.peakFit && best > 0 && best + 1 < coarse_.size()) {
++			/* A6L camera-iq 0108: centre the fine pass on the parabola through the coarse peak */
++			const double a = coarse_[best - 1].sharpness, c = coarse_[best + 1].sharpness;
++			const double den = a - 2 * peak + c;
++			if (den < 0) {
++				const double off = std::clamp(0.5 * (a - c) / den, -0.5, 0.5);
++				centre = std::clamp(static_cast<int32_t>(std::lround(centre + off * coarseStep_)),
++						    lo_, hi_);
++			}
++		}
+ 		const int32_t fstep = std::max<int32_t>(1, coarseStep_ / static_cast<int32_t>(t_.fineSteps));
+ 		finePositions_.clear();
+ 		for (int32_t p = centre - coarseStep_ + fstep; p < centre + coarseStep_; p += fstep) {
+@@ -468,8 +684,18 @@
+ 		if (peak < t_.minContrast)
+ 			return fail(peak);
+ 
++		/* A6L camera-iq 0108: the fine pass contradicts the coarse peak (outlier): one full rescan */
++		if (t_.fineMinRatio > 0 && retries_ == 0 && peak < t_.fineMinRatio * coarsePeak_) {
++			start();
++			retries_ = 1;
++			return true;
++		}
++
+ 		double pos = fine_[best].dac;
+-		if (best > 0 && best + 1 < fine_.size()) {
++		double fitted;
++		if (t_.peakFit && fitPeak(fine_[best].dac, fitted)) {
++			pos = fitted;	/* A6L camera-iq 0108 */
++		} else if (best > 0 && best + 1 < fine_.size()) {
+ 			/* parabola through (x-1, a) (x, b) (x+1, c) on a uniform grid */
+ 			const double a = fine_[best - 1].sharpness, b = peak, c = fine_[best + 1].sharpness;
+ 			const double h = (fine_[best + 1].dac - fine_[best - 1].dac) / 2.0;
+@@ -484,6 +710,7 @@
+ 		state_ = State::Focused;
+ 		focusedSharpness_ = peak;
+ 		deviations_ = 0;
++		resetMonitor();	/* A6L camera-iq 0108 */
+ 		return target_ != old;
+ 	}
+ 
+@@ -495,6 +722,7 @@
+ 		failedSharpness_ = peak;
+ 		focusedSharpness_ = 0;
+ 		deviations_ = 0;
++		resetMonitor();	/* A6L camera-iq 0108 */
+ 		return target_ != old;
+ 	}
+ 
+@@ -518,6 +746,16 @@
+ 	unsigned int localMisses_ = 0;
+ 	unsigned int waiting_ = 0;
+ 	double lastMonitor_ = -1.0;
++	/* A6L camera-iq 0108 */
++	std::vector<double> pend_;
++	int32_t pendDac_ = -1;
++	State pendState_ = State::Idle;
++	unsigned int retries_ = 0;
++	double coarsePeak_ = 0.0;
++	double lastScanLuma_ = -1.0;
++	unsigned int lumaSkips_ = 0;
++	std::vector<double> win_, refPend_, scenePend_;
++	double refScene_ = -1.0;
+ };
+ 
+ } /* namespace a6l_af */

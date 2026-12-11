@@ -1,0 +1,221 @@
+From: A6L camera round 2
+Subject: [PATCH] ipa: simple: agc: tuning-file AE target, low-light target, highlight constraint
+
+Make the hard-coded kLinearTarget (0.4) configurable from the tuning file, add a
+gain-dependent low-light target and an optional histogram-quantile highlight
+constraint (bounded cut, shared with Adjust as activeState.agc.drcGain).
+Without the new keys the behaviour equals the deployed IPA. Applies on 0030.
+---
+diff -urN a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -30,21 +30,77 @@
+  * the logarithmic target error and at most a1.5x change (either direction).
+  * This avoids an absolute-luminance error limiting dark-scene changes to8%. */
+ static constexpr double kMaxFactor = 1.5;
++/* A6L: weights of the SwStatsCpu luminance histogram (swstats_cpu.cpp kRedYMul..) */
++static constexpr double kLumaR = 77.0 / 256.0;
++static constexpr double kLumaG = 150.0 / 256.0;
++static constexpr double kLumaB = 29.0 / 256.0;
++/* A6L: smoothing of the DRC factor handed to Adjust (log domain, per stats frame) */
++static constexpr double kDrcSmoothing = 0.25;
+ 
+-int Agc::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-1.0f, 1.0f, 0.0f);
++
++	/*
++	 * A6L: optional per-sensor AE tuning, e.g.
++	 *   - Agc:
++	 *       target: 0.2              # linear mean of the black-subtracted,
++	 *                                # pre-WB luminance histogram at 0 EV
++	 *       lowLightTarget: 0.14     # target at gain >= lowLightGainEnd
++	 *       lowLightGainStart: 4.0   # (log-gain interpolation in between)
++	 *       lowLightGainEnd: 8.0
++	 *       highlightQuantile: 0.98  # 0 disables the highlight constraint
++	 *       highlightTarget: 0.9     # that quantile must stay below this
++	 *                                # fraction of the white-balanced
++	 *                                # neutral clip level
++	 *       highlightMaxCut: 1.0     # EV the constraint may go below target
++	 * Without these keys the behaviour is unchanged (target 0.4, no
++	 * low-light or highlight terms).
++	 */
++	target_ = std::clamp(tuningData["target"].get<double>().value_or(kLinearTarget),
++			     0.02, 0.8);
++	lowLightTarget_ = std::clamp(tuningData["lowLightTarget"].get<double>().value_or(target_),
++				     0.02, 0.8);
++	lowLightGainStart_ = std::clamp(tuningData["lowLightGainStart"].get<double>().value_or(4.0),
++					1.0, 64.0);
++	lowLightGainEnd_ = std::clamp(tuningData["lowLightGainEnd"].get<double>().value_or(8.0),
++				      lowLightGainStart_ * 1.01, 128.0);
++	highlightQuantile_ = std::clamp(tuningData["highlightQuantile"].get<double>().value_or(0.0),
++					0.0, 0.999);
++	highlightTarget_ = std::clamp(tuningData["highlightTarget"].get<double>().value_or(0.9),
++				      0.1, 1.0);
++	highlightMaxCut_ = std::clamp(tuningData["highlightMaxCut"].get<double>().value_or(1.0),
++				      0.0, 3.0);
++
++	LOG(IPASoftExposure, Info)
++		<< "Target " << target_ << " (low light " << lowLightTarget_
++		<< " at gain " << lowLightGainStart_ << "-" << lowLightGainEnd_
++		<< "), highlight q" << highlightQuantile_ << " <= " << highlightTarget_
++		<< " of white, max cut " << highlightMaxCut_ << " EV";
+ 	return 0;
+ }
+ 
+-int Agc::configure([[maybe_unused]] IPAContext &context,
++int Agc::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+ 	exposureValue_ = 0.0f;
+ 	aeState_ = controls::AeStateSearching;
++	drcGain_ = 1.0;
++	context.activeState.agc.drcGain = 1.0;
+ 	return 0;
+ }
+ 
++double Agc::currentTarget(double gain) const
++{
++	if (lowLightTarget_ == target_ || gain <= lowLightGainStart_)
++		return target_;
++	if (gain >= lowLightGainEnd_)
++		return lowLightTarget_;
++	const double t = std::log(gain / lowLightGainStart_) /
++			 std::log(lowLightGainEnd_ / lowLightGainStart_);
++	return target_ * std::pow(lowLightTarget_ / target_, t);
++}
++
+ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+ 		      [[maybe_unused]] uint32_t frame, IPAFrameContext &frameContext,
+ 		      const ControlList &request)
+@@ -62,12 +118,12 @@
+ {
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			 double target, double exposureMSV)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+ 
+-	double target = kLinearTarget * std::exp2(frameContext.exposureValue);
+ 	double error = target - exposureMSV;
+ 
+ 	if (std::abs(error) <= target * kRelativeTolerance)
+@@ -169,11 +225,71 @@
+ 		return;
+ 	}
+ 	double mean = sum / samples / (255.0 - black);
+-	double target = kLinearTarget * std::exp2(frameContext.exposureValue);
+-	aeState_ = std::abs(target - mean) <= target * kRelativeTolerance
++	double target = currentTarget(frameContext.sensor.gain) *
++			std::exp2(frameContext.exposureValue);
++
++	/*
++	 * A6L: exposure ratio wanted by the mean target, optionally limited by
++	 * a highlight constraint: the highlightQuantile_ of the luminance
++	 * histogram must not exceed highlightTarget_ times the luminance at
++	 * which a neutral surface reaches white after the AWB gains (the
++	 * colour matrix rows sum to 1, so neutrals keep that level). The cut
++	 * below the mean target is bounded by highlightMaxCut_ EV.
++	 */
++	const double floor = 1.0 / (255.0 - black);
++	const double meanRatio = target / std::max(mean, floor);
++	double ratio = meanRatio;
++	double quantile = 0.0;
++	double white = 1.0;
++	if (highlightQuantile_ > 0.0) {
++		const double rank = highlightQuantile_ * samples;
++		double cumulative = 0.0;
++		unsigned int i = 0;
++		for (; i < stats->yHistogram.size(); ++i) {
++			const double count = stats->yHistogram[i];
++			if (count > 0 && cumulative + count >= rank) {
++				const double frac = (rank - cumulative) / count;
++				quantile = std::max(0.0, (i + frac) * binWidth - black) /
++					   (255.0 - black);
++				break;
++			}
++			cumulative += count;
++		}
++		if (i == stats->yHistogram.size())
++			quantile = 1.0;
++
++		const RGB<float> &gains = context.activeState.awb.gains;
++		const double gr = std::max(static_cast<double>(gains.r()), 0.01);
++		const double gb = std::max(static_cast<double>(gains.b()), 0.01);
++		const double neutralMax = std::min({ 1.0, gr, gb });
++		white = neutralMax * (kLumaR / gr + kLumaG + kLumaB / gb);
++
++		const double highlightRatio =
++			highlightTarget_ * white / std::max(quantile, floor);
++		if (highlightRatio < ratio)
++			ratio = std::max(highlightRatio,
++					 meanRatio * std::exp2(-highlightMaxCut_));
++	}
++
++	/* Share the intended highlight cut with Adjust (smoothed, log domain). */
++	const double drcTarget = std::max(1.0, meanRatio / ratio);
++	drcGain_ = std::exp((1.0 - kDrcSmoothing) * std::log(drcGain_) +
++			    kDrcSmoothing * std::log(drcTarget));
++	context.activeState.agc.drcGain = drcGain_;
++
++	/* Express the combined decision as an equivalent mean for updateExposure(). */
++	const double effective = target / ratio;
++	aeState_ = std::abs(target - effective) <= target * kRelativeTolerance
+ 		 ? controls::AeStateConverged : controls::AeStateSearching;
+ 	metadata.set(controls::AeState, aeState_);
+-	updateExposure(context, frameContext, mean);
++
++	LOG(IPASoftExposure, Debug)
++		<< "mean " << mean << " target " << target
++		<< " q" << highlightQuantile_ << " " << quantile
++		<< " white " << white << " meanRatio " << meanRatio
++		<< " ratio " << ratio << " drc " << drcGain_;
++
++	updateExposure(context, frameContext, target, effective);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+diff -urN a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -34,7 +34,19 @@
+ private:
+ 	float exposureValue_ = 0.0f;
+ 	int32_t aeState_ = controls::AeStateSearching;
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			    double target, double exposureMSV);
++	double currentTarget(double gain) const;
++
++	/* A6L: tuning-file AE parameters (defaults = deployed behaviour) */
++	double target_ = 0.4;
++	double lowLightTarget_ = 0.4;
++	double lowLightGainStart_ = 4.0;
++	double lowLightGainEnd_ = 8.0;
++	double highlightQuantile_ = 0.0;
++	double highlightTarget_ = 0.9;
++	double highlightMaxCut_ = 1.0;
++	double drcGain_ = 1.0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff -urN a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -40,6 +40,12 @@
+ 		int32_t exposure;
+ 		double again;
+ 		bool valid;
++		/*
++		 * A6L: how far (>= 1, linear factor) the highlight constraint holds
++		 * the exposure below the mean-luminance target; Adjust may use it
++		 * to lift the midtones (global DRC). 1.0 = no highlight cut.
++		 */
++		double drcGain;
+ 	} agc;
+ 
+ 	struct {
