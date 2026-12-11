@@ -2655,8 +2655,7 @@ After each meaningful test: update this chart, link the report, and separate "co
   Pushed to origin at the owner's request ("make sure everything is committed and on GitHub"): origin/main = main.
   Before the push the 30,186 added lines were scanned: no key blocks, tokens, private addresses, Wi-Fi name, MAC or
   serial among them. NOT new, and still public from earlier pushes: the spare's USB serial (316 lines in 237 files),
-  private LAN addresses (54 lines), a Wi-Fi name (2 lines), MAC addresses (36 lines), one phone number that sent a
-  test SMS (docs/misc-20260924.md and a radio test), IMEI-like values in radio tests (real or not: not checked).
+  private LAN addresses (54 lines), a Wi-Fi name (2 lines), MAC addresses (36 lines), one phone number, and IMEI-like values in radio tests (real or not: not checked).
   Removing them from the history needs a rewrite and a forced push: the owner's decision, not done.
 - **Camera hardware-ISP sources were never lost**, only never committed. Now in git (8b8dcf8):
   `device/hisense/a6l/kernel/camera/hwisp` (kernel m4 + the four patches) and
@@ -2666,7 +2665,7 @@ After each meaningful test: update this chart, link the report, and separate "co
 - **Kernel work trees.** The two git checkouts of Linux 7.2.3 in WSL had uncommitted A6L changes (14 and 19 files);
   saved as patches in `device/hisense/a6l/kernel/local-trees` (394127a). Whether upstream 7.2.3 plus the tracked
   patches gives the shipped kernel is not checked (audit running: docs/review-20261211/outside-git.md).
-- **Signing keys** backed up (owner's instruction) to the owner's Dropbox folder `A6L`:
+- **Signing keys** backed up off the build machine (owner's instruction, location in the session notes):
   `a6l-release-signing-keys-20261211.tar`, 268 files, compared identical with the originals. Not encrypted further.
 - **Charge guard N1** (81838f6): an unreadable fuel gauge no longer suspends charging. Owner: no protections that are
   unnecessary and can strand the phone. The charger chip keeps its own limits whatever Linux reads (`jeita_hard`
