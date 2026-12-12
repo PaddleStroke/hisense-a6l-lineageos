@@ -313,7 +313,18 @@ class AdbRecoveryDevice:
             raise
         self.must(f'{T} rm -f {remote}')
 
+    def _gone(self):
+        devices = subprocess.run([self.adb[0], 'devices'], capture_output=True, text=True, timeout=10)
+        rows = devices.stdout.splitlines()
+        return (devices.returncode == 0 and bool(rows) and rows[0] == 'List of devices attached'
+                and not any(row.split()[:1] == [self.adb[2]] for row in rows[1:]))
+
     def power(self, value):
+        """Power the phone off or reset it at the end of a run. Returns what was done: the value asked for, or
+        'left-in-recovery' when the recovery has no poweroff applet (the V74 diagnostic recovery: rel5 flash of
+        11 Dec 2026, "toybox: Unknown command poweroff", exit 127, after every write had been read back). A missing
+        applet is not a failed update: for 'reset' the sysrq restart that every flash script already uses is tried;
+        for 'off' the phone is left in the recovery and the report says so."""
         action = {'off': 'poweroff', 'reset': 'reboot'}.get(value)
         if action is None:
             raise AdbStop('power value not permitted: %r' % value)
@@ -321,13 +332,25 @@ class AdbRecoveryDevice:
         rc, out, err = self.shell(
             f'{T} sync && {{ echo A6L_POWER_REQUEST; {T} {action}; '
             'rc=$?; echo A6L_POWER_EXIT:$rc; exit "$rc"; }', timeout=30)
-        if rc == 0 and 'A6L_POWER_REQUEST' in out.splitlines():
-            return
-        if 'A6L_POWER_REQUEST' in out.splitlines() and 'A6L_POWER_EXIT:' not in out:
+        lines = out.splitlines()
+        if rc == 0 and 'A6L_POWER_REQUEST' in lines:
+            return value
+        if 'A6L_POWER_REQUEST' in lines and 'A6L_POWER_EXIT:' not in out:
             # A successful reboot can disconnect the shell before it returns an exit status.
-            devices = subprocess.run([self.adb[0], 'devices'], capture_output=True, text=True, timeout=10)
-            rows = devices.stdout.splitlines()
-            if (devices.returncode == 0 and rows and rows[0] == 'List of devices attached'
-                    and not any(row.split()[:1] == [self.adb[2]] for row in rows[1:])):
-                return
+            if self._gone():
+                return value
+        if 'A6L_POWER_EXIT:127' in lines and ('Unknown command %s' % action) in (out + err):
+            if value == 'reset':
+                try:
+                    self.shell(f'{T} sync; echo b > /proc/sysrq-trigger', timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
+                for _ in range(10):
+                    if self._gone():
+                        self.log.append(('power', 'reset-sysrq'))
+                        return value
+                    time.sleep(1)
+                raise AdbStop('recovery has no reboot applet and the sysrq restart did not take the phone off adb')
+            self.log.append(('power', 'left-in-recovery'))
+            return 'left-in-recovery'
         raise AdbStop(f'recovery {action} failed ({rc}): {out[-200:]} {err[-200:]}')

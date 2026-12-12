@@ -257,8 +257,7 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
             raise StopRun('invariant regions changed during a read-only session: %s' % [k for k in inv_after if inv_after[k] != inv_before[k]])
         report['rehearsal_passed'] = True
         save()
-        dev.power(power_after or 'reset')
-        report['power'] = power_after or 'reset'
+        report['power'] = dev.power(power_after or 'reset') or power_after or 'reset'
         save()
         return
     # ---- writes: boot, dtbo, vendor, system only; r6b: only those that change ----
@@ -298,8 +297,8 @@ def run_update(dev, capture, images, prev_images, prev_compat, new_compat, kit_e
     save()
     if inv_after != inv_before:
         raise StopRun('protected regions changed: %s (do not boot; inspect)' % [k for k in inv_after if inv_after[k] != inv_before[k]])
-    dev.power(power_after or 'off')
-    report['power'] = power_after or 'off'
+    # 'left-in-recovery' when the recovery cannot power off (RomUpdateAdbV1.power): every write is already read back.
+    report['power'] = dev.power(power_after or 'off') or power_after or 'off'
     save()
 
 
@@ -395,6 +394,5 @@ def run_rollback(dev, capture, update_capture, kit_expected, report, save, power
     save()
     if inv_after != inv_before:
         raise StopRun('protected regions changed during the rollback: %s' % [k for k in inv_after if inv_after[k] != inv_before[k]])
-    dev.power(power_after or 'reset')
-    report['power'] = power_after or 'reset'
+    report['power'] = dev.power(power_after or 'reset') or power_after or 'reset'
     save()

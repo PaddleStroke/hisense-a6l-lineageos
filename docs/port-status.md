@@ -2796,3 +2796,31 @@ After each meaningful test: update this chart, link the report, and separate "co
     fixes and charge guard not verified yet: needs USB debugging switched on after the set-up.
   - Set-up option "Update Lineage Recovery alongside the OS": to be left off (the slot holds the diagnostic
     recovery; BoardConfig-release.mk says no service starts install-recovery.sh, not re-checked on rel5).
+- **rel5 verified on the spare over adb (t113, 12 Dec 12:21), and the two open points of the night explained.**
+  - `24.0-20261211` (build utc 1796995015), user, release-keys, Enforcing; boot reason `reboot,factory_reset`;
+    uptime 17 h, so no restart since the flash. `ro.crypto.state=encrypted`, `ro.crypto.type=file`; /data ext4 on
+    userdata, /metadata and /cache mounted; vendor fstab carries `fileencryption=aes-256-xts:aes-256-cts:v2`. No lock
+    credential set yet (CredentialType NONE). Recovery switch check: slot = diag (8ecb8e9e). 0 fatal exceptions,
+    0 native crashes, 75 denials in the buffers, none new in kind (kmsg_debug writes by a6l scripts, dex2oat,
+    boringssl self test, shell reads from my own checks).
+  - Not verified on a user build over adb: `/proc/sys/kernel/panic` (shell may not read it); the radio and Wi-Fi
+    state properties read empty to shell (vendor_a6l_prop is not readable by shell); `a6l_radio` has run and stopped,
+    wlan0 exists, SIM absent. The phone's clock was 5 h 04 min behind (new data, no network time yet).
+  - **adb before USB debugging was on = Android's trade-in mode**, stock behaviour, not ours: on the first set-up
+    screen adbd runs with authentication off (`should_enter_tradeinmode()` in packages/modules/adb daemon/main.cpp;
+    adbd logged "authentication not required") in a restricted domain, and refused every service I asked for
+    (shell, exec, sync). It ended when the set-up was completed; adbd then restarted with the normal prompt
+    (`adbd_auth: sending prompt`), which the owner accepted.
+  - **USB drops all night = the phone going to sleep on the laptop port.** Phone side: 1420 USB disconnects in
+    10.6 h, about 135 an hour, 557 of them in second :00 and 137 in :59 of the minute (the e-ink clock's minute
+    wake-up); none while the owner used the phone. Stay-awake was no longer set after the wipe. Before the wipe it
+    was at 15, which hid this. Suspend counters are not readable on a user build, so the sleep itself is inferred.
+    A stock phone stays awake while a computer has its USB port configured; to do for rel6: hold a wakeup source
+    while the port is configured by a host (as v34 does on a raised Quick Charge adapter).
+  - Stay-awake reads 15 again on 12 Dec 12:22 (set by the owner in Developer options).
+- **Flashing tool: power step fixed (12 Dec).** `RomUpdateAdbV1.power()` returns what was done. A recovery without
+  the applet (exit 127, "Unknown command") is no longer a failed update: `reset` falls back to sync + sysrq b and
+  checks the phone left adb; `off` leaves the phone in the recovery and reports `power: left-in-recovery` (worker
+  exit 0, a note is printed). Other failures stop as before. New `tools/tests/test-rom-adb-power.py` (12 checks);
+  wipe-compat, flash-guards and keep-data suites still pass. Not run on a phone. The kits on the laptop still carry
+  the old copy.

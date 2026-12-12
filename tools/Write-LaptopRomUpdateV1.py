@@ -395,6 +395,8 @@ def main():
     keys = ('scope', 'error', 'predecessor', 'compat', 'readback_verified', 'wipe_zero_verified', 'invariants_unchanged',
             'rehearsal_passed', 'power')
     print(json.dumps({k: report.get(k) for k in keys}, indent=2))
+    if report.get('power') == 'left-in-recovery':
+        print('note: this recovery cannot power off; the phone is still in the recovery. Restart it from there.')
     ok = report.get('power') and not report.get('error') and (report.get('readback_verified') or report.get('rehearsal_passed'))
     if args.wipe_data and args.mode == 'update':
         ok = ok and report.get('wipe_zero_verified') and report.get('invariants_unchanged')
