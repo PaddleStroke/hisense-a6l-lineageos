@@ -2773,3 +2773,26 @@ After each meaningful test: update this chart, link the report, and separate "co
     the bootloader message again on its way out; flash-rel5.sh reads and repairs it in the diagnostic recovery.
   - For rel6: front touch in the recovery (re-bind step), the rear touch ignored there, and the recovery's kernel log
     saved to /cache at every start.
+- **rel5 flashed on the spare with data erased (t113, 11 Dec 19:06 to 19:22; state on 12 Dec 12:20).**
+  - 19:06:12 the switch wrote the diagnostic recovery back (read back, was lineage, tries 1). 19:06:59 flash started
+    (`start-flash-rel5.sh`, laptop `flash-rel5.sh`). The bootloader message was `boot-recovery` again and was
+    rewritten to `bootonce-bootloader` from the diagnostic recovery (one 4 KiB write to misc, as at the rel4 flash).
+  - Kit tool (`--mode update --wipe-data`, adb-recovery): vendor 9239e689 and system 265acf02 written and read back,
+    boot and dtbo skipped as unchanged, first 2048 sectors of metadata and of userdata zeroed and read back,
+    protected regions unchanged. Waived by the wipe: ext4/none -> ext4/fileencryption=aes-256-xts:aes-256-cts:v2.
+  - **Tool defect:** the run then stopped with `worker_exit 1` on its last step, `toybox poweroff`, which the
+    diagnostic recovery (v74) does not have ("Unknown command poweroff", exit 127). Before 54b2235 (20 Nov) the
+    power step ignored its result; since then it is checked, and this was the first update run to reach it on that
+    recovery with the new code. Nothing was half-written. To fix: power off / reset by sysrq when the applet is
+    missing. `flash-rel5.sh` stopped at FLASH_NOT_CONFIRMED and left the phone in the recovery.
+  - 19:18:49 restarted by hand (`rel5-finish-restart.sh`: checks the report says exactly the above, then sync and
+    sysrq b; the kit tool was not run again). USB: 18d1:4ee1 at +166 s, 18d1:4ee7 at +208 s, adb state `device`.
+  - **Open, seen from the laptop only:** the laptop's adb gets the connection banner (product lineage_gsi_a6l) and
+    state `device` on erased data, with no key shipped in a release image, but every service is refused (`shell`,
+    `exec-out` and `sync` all "closed"). And the phone drops off USB and comes back about 77 times an hour, all
+    night (19:00 to 12:00, every hour between 73 and 90), from the phone's side: the laptop's capture loop only
+    polls. No log could be read. Cause not known for either.
+  - 12 Dec: the owner sees the welcome screen (first-start set-up), so the system starts. Encryption state, general
+    fixes and charge guard not verified yet: needs USB debugging switched on after the set-up.
+  - Set-up option "Update Lineage Recovery alongside the OS": to be left off (the slot holds the diagnostic
+    recovery; BoardConfig-release.mk says no service starts install-recovery.sh, not re-checked on rel5).
