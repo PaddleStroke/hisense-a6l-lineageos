@@ -20,13 +20,20 @@ on property:init.svc.vendor.hwcomposer-3=running
     start vendor.a6l_epdd
     start vendor.a6l_eink
 
-service vendor.a6l_epdd /vendor/bin/hw/a6l_epdd --socket a6l_epd --no-master --dither ${persist.vendor.eink.dither:-ordered} --lease hwc:a6l.hwc.lease --wait-drm 60 --waveform /mnt/vendor/persist/epd/epd-nor.bin --waveform /data/vendor/epd/epd-nor.bin --nor-spidev auto --waveform-cache /data/vendor/epd/epd-nor.bin --waveform /vendor/etc/epd/epd-nor.bin --lib /vendor/lib64/libtcon_eink.so --idle-off ${persist.vendor.eink.idle_off_s:-30} --wakelock --lead ${persist.vendor.eink.lead:-10} --tail ${persist.vendor.eink.tail:-20} --overlap-gen ${persist.vendor.eink.overlap_gen:-1} --chain ${persist.vendor.eink.chain:-1} --crtc-wakelock ${persist.vendor.eink.crtc_wakelock:-1} --lock-clean ${persist.vendor.eink.lock_clean:-1}
+service vendor.a6l_epdd /vendor/bin/hw/a6l_epdd --socket a6l_epd --no-master --dither ${persist.vendor.eink.dither:-ordered} --lease hwc:a6l.hwc.lease --wait-drm 60 --waveform /mnt/vendor/persist/epd/epd-nor.bin --waveform /data/vendor/epd/epd-nor.bin --nor-spidev auto --waveform-cache /data/vendor/epd/epd-nor.bin --waveform /vendor/etc/epd/epd-nor.bin --lib /vendor/lib64/libtcon_eink.so --idle-off ${persist.vendor.eink.idle_off_s:-30} --wakelock --lead ${persist.vendor.eink.lead:-10} --tail ${persist.vendor.eink.tail:-20} --overlap-gen ${persist.vendor.eink.overlap_gen:-1} --chain ${persist.vendor.eink.chain:-1} --crtc-wakelock ${persist.vendor.eink.crtc_wakelock:-1} --lock-clean ${persist.vendor.eink.lock_clean:-1} --stream ${persist.vendor.eink.stream:-1} --vblank-fault ${persist.vendor.eink.vblank_fault:-0}
     class hal
     user system
     group system graphics wakelock
     # eink-round4: /sys/power/wake_lock needs CAP_BLOCK_SUSPEND (kernel/power/wakelock.c); without it every update and
     # the 0013 a6l_epdd_crtc lock were EPERM and Android suspended in the middle of an update (6 Oct 17:01:56)
     capabilities BLOCK_SUSPEND
+    # S1 (13 Dec 2026): the scan-out thread asks for SCHED_FIFO priority 2 while an update is driven, so that a busy
+    # system does not make it miss a vblank (a missed flip scans a drive frame twice). The limit allows exactly that
+    # and no more; without it the daemon logs one WARN and scans out at normal priority, as before S1.
+    # --vblank-fault 0: a missed vblank inside a waveform is logged, not turned into a failed update with a full
+    # clear of the panel (the code default). It was only logged before S1 too (9 of 403 updates); to be looked at
+    # again once the miss rate with the real-time priority has been measured on a phone.
+    rlimit rtprio 2 2
     socket a6l_epd stream 0660 system system
     disabled
     # Display work may use all CPUs; do not confine it to system-background.
