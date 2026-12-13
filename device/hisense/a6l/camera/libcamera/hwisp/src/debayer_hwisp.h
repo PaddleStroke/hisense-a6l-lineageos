@@ -62,6 +62,8 @@ public:
 	/* A6L 0122: lens shading mesh (camss 0006) */
 	bool hasLsc() const;
 	bool applyLsc(const a6l_lsc::Control &mesh);
+	/* A6L 0125: what the driver does right now (camss 0008, bits a6l_lsc::kState*); false on older modules */
+	bool readIspState(uint32_t &state) const;
 	/* A6L 0123: ABF noise profile (camss 0007) */
 	bool hasNoiseProfile() const;
 	bool applyNoiseProfile(const a6l_abf::Control &profile);
@@ -115,6 +117,7 @@ private:
 	/* A6L 0122 */
 	void loadA6lStockTables(const std::string &tuningFile);
 	void configureLsc();
+	void confirmLsc();	/* A6L 0125 */
 	void updateLsc(float gain);
 	/* A6L 0123 */
 	void configureAbfProfile();
@@ -185,6 +188,7 @@ private:
 	/* A6L 0123: stock ABF noise profiles (from <tuning>_stock.yaml) */
 	a6l_abf::Tables abfTables_;
 	bool abfStock_ = true;		/* persist.vendor.a6l.hwisp.abf.stock */
+	bool abfLive_ = true;		/* A6L 0125: persist.vendor.a6l.hwisp.abf.live; false = one strength per stream */
 	bool abfProfileOn_ = false;	/* a stock profile is in the kernel control for this stream */
 	bool abfStepValid_ = false;
 	int abfStep_ = 0;		/* gain step (1/8 stop) of the profile in the control */
@@ -198,11 +202,18 @@ private:
 	float lscLlStart_ = 8.0f;	/* persist.vendor.a6l.hwisp.lsc.llstart / 100 */
 	float lscLlEnd_ = 12.0f;	/* persist.vendor.a6l.hwisp.lsc.llend / 100 */
 	bool lscAe_ = true;		/* persist.vendor.a6l.hwisp.lsc.ae */
-	bool lscLive_ = true;		/* kernel a6l_isp_lsc >= 2: meshes may change while streaming */
-	bool lscOn_ = false;		/* a correcting mesh is in the control for this stream */
+	/* A6L 0125: lscOn_, lscLive_ and lscStatsGain_ come from the kernel's state control at the first frame */
+	bool lscLiveKnob_ = true;	/* persist.vendor.a6l.hwisp.lsc.live */
+	bool lscWanted_ = false;	/* a correcting mesh of this camera is in the control */
+	bool lscStateDue_ = false;	/* the kernel state of this stream has not been read yet */
+	unsigned int lscStateTries_ = 0;
+	float lscMeshGain_ = 1.0f;	/* frame-mean gain of the mesh in the control */
+	float aeQuantile_ = 0.0f;	/* the tuning's Agc highlightQuantile (0 = not given) */
+	bool lscLive_ = false;		/* the kernel follows mesh changes while streaming, and the switch allows it */
+	bool lscOn_ = false;		/* the kernel reports the lens shading block on for this stream */
 	int lscLevel_ = a6l_lsc::kLevels;	/* weight of the normal mesh wanted for the current gain */
 	int lscSent_ = -1;		/* weight of the mesh in the control */
-	float lscStatsGain_ = 1.0f;	/* frame-mean gain of the mesh in the control (1 = none / not compensated) */
+	float lscStatsGain_ = 1.0f;	/* what the exposure statistics are divided by (1 = none / not compensated) */
 	unsigned int lscFailures_ = 0;
 	int lastNoiseLog_ = -1;
 	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */

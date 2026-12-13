@@ -47,7 +47,8 @@ struct Tables {
 /* Weight of the normal-light mesh for a sensor gain, in steps of 1 / kLevels (kLevels = normal light) */
 inline int normalLevel(float gain, float start, float end)
 {
-	if (!(start > 0.0f) || !(end > start) || gain <= start)
+	/* A6L 0125: a gain that is not a number means "unknown": normal light (lround of it is undefined) */
+	if (std::isnan(gain) || !(start > 0.0f) || !(end > start) || gain <= start)
 		return kLevels;
 	if (gain >= end)
 		return 0;
@@ -96,6 +97,44 @@ inline float frameGain(const Tables &t, const Control &applied)
 inline bool isUnity(const Control &m)
 {
 	return std::all_of(m.begin(), m.end(), [](uint16_t v) { return v == kUnity; });
+}
+
+/*
+ * A6L 0125: the kernel says what it does (camss 0008, read-only control "ISP State", camss-vfe-4-8-isp.h
+ * A6L_ISP_STATE_*); user space no longer reads the module parameter from sysfs and no longer assumes.
+ */
+constexpr uint32_t kStateStreaming = 0x01;	/* the Bayer pipeline is programmed and streaming */
+constexpr uint32_t kStateLscAllowed = 0x02;	/* the kernel switch is not 0: a mesh will be applied */
+constexpr uint32_t kStateLscOn = 0x04;		/* this stream runs with the lens shading block on */
+constexpr uint32_t kStateLscLive = 0x08;	/* ... and a new mesh is applied while it streams */
+
+/* Before the stream: send this camera's mesh (true) or the all-1.0 mesh that leaves the block off (false) */
+inline bool sendMesh(bool tablesValid, int strength, bool stateKnown, uint32_t state)
+{
+	return tablesValid && strength > 0 && stateKnown && (state & kStateLscAllowed);
+}
+
+struct Applied {
+	bool on = false;	/* the hardware corrects this stream with the mesh that was sent */
+	bool live = false;	/* a new mesh may be sent while it streams */
+	float statsGain = 1.0f;	/* what the exposure statistics are divided by (1 = nothing) */
+};
+
+/*
+ * At the first frame of a stream: what is really applied. The statistics are compensated only when the driver
+ * reports the block on for the running stream; anything unknown (old kernel, read failed, not streaming) counts as
+ * not applied. meshSent: a correcting mesh of this camera is in the control; meshGain: its frameGain().
+ */
+inline Applied applied(bool meshSent, bool stateKnown, uint32_t state, bool compensate, bool liveSwitch, float meshGain)
+{
+	Applied a;
+	if (!meshSent || !stateKnown || !(state & kStateStreaming) || !(state & kStateLscOn))
+		return a;
+	a.on = true;
+	a.live = liveSwitch && (state & kStateLscLive);
+	if (compensate && std::isfinite(meshGain) && meshGain > 1.0f)
+		a.statsGain = meshGain;
+	return a;
 }
 
 } /* namespace a6l_lsc */

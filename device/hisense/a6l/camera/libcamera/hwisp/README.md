@@ -10,7 +10,10 @@ in git; the sources lived in git-ignored working folders and in WSL).
 - `patches/0120..0123`: the picture-quality fixes of 11 Dec 2026 (below), on top of r14 + 0118 + 0119.
 - `patches/0124`: white balance hold, a patch of the IPA module's own tree (IPA r12 = the October IPA tree with
   0108, 0110, 0114; applying exactly those three reproduces the installed module byte for byte, checked 11 Dec).
-- `src/debayer_hwisp.cpp`, `.h`, `a6l_lsc.h`, `a6l_abf.h`: the current hardware-ISP class (r14 + 0120 + 0122 + 0123).
+- `patches/0125`: the review fixes of 13 Dec 2026 (below), on top of r14 + 0118..0123.
+- `src/debayer_hwisp.cpp`, `.h`, `a6l_lsc.h`, `a6l_lsc_stats.h`, `a6l_abf.h`: the current hardware-ISP class (r14 +
+  0120 + 0122 + 0123 + 0125). `src/swstats_cpu.cpp`, `.h`: the statistics (r14 + 0125; the header lives under
+  `include/libcamera/internal/software_isp/` in the tree and is not in the r14 hash list below).
 - `src/a6l_awb_locus.h`: the arithmetic of 0124 (the file the patch adds to `src/ipa/simple/algorithms/`).
 - `src/R14-TREE-SHA256SUMS`: hashes of the 94 source files of the r14 tree under `src/libcamera/software_isp`,
   `src/ipa/simple`, `src/android` and `src/libcamera/pipeline/simple`, so a tree rebuilt from the patches can be
@@ -35,10 +38,11 @@ in git; the sources lived in git-ignored working folders and in WSL).
   Stock has one populated mesh per light level (TL84 normal and low light; its A, D65 and Horizon meshes are all 1.0
   because its per-frame colour-shading adapter starts from TL84), so there is nothing to interpolate by illuminant;
   the adapter itself is not reproduced. The low-light mesh takes over between two sensor gains (stock uses its lux
-  index there, which this port does not have: the default 8 to 12 is a guess). The exposure statistics are divided
-  by the frame-mean gain of the mesh, so the centre is exposed as before (the exposure targets of the tuning files
-  carry a "missing-LSC" factor; the frame-mean gain computed here is that factor times the centre gain for all three
-  cameras). Assumption: the sensor modes in use show the full sensor area.
+  index there, which this port does not have: the default 8 to 12 is a guess). The mean brightness the exposure
+  control sees is divided by the frame-mean gain of the mesh, so the centre is exposed as before (the exposure
+  targets of the tuning files carry a "missing-LSC" factor; the frame-mean gain computed here is that factor times
+  the centre gain for all three cameras). 0122 divided every sample; 0125 below corrects that. Assumption: the
+  sensor modes in use show the full sensor area.
   Switches: `persist.vendor.a6l.hwisp.lsc` (percent, 100; 0 = off), `.lsc.llstart` / `.lsc.llend` (gain x 100, 800 /
   1200; start 0 = never), `.lsc.ae` (1; 0 = statistics not scaled, for a tuning file without the factor).
 
@@ -71,6 +75,97 @@ in git; the sources lived in git-ignored working folders and in WSL).
   and no dump of this unit's content, so it is not used; the golden-module ratios in the 3A library are only the
   reference to compare a unit's EEPROM values with and say nothing about this unit.
 
+## 13 Dec 2026: 0125, fixes from the review of the branch
+
+- **Highlights with lens shading on.** 0122 divided every statistics sample by the frame-mean gain (1.59 main, 1.65
+  front, 1.94 wide), so a clipped pixel read 0.63 / 0.61 / 0.52 of white and the exposure control's highlight limit
+  (0.9 x white, 0031) and clip detection (0.92 x white, 0114) could never trigger: a bright sky stayed blown out.
+  Now the statistics (`swstats_cpu.cpp`, arithmetic in `a6l_lsc_stats.h`) build the luminance histogram from the
+  real values and then move only the samples that do not matter for highlights: the bins from 0.88 x white up and
+  the brightest 2 x (1 - highlightQuantile) of the samples stay where they are, all other samples are moved
+  towards black by one factor chosen so that the mean the exposure control computes is the real mean divided by
+  the gain, as before. The colour sums and the focus measure are divided as before. The IPA module is not changed
+  (its signature stays valid).
+  Limits: when the bright part alone holds more light than mean / gain allows (a large clipped sky), as many of its
+  samples stay as the mean allows (never fewer than the quantile needs) and the clipped share reads lower than it
+  is; limit and clip detection still trigger. The exposure control now sees the highlights of the corrected
+  picture, which are up to three times brighter in the corners than without the correction: it will cut exposure
+  (by at most highlightMaxCut, 0.5 EV) in more scenes than r14 did. That is the tuning's intent, but the look has
+  not been judged on a phone.
+- **What the kernel really applies** is read from the kernel (kernel patch 0008, read-only control "ISP State"), not
+  from `/sys/module/qcom_camss/parameters/a6l_isp_lsc` with a guess when the read fails. Before the stream: the
+  mesh is sent only when the kernel says its switch is on. At the first frame of every stream: the statistics are
+  compensated, and a low-light mesh is sent later, only when the kernel reports the block on in that stream (and
+  following the gain only when it reports that too). Unknown counts as off: a kernel without the control (m6, m7)
+  gets the all-1.0 mesh, so with it there is no lens shading correction.
+- **Switches for a first run** (next section): `.lsc.live` and `.abf.live` are new.
+- `updateLsc()` no longer hands a gain that is not a number to `lround()`; such a gain counts as normal light, as in
+  `updateAbfProfile()`.
+
+Tests: `tests/test_stats_lsc.cpp` is compiled together with the tree's real `swstats_cpu.cpp` (only logging, shared
+memory and the buffer mapping are stubbed) and feeds NV12 frames through `SwStatsCpu::processFrame()`: an even
+scene, a clipped sky (30 %), clipped lamps (2 %), a nearly clipped area, a light source too small to count, sweeps
+over the exposure, white and black frames, centre-weighted metering, for the three cameras' gains and tuning values.
+The exposure control's own formulas (copied from the signed module's `agc.cpp`, named in the test) are then applied
+to the histogram: mean = real mean / gain within 1 %, the clip detection and the highlight limit true where they
+should be, exposure cut; 210 checks. `run-tests.sh` also builds the test with the gain handed over the 0122 way and
+requires it to fail (83 of 207 checks fail: every highlight check, and a few of the 1 % mean checks where all
+samples fall into one bin; the same result on the unchanged 11 Dec tree). What it
+does not cover: `debayer_hwisp.cpp` itself is not run on the host (the decision "what is applied" is in `a6l_lsc.h`
+and tested in `test_lsc.cpp`, 48 checks; the calls around it are only compiled), and the real control loop over
+several frames.
+
+## Switches of the three new hardware features
+
+All are read at every camera open (`configure()`), so `setprop` followed by closing and opening the camera is
+enough; no root and no kernel parameter is needed. Defaults: everything on.
+
+| Property (`persist.vendor.a6l.hwisp.`) | Default | Effect of the other value |
+|---|---|---|
+| `lsc` | 100 | 0: lens shading off. The all-1.0 mesh is written (the kernel leaves the block off, and another camera's mesh cannot stay), nothing is compensated. 1..99: that share of the correction. |
+| `lsc.live` | 1 | 0: the mesh of the stream start stays for the whole stream; the kernel's mesh table is never changed while streaming. |
+| `lsc.ae` | 1 | 0: correction on, exposure statistics not compensated. |
+| `abf.live` | 1 | 0: the noise table is never changed while streaming: one strength (96) per stream, written before the stream starts, no stock profile. This is the fixed-strength behaviour of 0120. Bad pixel correction still follows the gain. |
+| `abf.stock` | 1 | 0: no stock noise profiles; the reference profile scaled by the strength, which still follows the gain while streaming (0120 with kernel 0005). |
+| `nr` | 100 | 0: noise filter off. |
+| `awblocus` | 15 | 0: white balance hold off (IPA 0124; the IPA reads it at every camera open too). |
+
+`adb shell setprop` and the SELinux policy: `persist.vendor.a6l.*` is a vendor-internal property type in this tree
+(`hals/sepolicy/property.te`), the camera service may read it, and only vendor init and four A6L services may set
+it. On a user build under enforcing, `setprop` from the adb shell is therefore refused until the policy allows it
+(not part of this folder, NOT done). On a build with a root shell it works as it is.
+
+## Installing
+
+One set, built together: `qcom-camss.ko` (m8), `lib64/libcamera.so` (r14 + 0118..0123 + 0125),
+`lib64/hw/camera.libcamera.so` (0121; 0125 does not change it), `lib64/libcamera/ipa/ipa_soft_simple.so` with its
+`.sign` (0124), the three `<tuning>_stock.yaml` tables next to the tuning files. `libcamera.so` must carry the
+public key that made the `.sign` (`prebuilt/ipa-public-key.pem`).
+
+What a partial set does (none of it tried on a phone; "expected" = read from the code):
+
+| Installed | Result |
+|---|---|
+| new kernel module (m5 or later) + old `libcamera.so` (r14, the one in `prebuilt/` today) | **Noise filter strength inverted** (r14 applies its 0112 workaround to a control that is now the true strength: more gain, less filtering) unless `persist.vendor.a6l.hwisp.abffix=0` is set. No lens shading, no stock profiles (r14 sends none; the kernel defaults leave both off). |
+| new kernel module + `libcamera.so` of 11 Dec (0120..0123 without 0125, WSL `camera-iq-20261211/out-de`) | Lens shading on, but the highlight defect above. Do not install it. |
+| new `libcamera.so` + installed kernel module (m4) | The 0120 fallback: fixed noise strength per stream, no lens shading, no stock profiles, statistics untouched. |
+| new `libcamera.so` + m6 or m7 kernel module | Noise filter fine (profiles with m7). No lens shading (no state control: all-1.0 mesh). Table reloads guarded by time only (see the kernel README: not safe below 10 fps). |
+| new `libcamera.so` + old IPA module (r12, installed) with its old `.sign` | Works as before, without the white balance hold. Expected. |
+| new IPA module without its new `.sign`, or with a `libcamera.so` carrying another public key | The signature does not verify: libcamera then does not load the module into the camera service but tries to run it in a separate process through `libexec/libcamera/soft_ipa_proxy`, a path not tested here. It must not be installed that way. |
+| new IPA module + `.sign` + old `libcamera.so` (r14, same public key) | Expected to work with the hold (0124 changes no interface); not tried. |
+| no `<tuning>_stock.yaml`, or a section missing | That correction is off (lens shading, stock profiles, hold: one section each); nothing else changes. |
+| old HAL (r15, installed) + new `libcamera.so` | Not tried. The new HAL only adds the video colour tag (0121) to r15 + 0118 + 0119. |
+
+Nothing enforces the first row. Two cheap ways to make the new kernel safe with the old library by default, neither
+implemented (no test yet):
+
+1. Ship `persist.vendor.a6l.hwisp.abffix=0` as a default property in every image that carries a kernel module with
+   patch 0005. r14 then writes the true strength; libcamera with 0120 or later ignores the property on such a
+   kernel. It would be wrong only for the pair "m4 module + this property", which an image build cannot produce.
+2. In the kernel: keep the m4 meaning of the "ISP Noise Filter" control until user space has read "ISP
+   Capabilities" (r14 never reads it, libcamera from 0120 on reads it when it opens the control node), and forget
+   that at the last close. This needs the m4 path kept next to the new one and host tests for both orders.
+
 ## Stock tuning tables
 
 The meshes, noise profiles and reference points are the device maker's tuning. They are not in this repository and not in the libcamera binary:
@@ -98,10 +193,13 @@ and are compared with stock's arithmetic written again in floating point (worst 
 Which binary this is: `prebuilt/lib64/libcamera.so` is still r14 and `prebuilt/lib64/hw/camera.libcamera.so` r15 (log
 strings, checked on 11 Dec 2026, not by a rebuild). The binaries with 0120..0122 are in WSL
 `/home/a6l/camera-iq-20261211/out/` (built with the public key of `prebuilt/ipa-public-key.pem`, so the installed
-IPA module's signature still verifies), those with 0123 and the IPA module with 0124 in `.../out-de/`. The new IPA
-module is NOT signed (the signing key is readable by root only and the work of 11 Dec ran as the build user;
-`/home/a6l/camera-iq-20261211/ipa/sign-r13.sh` does it): unsigned it must not be installed, the installed module
-goes on working with the new libcamera, without the hold. None of this has run on a phone. NOT checked: that applying 0001..0119 to
+IPA module's signature still verifies), those with 0123 and the IPA module with 0124 in `.../out-de/`. The IPA
+module with 0124 was signed on 13 Dec (`out-de/ipa_soft_simple.so.sign`, by the owner; the signing key is readable
+by root only). The binaries with 0125 are in WSL `/home/a6l/camera-iq-20261213/out/` (13 Dec, same recipe and same
+public key; the recipe was first proved by rebuilding the 11 Dec `libcamera.so` and HAL byte for byte): a new
+`libcamera.so`, the HAL (identical to the `out-de` one), `qcom-camss.ko` m8, and unchanged copies of the signed
+IPA module and its `.sign`, which `openssl dgst -sha256 -verify prebuilt/ipa-public-key.pem` accepts.
+None of this has run on a phone. NOT checked: that applying 0001..0119 to
 libcamera v0.7.2 gives exactly the r14 tree; the full tree is still in WSL
 (`/home/a6l/hwisp-r6-20261006/core-r14/src-raw-calibration-link-r6z-20261004`).
 

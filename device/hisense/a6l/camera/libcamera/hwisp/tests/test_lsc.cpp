@@ -98,6 +98,51 @@ int main(int argc, char **argv)
 	check("no tables is unity", isUnity(m), 1);
 	check("frame gain without tables", frameGain(Tables(), m), 1.0);
 
+	/* 0125: a gain that is not a number is normal light (lround of it is undefined); infinite is low light */
+	check("level for NaN gain", normalLevel(std::nanf(""), 8.0f, 12.0f), kLevels);
+	check("level for infinite gain", normalLevel(INFINITY, 8.0f, 12.0f), 0);
+	check("level for -infinite gain", normalLevel(-INFINITY, 8.0f, 12.0f), kLevels);
+
+	/*
+	 * 0125: the mesh is sent only to a kernel that says its switch is on; the statistics are divided only when the
+	 * kernel reports the block on in the running stream (state bits of camss 0008).
+	 */
+	const uint32_t allowed = kStateLscAllowed, run = kStateStreaming | kStateLscAllowed | kStateLscOn;
+	check("send: all fine", sendMesh(true, 100, true, allowed), 1);
+	check("send: no tables", sendMesh(false, 100, true, allowed), 0);
+	check("send: switch 0", sendMesh(true, 0, true, allowed), 0);
+	check("send: kernel without the state control", sendMesh(true, 100, false, allowed), 0);
+	check("send: state read failed, value ignored", sendMesh(true, 100, false, 0xffffffff), 0);
+	check("send: kernel switch 0", sendMesh(true, 100, true, kStateStreaming | kStateLscOn | kStateLscLive), 0);
+
+	Applied a = applied(true, true, run, true, true, 1.6f);
+	check("applied: on", a.on, 1);
+	check("applied: not live without the kernel bit", a.live, 0);
+	check("applied: statistics / mesh gain", a.statsGain, 1.6, 1e-6);
+	a = applied(true, true, run | kStateLscLive, true, true, 1.6f);
+	check("applied: live", a.on && a.live, 1);
+	a = applied(true, true, run | kStateLscLive, true, false, 1.6f);
+	check("applied: lsc.live 0 -> not live", a.on && !a.live, 1);
+	check("applied: lsc.live 0 keeps the compensation", a.statsGain, 1.6, 1e-6);
+	a = applied(true, true, run, false, true, 1.6f);
+	check("applied: lsc.ae 0 -> on, no compensation", a.on && a.statsGain == 1.0f, 1);
+	/* every way the correction can be absent: nothing is divided */
+	a = applied(true, true, kStateStreaming | kStateLscAllowed, true, true, 1.6f);
+	check("kernel did not turn the block on: off", a.on || a.live, 0);
+	check("kernel did not turn the block on: no compensation", a.statsGain, 1.0);
+	a = applied(true, true, kStateStreaming, true, true, 1.6f);
+	check("kernel switch 0: no compensation", a.on || a.statsGain != 1.0f, 0);
+	a = applied(true, false, run | kStateLscLive, true, true, 1.6f);
+	check("state not readable: no compensation", a.on || a.statsGain != 1.0f, 0);
+	a = applied(true, true, kStateLscAllowed | kStateLscOn | kStateLscLive, true, true, 1.6f);
+	check("not streaming: no compensation", a.on || a.statsGain != 1.0f, 0);
+	a = applied(false, true, run | kStateLscLive, true, true, 1.6f);
+	check("all-1.0 mesh sent (another camera's stream state): no compensation", a.on || a.statsGain != 1.0f, 0);
+	a = applied(true, true, run, true, true, std::nanf(""));
+	check("mesh gain not a number: on, no compensation", a.on && a.statsGain == 1.0f, 1);
+	a = applied(true, true, run, true, true, 0.8f);
+	check("mesh gain below 1: no compensation", a.statsGain, 1.0);
+
 	printf("%s: lsc %d checks, %d failed\n", failures ? "FAILED" : "PASS", checks, failures);
 	return failures ? 1 : 0;
 }

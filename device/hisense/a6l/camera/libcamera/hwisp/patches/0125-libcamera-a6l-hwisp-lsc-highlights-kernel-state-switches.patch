@@ -1,0 +1,756 @@
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -70,6 +70,16 @@
+ 	void setA6lRobustAwb(int on) { robustAwb_ = on; }
+ 	/* A6L camera-iq 0113: AE histogram metering, 0 = flat, 1 = centre-weighted */
+ 	void setA6lAeMeter(int mode) { aeMeter_ = mode; }
++	/*
++	 * A6L 0125: frame-mean gain of the lens shading correction the hardware applies (1 or less = none) and the
++	 * tuning's highlightQuantile. NV12 statistics: the mean brightness is reported divided by the gain, the top of
++	 * the luminance histogram where it really is (a6l_lsc_stats.h).
++	 */
++	void setA6lLscGain(float gain, float highlightQuantile)
++	{
++		lscGain_ = gain;
++		lscQuantile_ = highlightQuantile;
++	}
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+@@ -139,9 +149,13 @@
+ 	unsigned int yuvHeight_ = 0;
+ 	bool yuvInverseValid_ = false;
+ 	unsigned int logCount_ = 0;	/* A6L 0106: A6L_AWBSTATS log rate */
++	unsigned int lscLogCount_ = 0;	/* A6L 0125: A6L_LSCSTATS log rate */
+ 	uint8_t a6lFlags_ = 0;		/* A6L 0113 */
+ 	int robustAwb_ = -1;		/* A6L 0113: -1 = a6lRobustAwb() */
+ 	int aeMeter_ = 0;		/* A6L 0113 */
++	float lscGain_ = 1.0f;		/* A6L 0125 */
++	float lscQuantile_ = 0.0f;	/* A6L 0125: 0 = the default of a6l_lsc_stats.h */
++	std::vector<uint32_t> lscFine_;	/* A6L 0125: fine luminance histogram of the frame being processed */
+ 
+ 	processFrameFn processFrame_;
+ 
+--- a/src/libcamera/software_isp/a6l_lsc.h
++++ b/src/libcamera/software_isp/a6l_lsc.h
+@@ -47,7 +47,8 @@
+ /* Weight of the normal-light mesh for a sensor gain, in steps of 1 / kLevels (kLevels = normal light) */
+ inline int normalLevel(float gain, float start, float end)
+ {
+-	if (!(start > 0.0f) || !(end > start) || gain <= start)
++	/* A6L 0125: a gain that is not a number means "unknown": normal light (lround of it is undefined) */
++	if (std::isnan(gain) || !(start > 0.0f) || !(end > start) || gain <= start)
+ 		return kLevels;
+ 	if (gain >= end)
+ 		return 0;
+@@ -98,4 +99,42 @@
+ 	return std::all_of(m.begin(), m.end(), [](uint16_t v) { return v == kUnity; });
+ }
+ 
++/*
++ * A6L 0125: the kernel says what it does (camss 0008, read-only control "ISP State", camss-vfe-4-8-isp.h
++ * A6L_ISP_STATE_*); user space no longer reads the module parameter from sysfs and no longer assumes.
++ */
++constexpr uint32_t kStateStreaming = 0x01;	/* the Bayer pipeline is programmed and streaming */
++constexpr uint32_t kStateLscAllowed = 0x02;	/* the kernel switch is not 0: a mesh will be applied */
++constexpr uint32_t kStateLscOn = 0x04;		/* this stream runs with the lens shading block on */
++constexpr uint32_t kStateLscLive = 0x08;	/* ... and a new mesh is applied while it streams */
++
++/* Before the stream: send this camera's mesh (true) or the all-1.0 mesh that leaves the block off (false) */
++inline bool sendMesh(bool tablesValid, int strength, bool stateKnown, uint32_t state)
++{
++	return tablesValid && strength > 0 && stateKnown && (state & kStateLscAllowed);
++}
++
++struct Applied {
++	bool on = false;	/* the hardware corrects this stream with the mesh that was sent */
++	bool live = false;	/* a new mesh may be sent while it streams */
++	float statsGain = 1.0f;	/* what the exposure statistics are divided by (1 = nothing) */
++};
++
++/*
++ * At the first frame of a stream: what is really applied. The statistics are compensated only when the driver
++ * reports the block on for the running stream; anything unknown (old kernel, read failed, not streaming) counts as
++ * not applied. meshSent: a correcting mesh of this camera is in the control; meshGain: its frameGain().
++ */
++inline Applied applied(bool meshSent, bool stateKnown, uint32_t state, bool compensate, bool liveSwitch, float meshGain)
++{
++	Applied a;
++	if (!meshSent || !stateKnown || !(state & kStateStreaming) || !(state & kStateLscOn))
++		return a;
++	a.on = true;
++	a.live = liveSwitch && (state & kStateLscLive);
++	if (compensate && std::isfinite(meshGain) && meshGain > 1.0f)
++		a.statsGain = meshGain;
++	return a;
++}
++
+ } /* namespace a6l_lsc */
+--- a/src/libcamera/software_isp/a6l_lsc_stats.h
++++ b/src/libcamera/software_isp/a6l_lsc_stats.h
+@@ -0,0 +1,212 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L 0125: the luminance histogram of the hw-ISP statistics while lens shading correction is on. Arithmetic only
++ * (no libcamera types): SwStatsCpu::processNv12Frame() calls it, tests/test_stats_lsc.cpp checks it through that
++ * function.
++ *
++ * Why. The correction brightens an evenly lit frame by its frame-mean gain G (a6l_lsc.h frameGain(): about 1.6 on
++ * the main and front cameras, 1.9 on the wide one). The exposure targets of the tuning files were set without the
++ * correction, so the mean the exposure control sees has to be divided by G to keep exposing the centre as before.
++ * Patch 0122 did that by dividing every sample, and so also moved the top of the histogram: a clipped pixel then read
++ * 1 / G of white, and the two things the exposure control does with the top of the histogram could never happen
++ * (IPA src/ipa/simple/algorithms/agc.cpp: the highlight limit, quantile highlightQuantile against highlightTarget x
++ * white, patch 0031; the clip detection, bins at or above 0.92 x white, patch 0114).
++ *
++ * What the exposure control reads from the 64 bins, and what it gets here:
++ *  - the mean, sum(count x bin centre above black) / samples: the mean of the real luminances divided by G, as with
++ *    0122. A linear function of the exposure, so the control loop behaves as before.
++ *  - the quantile and the clipped share, from the top of the histogram: those samples stay where they really are.
++ *    Kept are the bins from 0.88 x white up (below both limits, 0.9 and 0.92, with room for one bin and for white
++ *    balance gains that moved since the frame) and the brightest 2 x (1 - highlightQuantile) of the samples, so
++ *    the quantile is the real one (to a bin) at any brightness, not only near white.
++ *  - all other samples are moved towards black by one common factor, chosen so that the mean comes out as above.
++ *    Their order is kept; samples at or below black stay (the black level estimate reads the bins below black).
++ *  - the number of samples is unchanged (white balance and focus divide by it).
++ * A frame whose bright part alone holds more than 1 / G of all the light (a large clipped sky) cannot have both: then
++ * as many of the brightest samples stay as the mean allows, never fewer than the quantile needs, and the rest go to
++ * black. The limit and the clip detection still trigger; the clipped share reads lower than it is.
++ * A sample above black is never moved below the bin that holds black, where it still reads half a bin above black;
++ * the factor and the number of samples kept allow for that, so the mean is met and not exceeded.
++ *
++ * Units: luminance as SwStatsCpu computes it, 77 R + 150 G + 29 B of 8-bit RAW codes, so 256 per code and 1024 per
++ * histogram bin; the fine histogram has 64 slots per bin.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <stdint.h>
++
++namespace a6l_lsc_stats {
++
++constexpr unsigned int kBins = 64;		/* SwIspStats::kYHistogramSize */
++constexpr unsigned int kFinePerBin = 64;
++constexpr unsigned int kFineBins = kBins * kFinePerBin;
++constexpr unsigned int kFineShift = 4;		/* fine slot = luminance >> 4 */
++constexpr double kFineWidth = 16.0;
++constexpr double kBinWidth = 1024.0;
++constexpr double kKeepFrom = 0.88;		/* of white, above black */
++constexpr double kQuantileDefault = 0.995;	/* the tuning files' highlightQuantile */
++constexpr float kGainMax = 8.0f;
++
++struct Result {
++	uint64_t samples = 0;
++	uint64_t kept = 0;	/* samples left at their real luminance */
++	uint64_t bright = 0;	/* samples in the bins from 0.88 x white up */
++	double scale = 1.0;	/* factor on the luminance above black of the other samples */
++};
++
++/* What the exposure control reads for a sample in histogram bin i (agc.cpp: max(0, (i + 0.5) x width - black)) */
++inline double binValue(unsigned int bin, double blackY)
++{
++	return std::max(0.0, (bin + 0.5) * kBinWidth - blackY);
++}
++
++/*
++ * fine: sample counts per fine luminance slot, real (not divided) luminances. blackY: luminance of black. whiteY:
++ * luminance above black of a clipped neutral pixel (0 = unknown: only the quantile part is kept). gain: G > 1.
++ * quantile: the tuning's highlightQuantile (outside 0..1: the default). out: the 64 bins, added to.
++ */
++inline Result remap(const uint32_t *fine, double blackY, double whiteY, double gain, double quantile, uint32_t *out)
++{
++	Result res;
++	double all = 0.0;
++	uint64_t aboveBlack = 0;
++
++	for (unsigned int f = 0; f < kFineBins; f++) {
++		if (!fine[f])
++			continue;
++		res.samples += fine[f];
++		if ((f + 0.5) * kFineWidth > blackY) {
++			all += fine[f] * ((f + 0.5) * kFineWidth - blackY);
++			aboveBlack += fine[f];
++		}
++	}
++	if (!res.samples)
++		return res;
++	if (!(quantile > 0.0 && quantile < 1.0))
++		quantile = kQuantileDefault;
++	gain = std::max(gain, 1.0);
++
++	const uint64_t n = res.samples;
++	const unsigned int blackBin = static_cast<unsigned int>(std::clamp(blackY / kBinWidth, 0.0, kBins - 1.0));
++	/* the quantile's own samples: kept whatever the mean says */
++	const uint64_t must = std::min<uint64_t>(n, static_cast<uint64_t>(std::ceil((1.0 - quantile) * n)) + 1);
++	/* wanted: twice that share, and all of the histogram bins from 0.88 x white up */
++	const uint64_t tail = std::min<uint64_t>(n, static_cast<uint64_t>(std::ceil(2.0 * (1.0 - quantile) * n)) + 1);
++	int keepSlot = kFineBins;
++	if (whiteY > 0.0) {
++		const double keepY = blackY + kKeepFrom * whiteY;
++		keepSlot = static_cast<int>(std::clamp(keepY / kBinWidth, 0.0, kBins - 1.0)) * kFinePerBin;
++		for (unsigned int f = keepSlot; f < kFineBins; f++)
++			res.bright += fine[f];
++	}
++	const int floorSlot = std::min(blackBin + 1, kBins - 1) * kFinePerBin;	/* never the bins at or below black */
++
++	/*
++	 * From the top down: "must" samples always, further wanted ones while what the exposure control will read for
++	 * the whole frame stays within the mean wanted: a kept sample reads its bin, any other sample above black at
++	 * least "low" (the bin of black). Slots above cutSlot are kept whole, cutSlot keeps "part" samples, slots below
++	 * none.
++	 */
++	const double budget = all / gain;
++	const double low = binValue(blackBin, blackY);
++	const double spare = budget - aboveBlack * low;
++	double keptSum = 0.0, keptOver = 0.0;
++	int cutSlot = kFineBins;
++	uint64_t part = 0;
++	for (int f = kFineBins - 1; f >= floorSlot; f--) {
++		if (f < keepSlot && res.kept >= tail)
++			break;
++		const uint64_t c = fine[f];
++		if (!c)
++			continue;
++		const double v = binValue(f / kFinePerBin, blackY);
++		const uint64_t wanted = f >= keepSlot ? c : std::min<uint64_t>(c, tail - res.kept);
++		const uint64_t forced = res.kept < must ? std::min<uint64_t>(wanted, must - res.kept) : 0;
++		uint64_t more = wanted - forced;
++		keptOver += forced * (v - low);
++		if (more && v > low) {
++			const double room = (spare - keptOver) / (v - low);
++			more = room >= static_cast<double>(more) ? more : room > 0.0 ? static_cast<uint64_t>(room) : 0;
++		}
++		keptOver += more * (v - low);
++		keptSum += (forced + more) * v;
++		res.kept += forced + more;
++		cutSlot = f;
++		part = forced + more;
++		if (part < c)
++			break;
++	}
++
++	/*
++	 * The factor for the others: what the exposure control reads for them, sum(max(factor x luminance above
++	 * black, low)), is to be the rest of the mean. It grows with the factor: halving steps.
++	 */
++	const auto restRead = [&](double scale) {
++		double sum = 0.0;
++		for (int f = 0; f <= cutSlot && f < static_cast<int>(kFineBins); f++) {
++			const uint64_t rest = fine[f] - (f == cutSlot ? part : 0);
++			const double d = (f + 0.5) * kFineWidth - blackY;
++			if (rest && d > 0.0)
++				sum += rest * std::max(d * scale, low);
++		}
++		return sum;
++	};
++	const double want = budget - keptSum;
++	double lo = 0.0, hi = 1.0 / gain;
++	if (restRead(hi) <= want) {
++		lo = hi;	/* nothing kept, or a gain next to 1: the plain division, never brighter */
++	} else if (restRead(0.0) < want) {
++		for (int it = 0; it < 24; it++) {
++			const double mid = (lo + hi) / 2;
++			(restRead(mid) < want ? lo : hi) = mid;
++		}
++	}
++	res.scale = lo;
++
++	/*
++	 * The moved samples are shared between the two bins around their new luminance, so that the mean the exposure
++	 * control computes from bin centres is the wanted one and not a rounded one; never below the bin of black.
++	 */
++	double moved[kBins] = {};
++	for (unsigned int f = 0; f < kFineBins; f++) {
++		const uint64_t c = fine[f];
++		if (!c)
++			continue;
++		const uint64_t kept = static_cast<int>(f) > cutSlot ? c : static_cast<int>(f) == cutSlot ? part : 0;
++		const uint64_t rest = c - kept;
++		const double y = (f + 0.5) * kFineWidth;
++
++		out[f / kFinePerBin] += static_cast<uint32_t>(kept);
++		if (!rest)
++			continue;
++		if (y <= blackY) {
++			out[f / kFinePerBin] += static_cast<uint32_t>(rest);
++			continue;
++		}
++		const double pos = (blackY + (y - blackY) * res.scale) / kBinWidth - 0.5;
++		const int i = static_cast<int>(std::floor(pos));
++		if (i < static_cast<int>(blackBin)) {
++			moved[blackBin] += rest;
++		} else if (i >= static_cast<int>(kBins) - 1) {
++			moved[kBins - 1] += rest;
++		} else {
++			const double frac = pos - i;
++			moved[i] += rest * (1.0 - frac);
++			moved[i + 1] += rest * frac;
++		}
++	}
++	double cum = 0.0;
++	uint64_t prev = 0;
++	for (unsigned int i = 0; i < kBins; i++) {
++		cum += moved[i];
++		const uint64_t r = static_cast<uint64_t>(std::llround(cum));
++		out[i] += static_cast<uint32_t>(r - prev);
++		prev = r;
++	}
++	return res;
++}
++
++} /* namespace a6l_lsc_stats */
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -57,6 +57,9 @@
+ constexpr uint32_t kCidIspNoiseProfile = kCidIspBase + 8;
+ constexpr float kAbfSessionGain = 2.8f;		/* profile of a session's first frames when no gain is known yet */
+ constexpr uint32_t kCidIspLsc = kCidIspBase + 7;
++/* camss 0008 (A6L 0125): read-only bit mask of what the driver does right now (bits: a6l_lsc.h kState*) */
++constexpr uint32_t kCapState = 0x8;
++constexpr uint32_t kCidIspState = kCidIspBase + 9;
+ /*
+  * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
+  * session now starts from this fixed strength (the module's own boot default) instead of what the previous session
+@@ -528,6 +531,21 @@
+ 	return true;
+ }
+ 
++/* A6L 0125 */
++bool A6lVfeIspControls::readIspState(uint32_t &state) const
++{
++	if (fd_ < 0 || !(caps_ & kCapState))
++		return false;
++	struct v4l2_control c = {};
++	c.id = kCidIspState;
++	if (ioctl(fd_, VIDIOC_G_CTRL, &c) < 0) {
++		LOG(Debayer, Warning) << "A6L_HWISP: reading the ISP state control failed: " << strerror(errno);
++		return false;
++	}
++	state = static_cast<uint32_t>(c.value);
++	return true;
++}
++
+ /* A6L 0123 */
+ bool A6lVfeIspControls::hasNoiseProfile() const
+ {
+@@ -826,6 +844,7 @@
+ 
+ 	/* A6L camera-iq 0115: the Adjust tone of the tuning file, with the IPA's defaults and clamps (adjust.cpp) */
+ 	tone_ = a6l_tone::TuningTone();
++	aeQuantile_ = 0.0f;
+ 	File file(tuningFile);
+ 	if (tuningFile.empty() || !file.open(File::OpenModeFlag::ReadOnly)) {
+ 		LOG(Debayer, Warning) << "A6L_HWISP: 0115 tuning '" << tuningFile
+@@ -839,6 +858,11 @@
+ 		return;
+ 	}
+ 	for (const ValueNode &algo : (*data)["algorithms"].asList()) {
++		/* A6L 0125: the quantile of the exposure control's highlight limit (the statistics keep its samples) */
++		if (algo.contains("Agc")) {
++			const double q = algo["Agc"]["highlightQuantile"].get<double>().value_or(0.0);
++			aeQuantile_ = q > 0.0 && q < 1.0 ? static_cast<float>(q) : 0.0f;
++		}
+ 		if (!algo.contains("Adjust"))
+ 			continue;
+ 		const ValueNode &adj = algo["Adjust"];
+@@ -1096,9 +1120,17 @@
+ 	 * strength before it (configure() runs before STREAMON) instead of reading what the last session left.
+ 	 */
+ 	abfTrue_ = controls_->valid() && (controls_->caps() & kCapAbfStrength);
++	/*
++	 * A6L 0125: persist.vendor.a6l.hwisp.abf.live=0 (first runs, no root needed): the kernel's noise table is never
++	 * changed while streaming. One strength for the whole stream (the fixed session strength, written before
++	 * STREAMON), no stock profile; the bad pixel correction still follows the gain (it has no table).
++	 */
++	abfLive_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABF_LIVE", "persist.vendor.a6l.hwisp.abf.live", 1) != 0;
+ 	if (controls_->valid() && controls_->hasNoiseFilters()) {
+ 		if (abfTrue_) {
+-			if (ownNr_ >= 0)
++			if (!abfLive_)
++				controls_->applyNoise(nrScale_ > 0 ? kAbfSessionStrength : 0, nrScale_ > 0 ? 64 : 0);
++			else if (ownNr_ >= 0)
+ 				controls_->applyNoise(ownNr_, nrScale_ > 0 ? std::max(ownNr_, 64) : 0);
+ 		} else if (abfFix_) {
+ 			controls_->applyNoise(kAbfSessionStrength, nrScale_ > 0 ? 64 : 0);
+@@ -1110,7 +1142,8 @@
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
+ 			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
+ 			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF "
+-			   << (abfTrue_ ? "follows the control (kernel 0005)"
++			   << (abfTrue_ && !abfLive_ ? "fixed strength per stream (abf.live 0)"
++			       : abfTrue_ ? "follows the control (kernel 0005)"
+ 					: "session " + std::to_string(nrSession_) +
+ 						  (abfFix_ ? " (0120 fixed start, 0112 strength fix)" : " (strength fix off)"));
+ 	threads_ = 4;
+@@ -1357,6 +1390,9 @@
+ 	stats_->setA6lFlags(timedUsed ? static_cast<uint8_t>(SwIspStats::kA6lStateTimed |
+ 							      (uncertain ? SwIspStats::kA6lStateUncertain : 0))
+ 				      : 0);
++	/* A6L 0125: first frame of a stream: is the lens shading correction really applied? */
++	if (lscStateDue_)
++		confirmLsc();
+ 	if (st->valid) {
+ 		std::array<float, 256> lin;
+ 		unsigned int j = 0;
+@@ -1373,16 +1409,20 @@
+ 		Matrix<float, 3, 3> inv = st->ccm.inverse(&ok);
+ 		if (!ok)
+ 			inv = Matrix<float, 3, 3>::identity();
+-		/*
+-		 * A6L 0122: the lens shading correction brightens the frame mean; the exposure targets of the tuning files
+-		 * were set without it (their "missing-LSC" factor), so the statistics are scaled back by that mean gain.
+-		 */
+-		const float lscInv = 1.0f / std::max(lscStatsGain_, 1.0f);
+-		RGB<float> invGains({ lscInv / std::max(st->gains.r(), 1e-3f),
+-				      lscInv / std::max(st->gains.g(), 1e-3f),
+-				      lscInv / std::max(st->gains.b(), 1e-3f) });
++		RGB<float> invGains({ 1.0f / std::max(st->gains.r(), 1e-3f),
++				      1.0f / std::max(st->gains.g(), 1e-3f),
++				      1.0f / std::max(st->gains.b(), 1e-3f) });
+ 		stats_->setYuvInverse(lin, inv, invGains, st->black8);
+ 	}
++	/*
++	 * A6L 0122: the lens shading correction brightens the frame mean; the exposure targets of the tuning files
++	 * were set without it (their "missing-LSC" factor), so the mean brightness is reported divided by that mean
++	 * gain. A6L 0125: by the statistics themselves, which leave the top of the luminance histogram where it is
++	 * (0122 divided every sample through the inverse gains: a clipped pixel read 1 / gain of white and the
++	 * exposure control's highlight limit and clip detection could not trigger). 1 when the kernel does not
++	 * report the correction on.
++	 */
++	stats_->setA6lLscGain(lscStatsGain_, aeQuantile_);
+ 	stats_->processFrame(frame, 0, const_cast<MappedFrameBuffer &>(in));
+ 
+ 	/*
+@@ -1589,6 +1629,9 @@
+ 		if (abfProfileOn_ && nrScale_ > 0)
+ 			nr = std::max(nr, 16);
+ 		const int bpc = nrScale_ > 0 ? std::max(nr, 64) : 0;
++		/* A6L 0125: abf.live 0: the strength of the stream start, so the kernel never loads another table */
++		if (abfTrue_ && !abfLive_)
++			nr = nrScale_ > 0 ? kAbfSessionStrength : 0;
+ 		nrTarget_ = nr;
+ 		/*
+ 		 * A6L 0112: kernel 0004 latches the ABF noise LUT at stream start (nrSession_) and then only sets the blend
+@@ -1627,8 +1670,12 @@
+  * A6L 0122: lens shading. Switches: persist.vendor.a6l.hwisp.lsc (percent of the correction, 0 = off, default 100),
+  * .lsc.llstart / .lsc.llend (sensor gain x 100 between which the low-light mesh takes over; start 0 = never;
+  * defaults 800 / 1200, or stock's own points where stock went by gain), .lsc.ae (1 = keep the exposure of the
+- * centre as it was without the correction). The kernel switch a6l_isp_lsc is honoured when it can be read.
+- * Called from configure(): the mesh must be in the control before STREAMON.
++ * centre as it was without the correction), .lsc.live (1 = follow the gain with the low-light mesh while streaming;
++ * 0 = the mesh of the stream start only). Called from configure(): the mesh must be in the control before STREAMON.
++ * A6L 0125: whether the kernel applies it is read from its state control (camss 0008), before the stream (is the
++ * kernel switch on?) and at the first frame (confirmLsc(): is the block on in this stream?). A kernel without that
++ * control gets the all-1.0 mesh: its switch cannot be known, and statistics are never divided for a correction
++ * that may not be there.
+  */
+ /*
+  * A6L 0123: the stock tuning's ABF noise profile for the sensor gain, in place of the reference profile scaled by
+@@ -1646,7 +1693,7 @@
+ 		LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles off (kernel without the noise profile control)";
+ 		return;
+ 	}
+-	const bool want = abfStock_ && abfTables_.valid && nrScale_ > 0;
++	const bool want = abfStock_ && abfLive_ && abfTables_.valid && nrScale_ > 0;
+ 	if (!abfStepValid_)
+ 		abfStep_ = a6l_abf::gainStep(kAbfSessionGain);
+ 	const a6l_abf::Control profile =
+@@ -1658,6 +1705,7 @@
+ 	abfProfileOn_ = want;
+ 	abfStepValid_ = want;
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles " << (want ? "on" : "off") << " (switch " << abfStock_
++			   << ", live " << abfLive_
+ 			   << ", tables " << (abfTables_.valid ? "read" : "none") << ", scale " << nrScale_ << "%"
+ 			   << (want ? ", session start gain " + std::to_string(a6l_abf::stepGain(abfStep_)) : std::string())
+ 			   << ")";
+@@ -1697,15 +1745,14 @@
+ 	lscLlStart_ = start / 100.0f;
+ 	lscLlEnd_ = std::max(end, start + 1) / 100.0f;
+ 	lscAe_ = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_AE", "persist.vendor.a6l.hwisp.lsc.ae", 1) != 0;
++	lscLiveKnob_ = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LIVE", "persist.vendor.a6l.hwisp.lsc.live", 1) != 0;
+ 
+-	int kernel = 2;
+-	if (FILE *f = fopen("/sys/module/qcom_camss/parameters/a6l_isp_lsc", "re")) {
+-		char v[16] = {};
+-		if (fgets(v, sizeof(v), f))
+-			kernel = atoi(v);
+-		fclose(f);
+-	}
+-	lscLive_ = kernel >= 2;
++	/* nothing is taken as applied before the kernel says so (confirmLsc()) */
++	lscWanted_ = false;
++	lscStateDue_ = false;
++	lscStateTries_ = 0;
++	lscMeshGain_ = 1.0f;
++	lscLive_ = false;
+ 	lscOn_ = false;
+ 	lscStatsGain_ = 1.0f;
+ 	lscFailures_ = 0;
+@@ -1713,8 +1760,10 @@
+ 		LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading: kernel without camss 0006, off";
+ 		return;
+ 	}
++	uint32_t state = 0;
++	const bool known = controls_->readIspState(state);
+ 	/* always written: the controls are shared, the last camera's mesh must not stay */
+-	const bool want = lscTables_.valid && lscStrength_ > 0 && kernel > 0;
++	const bool want = a6l_lsc::sendMesh(lscTables_.valid, lscStrength_, known, state);
+ 	a6l_lsc::Control mesh;
+ 	a6l_lsc::controlMesh(want ? lscTables_ : a6l_lsc::Tables(), lscLevel_, lscStrength_, mesh);
+ 	if (!controls_->applyLsc(mesh)) {
+@@ -1722,24 +1771,62 @@
+ 		return;
+ 	}
+ 	lscSent_ = lscLevel_;
+-	lscOn_ = want && !a6l_lsc::isUnity(mesh);
+-	if (lscOn_ && lscAe_)
+-		lscStatsGain_ = a6l_lsc::frameGain(lscTables_, mesh);
+-	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading " << (lscOn_ ? "on" : "off") << ", strength " << lscStrength_
+-			   << "%, kernel switch " << kernel << ", normal-mesh weight " << lscLevel_ << "/" << a6l_lsc::kLevels
++	lscWanted_ = want && !a6l_lsc::isUnity(mesh);
++	if (lscWanted_) {
++		lscMeshGain_ = a6l_lsc::frameGain(lscTables_, mesh);
++		lscStateDue_ = true;
++	}
++	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading "
++			   << (lscWanted_ ? "mesh sent (applied or not: see the first frame)"
++			       : !lscTables_.valid ? "off (no stock tables)"
++			       : lscStrength_ <= 0 ? "off (switch persist.vendor.a6l.hwisp.lsc 0)"
++			       : !known ? "off (kernel without the state control of camss 0008: cannot know what it applies)"
++			       : !(state & a6l_lsc::kStateLscAllowed) ? "off (kernel switch a6l_isp_lsc 0)"
++			       : "off (the mesh is all 1.0)")
++			   << ", strength " << lscStrength_ << "%, normal-mesh weight " << lscLevel_ << "/" << a6l_lsc::kLevels
+ 			   << ", low light from gain " << lscLlStart_ << " to " << lscLlEnd_
+ 			   << (lscTables_.hasLowLight ? "" : " (no low-light mesh)")
++			   << ", frame-mean gain " << lscMeshGain_;
++}
++
++/*
++ * A6L 0125: at the first frame of a stream (the stream runs, so the kernel has decided): the exposure statistics
++ * are divided by the mesh's frame-mean gain only when the kernel reports the block on in this stream. A read that
++ * fails, or a state that does not show the stream yet, is tried again on the next two frames; until then, and after
++ * that, the correction counts as not applied.
++ */
++void DebayerHwIsp::confirmLsc()
++{
++	lscStateDue_ = false;
++	uint32_t state = 0;
++	const bool known = lscWanted_ && controls_ && controls_->readIspState(state);
++	const a6l_lsc::Applied a = a6l_lsc::applied(lscWanted_, known, state, lscAe_, lscLiveKnob_, lscMeshGain_);
++	lscOn_ = a.on;
++	lscLive_ = a.live;
++	lscStatsGain_ = a.statsGain;
++	if (lscWanted_ && !(known && (state & a6l_lsc::kStateStreaming)) && ++lscStateTries_ < 3) {
++		lscStateDue_ = true;
++		return;
++	}
++	LOG(Debayer, Info) << "A6L_HWISP: 0125 lens shading in this stream: "
++			   << (lscOn_ ? "on" : lscWanted_ ? "NOT applied by the kernel" : "off") << " (kernel state "
++			   << (known ? "0x" : "unknown, read as 0x") << std::hex << state << std::dec << ")"
++			   << (lscOn_ ? (lscLive_ ? ", follows the gain" : ", the mesh of the stream start") : "")
+ 			   << ", exposure statistics / " << lscStatsGain_;
+ }
+ 
+ /* A6L 0122: per frame, after the noise filters: follow the gain with the normal / low-light weight */
+ void DebayerHwIsp::updateLsc(float gain)
+ {
+-	if (!lscOn_ || !lscTables_.hasLowLight || lscFailures_ >= 3)
++	if (!lscTables_.hasLowLight)
+ 		return;
++	/* A6L 0125: a gain that is not a number is treated as updateAbfProfile() treats it */
++	if (!std::isfinite(gain))
++		gain = 1.0f;
+ 	const int level = lscLlStart_ > 0.0f ? a6l_lsc::normalLevel(gain, lscLlStart_, lscLlEnd_) : a6l_lsc::kLevels;
+-	lscLevel_ = level;	/* the next stream starts from it */
+-	if (!lscLive_ || level == lscSent_)
++	/* the next configure() starts from it (A6L 0125: also while this stream runs without the correction) */
++	lscLevel_ = level;
++	if (!lscOn_ || !lscLive_ || lscFailures_ >= 3 || level == lscSent_)
+ 		return;
+ 	a6l_lsc::Control mesh;
+ 	a6l_lsc::controlMesh(lscTables_, level, lscStrength_, mesh);
+@@ -1750,8 +1837,9 @@
+ 	}
+ 	lscFailures_ = 0;
+ 	lscSent_ = level;
++	lscMeshGain_ = a6l_lsc::frameGain(lscTables_, mesh);
+ 	if (lscAe_)
+-		lscStatsGain_ = a6l_lsc::frameGain(lscTables_, mesh);
++		lscStatsGain_ = std::max(lscMeshGain_, 1.0f);
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading normal-mesh weight " << level << "/" << a6l_lsc::kLevels
+ 			   << " (gain " << gain << "), exposure statistics / " << lscStatsGain_;
+ }
+@@ -1777,6 +1865,12 @@
+ 	if (controls_)
+ 		controls_->invalidateNoise();
+ 	beginNoiseSession();
++	/* A6L 0125: a new stream: what the kernel applies is read again at its first frame */
++	lscOn_ = false;
++	lscLive_ = false;
++	lscStatsGain_ = 1.0f;
++	lscStateTries_ = 0;
++	lscStateDue_ = lscWanted_;
+ 	return 0;
+ }
+ 
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -62,6 +62,8 @@
+ 	/* A6L 0122: lens shading mesh (camss 0006) */
+ 	bool hasLsc() const;
+ 	bool applyLsc(const a6l_lsc::Control &mesh);
++	/* A6L 0125: what the driver does right now (camss 0008, bits a6l_lsc::kState*); false on older modules */
++	bool readIspState(uint32_t &state) const;
+ 	/* A6L 0123: ABF noise profile (camss 0007) */
+ 	bool hasNoiseProfile() const;
+ 	bool applyNoiseProfile(const a6l_abf::Control &profile);
+@@ -115,6 +117,7 @@
+ 	/* A6L 0122 */
+ 	void loadA6lStockTables(const std::string &tuningFile);
+ 	void configureLsc();
++	void confirmLsc();	/* A6L 0125 */
+ 	void updateLsc(float gain);
+ 	/* A6L 0123 */
+ 	void configureAbfProfile();
+@@ -185,6 +188,7 @@
+ 	/* A6L 0123: stock ABF noise profiles (from <tuning>_stock.yaml) */
+ 	a6l_abf::Tables abfTables_;
+ 	bool abfStock_ = true;		/* persist.vendor.a6l.hwisp.abf.stock */
++	bool abfLive_ = true;		/* A6L 0125: persist.vendor.a6l.hwisp.abf.live; false = one strength per stream */
+ 	bool abfProfileOn_ = false;	/* a stock profile is in the kernel control for this stream */
+ 	bool abfStepValid_ = false;
+ 	int abfStep_ = 0;		/* gain step (1/8 stop) of the profile in the control */
+@@ -198,11 +202,18 @@
+ 	float lscLlStart_ = 8.0f;	/* persist.vendor.a6l.hwisp.lsc.llstart / 100 */
+ 	float lscLlEnd_ = 12.0f;	/* persist.vendor.a6l.hwisp.lsc.llend / 100 */
+ 	bool lscAe_ = true;		/* persist.vendor.a6l.hwisp.lsc.ae */
+-	bool lscLive_ = true;		/* kernel a6l_isp_lsc >= 2: meshes may change while streaming */
+-	bool lscOn_ = false;		/* a correcting mesh is in the control for this stream */
++	/* A6L 0125: lscOn_, lscLive_ and lscStatsGain_ come from the kernel's state control at the first frame */
++	bool lscLiveKnob_ = true;	/* persist.vendor.a6l.hwisp.lsc.live */
++	bool lscWanted_ = false;	/* a correcting mesh of this camera is in the control */
++	bool lscStateDue_ = false;	/* the kernel state of this stream has not been read yet */
++	unsigned int lscStateTries_ = 0;
++	float lscMeshGain_ = 1.0f;	/* frame-mean gain of the mesh in the control */
++	float aeQuantile_ = 0.0f;	/* the tuning's Agc highlightQuantile (0 = not given) */
++	bool lscLive_ = false;		/* the kernel follows mesh changes while streaming, and the switch allows it */
++	bool lscOn_ = false;		/* the kernel reports the lens shading block on for this stream */
+ 	int lscLevel_ = a6l_lsc::kLevels;	/* weight of the normal mesh wanted for the current gain */
+ 	int lscSent_ = -1;		/* weight of the mesh in the control */
+-	float lscStatsGain_ = 1.0f;	/* frame-mean gain of the mesh in the control (1 = none / not compensated) */
++	float lscStatsGain_ = 1.0f;	/* what the exposure statistics are divided by (1 = none / not compensated) */
+ 	unsigned int lscFailures_ = 0;
+ 	int lastNoiseLog_ = -1;
+ 	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -18,6 +18,8 @@
+ #include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "a6l_lsc_stats.h"
++
+ #include <algorithm>
+ #include <cmath>
+ #include <stdlib.h>
+@@ -712,6 +714,11 @@
+  * through the inverse CCM and WB gains to the RAW domain, and accumulated in the same units as the Bayer
+  * statistics (8-bit RAW including the black level; Y histogram of 0.299R + 0.587G + 0.114B).
+  * The focus statistic (round 4) is computed in the linear RAW-green domain (see below), like the Bayer one.
++ *
++ * A6L 0125: with lens shading correction on (setA6lLscGain() above 1) the colour sums and the focus statistic are
++ * divided by the frame-mean gain, as patch 0122 did through the inverse gains; the luminance histogram is built from
++ * the real luminances and then brought to "mean / gain, top bins unchanged" by a6l_lsc_stats::remap(). Without the
++ * correction nothing changes.
+  */
+ /* A6L camera-iq 0106: chromaticity grey world for the hw-ISP NV12 statistics (0 = legacy RAW sums) */
+ static bool a6lRobustAwb()
+@@ -741,6 +748,12 @@
+ 	const unsigned int step = window_.width > 2000 ? 8 : 4;
+ 	const float range = 255.0f - yuvBlack8_;
+ 	uint64_t sumR = 0, sumG = 0, sumB = 0;
++	/* A6L 0125 */
++	const bool lsc = lscGain_ > 1.0f;
++	const float lscInv = lsc ? 1.0f / std::min(lscGain_, a6l_lsc_stats::kGainMax) : 1.0f;
++	const float lscRange = range * lscInv;
++	if (lsc)
++		lscFine_.assign(a6l_lsc_stats::kFineBins, 0);
+ 	/* A6L 0106: per-sample chromaticity sums, all usable samples (a*) and grey-zone samples (z*) */
+ 	/* A6L 0113: |log(c / g)| < 0.9 tested as g e^-0.9 < c < g e^0.9 (no logf per sample) */
+ 	constexpr float kZoneLo = 0.40656966f;	/* e^-0.9 */
+@@ -817,9 +830,15 @@
+ 			const uint64_t g = static_cast<uint64_t>(yuvBlack8_ + raw[1] * range + 0.5f);
+ 			const uint64_t b = static_cast<uint64_t>(yuvBlack8_ + raw[2] * range + 0.5f);
+ 
+-			sumR += r;
+-			sumG += g;
+-			sumB += b;
++			if (lsc) {
++				sumR += static_cast<uint64_t>(yuvBlack8_ + raw[0] * lscRange + 0.5f);
++				sumG += static_cast<uint64_t>(yuvBlack8_ + raw[1] * lscRange + 0.5f);
++				sumB += static_cast<uint64_t>(yuvBlack8_ + raw[2] * lscRange + 0.5f);
++			} else {
++				sumR += r;
++				sumG += g;
++				sumB += b;
++			}
+ 			const uint64_t yVal = r * kRedYMul + g * kGreenYMul + b * kBlueYMul;
+ 			uint32_t weight = 1;
+ 			if (meter) {
+@@ -834,9 +853,43 @@
+ 					}
+ 				}
+ 			}
+-			stats.yHistogram[std::min<uint64_t>(yVal * SwIspStats::kYHistogramSize / (256 * 256),
+-							    SwIspStats::kYHistogramSize - 1)] += weight;
++			if (lsc)
++				lscFine_[std::min<uint64_t>(yVal >> a6l_lsc_stats::kFineShift,
++							    a6l_lsc_stats::kFineBins - 1)] += weight;
++			else
++				stats.yHistogram[std::min<uint64_t>(yVal * SwIspStats::kYHistogramSize / (256 * 256),
++								    SwIspStats::kYHistogramSize - 1)] += weight;
++		}
++	}
++
++	if (lsc) {
++		/*
++		 * A6L 0125. Black as the loop above codes it; white = what a clipped neutral output pixel (Y 255, no
++		 * chroma) reads through the same inverse, and not more than the exposure control's own white level
++		 * (agc.cpp: min(1, gr, gb) x (77 / gr + 150 + 29 / gb) / 256 of the range).
++		 */
++		const uint64_t blackCode = static_cast<uint64_t>(yuvBlack8_ + 0.5f);
++		const double blackY = static_cast<double>(blackCode * (kRedYMul + kGreenYMul + kBlueYMul));
++		double whiteY = 0.0;
++		const uint32_t mul[3] = { kRedYMul, kGreenYMul, kBlueYMul };
++		for (unsigned int k = 0; k < 3; k++) {
++			const float pre = (yuvInvCcm_[k][0] + yuvInvCcm_[k][1] + yuvInvCcm_[k][2]) * yuvLin_[255];
++			const float raw = std::clamp(pre * yuvInvGains_[k], 0.0f, 1.0f);
++			whiteY += mul[k] * static_cast<double>(static_cast<uint64_t>(yuvBlack8_ + raw * range + 0.5f));
+ 		}
++		whiteY -= blackY;
++		const double ig = std::max(static_cast<double>(yuvInvGains_[1]), 1e-6);
++		const double ir = std::max(yuvInvGains_[0] / ig, 1e-6), ib = std::max(yuvInvGains_[2] / ig, 1e-6);
++		const double agcWhite = std::min({ 1.0, 1.0 / ir, 1.0 / ib }) *
++					(kRedYMul * ir + kGreenYMul + kBlueYMul * ib) * range;
++		whiteY = std::max(0.0, std::min(whiteY, agcWhite));
++		const a6l_lsc_stats::Result res =
++			a6l_lsc_stats::remap(lscFine_.data(), blackY, whiteY, std::min(lscGain_, a6l_lsc_stats::kGainMax),
++					     lscQuantile_, stats.yHistogram.data());
++		if (!(lscLogCount_++ % 75))
++			LOG(SwStatsCpu, Info) << "A6L_LSCSTATS gain " << lscGain_ << " samples " << res.samples << " kept at "
++					      << "their luminance " << res.kept << " (from 0.88 x white up: " << res.bright
++					      << "), the others x " << res.scale;
+ 	}
+ 
+ 	/*
+@@ -849,7 +902,7 @@
+ 	 * biased the scan towards the first, far positions, and single-pixel differences amplified noise.
+ 	 */
+ 	const unsigned int dist = window_.width > 2000 ? 4 : 2;
+-	const float linScale = range * yuvInvGains_[1];
++	const float linScale = lscRange * yuvInvGains_[1];	/* A6L 0125: as the green sum */
+ 	unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
+ 	unsigned int sx1 = window_.x + window_.width * 3 / 4;
+ 	unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
