@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Host test for camss-vfe-4-8-isp.c: the driver file is compiled unchanged against shim/ (a recording register
- * space, a settable jiffies, a delayed work that the test runs by hand) and driven through its real entry points:
- * vfe48_isp_init_ctrls(), the s_ctrl callback, vfe48_isp_configure(), vfe48_isp_disable().
+ * space, a settable jiffies, a frame counter, a delayed work that the test runs by hand) and driven through its real
+ * entry points: vfe48_isp_init_ctrls(), the s_ctrl and g_volatile_ctrl callbacks, vfe48_isp_configure(),
+ * vfe48_isp_disable().
  *
  * Expected values in this file were worked out by hand from the formulas in the Qualcomm sources the driver cites
  * (abf48.c noise_std_lut_gen, abf48_reg.h, mesh_rolloff44.c, include47/mesh_rolloff_reg.h), not by running the driver.
@@ -150,10 +151,39 @@ static void run_due_work(void)
 	}
 }
 
+/*
+ * Time passes one tick (4 ms) at a time; the PIX output completes test_fps frames per second meanwhile (0 = none:
+ * the test adds them with frames()). Due work runs at every tick, as the kernel's would.
+ */
+static unsigned int test_fps = 30, frame_phase;
+
+static void frames(unsigned int n)
+{
+	vfe.line[VFE_LINE_PIX].output.sequence += n;
+}
+
 static void advance_ms(unsigned int ms)
 {
-	jiffies += msecs_to_jiffies(ms);
-	run_due_work();
+	unsigned long n = msecs_to_jiffies(ms);
+
+	while (n--) {
+		jiffies++;
+		frame_phase += test_fps * (1000 / HZ);
+		if (frame_phase >= 1000) {
+			frame_phase -= 1000;
+			frames(1);
+		}
+		run_due_work();
+	}
+}
+
+static u32 get_state(void)
+{
+	struct v4l2_ctrl *c = find_ctrl(A6L_CID_ISP_STATE);
+
+	if (!c || vfe48_isp_ctrl_ops.g_volatile_ctrl != vfe48_isp_g_ctrl || vfe48_isp_g_ctrl(c))
+		return 0xffffffff;
+	return (u32)c->val;
 }
 
 static u32 reg(u32 r)
@@ -178,6 +208,7 @@ static void fresh(u32 w, u32 h)
 	memset(&vfe, 0, sizeof(vfe));
 	ctrl_used = 0;
 	reg_updates = 0;
+	frame_phase = 0;
 	vfe.camss = &fake_camss;
 	vfe.base = kshim_regs;
 	vfe.res = &fake_res;
@@ -721,6 +752,240 @@ static void test_noise_profile(void)
 	vfe48_isp_disable(&vfe);
 }
 
+/*
+ * ---- patch 0008: bank guard counted in frames, and the state control ----
+ *
+ * The bank bit takes effect at the first frame start after the REG_UPDATE. Until then the hardware reads the old
+ * bank, so the old bank may be rewritten only after that frame start. At 5 fps a frame lasts 200 ms and at 1 fps
+ * (persist.vendor.a6l.hwisp.minfps accepts 1..30) a second: the 200 ms of patch 0005 alone let a second change
+ * rewrite the bank in use. Expected: no rewrite before 200 ms AND three completed frames.
+ */
+static void test_bank_guard_frames(void)
+{
+	static u16 mesh[A6L_ISP_LSC_MESH_ENTRIES];
+	unsigned int i;
+
+	test_fps = 0;	/* frames only where the test says so */
+
+	/* E1. ABF, 5 fps: a second change one frame (240 ms) after a switch */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	advance_ms(1000);
+	frames(5);
+	set_ctrl(A6L_CID_ISP_NOISE, 160);
+	CHECK("E1 first switch: bank 1 has the table for 160", dmi_mem[0x0d][1], 117 | (35 << 9));
+	advance_ms(240);
+	frames(1);
+	set_ctrl(A6L_CID_ISP_NOISE, 224);
+	CHECK("E1 one frame later (240 ms): bank 0 not rewritten", dmi_mem[0x0c][1], 195 | (58 << 9));
+	CHECK("E1 bank bit still set", reg(0x5e8), 0x06363005 | 2);
+	CHECK("E1 work pending", vfe.a6l_isp.bank_work.pending, 1);
+	advance_ms(200);
+	frames(1);
+	advance_ms(100);
+	CHECK("E1 two frames later: still not", dmi_mem[0x0c][1], 195 | (58 << 9));
+	CHECK("E1 still looking", vfe.a6l_isp.bank_work.pending, 1);
+	frames(1);
+	advance_ms(60);
+	CHECK("E1 three frames later: bank 0 has the table for 224", dmi_mem[0x0c][1], 84 | (25 << 9));
+	CHECK("E1 bank bit clear", reg(0x5e8), 0x06363005);
+	CHECK("E1 nothing left to do", vfe.a6l_isp.bank_work.pending, 0);
+	vfe48_isp_disable(&vfe);
+
+	/* E2. frames stop coming (no buffer, sensor stalled): the change waits, however long */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	advance_ms(400);
+	frames(2);
+	set_ctrl(A6L_CID_ISP_NOISE, 160);
+	advance_ms(5000);
+	CHECK("E2 two frames in 5.4 s: no bank 1 load", dmi_count[0x0d], 0);
+	CHECK("E2 the blend follows meanwhile (80 * 96 / 160)", reg(0x644), (10U << 24) | 48);
+	CHECK("E2 still looking", vfe.a6l_isp.bank_work.pending, 1);
+	frames(1);
+	advance_ms(60);
+	CHECK("E2 third frame: bank 1 loaded", dmi_mem[0x0d][1], 117 | (35 << 9));
+	/* the stream stops with a change waiting: the work must stop looking and write nothing */
+	frames(3);
+	advance_ms(300);
+	set_ctrl(A6L_CID_ISP_NOISE, 224);
+	advance_ms(100);
+	set_ctrl(A6L_CID_ISP_NOISE, 32);
+	CHECK("E2 change waiting", vfe.a6l_isp.bank_work.pending, 1);
+	vfe48_isp_disable(&vfe);
+	frames(10);
+	advance_ms(1000);
+	CHECK("E2 after the stop: nothing pending", vfe.a6l_isp.bank_work.pending, 0);
+	CHECK("E2 after the stop: bank 1 untouched", dmi_mem[0x0d][1], 117 | (35 << 9));
+
+	/* E3. many frames but little time (the 200 ms still hold at high frame rates) */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	advance_ms(60);
+	frames(10);
+	set_ctrl(A6L_CID_ISP_NOISE, 160);
+	CHECK("E3 ten frames in 60 ms: no load", dmi_count[0x0d], 0);
+	advance_ms(160);
+	CHECK("E3 loaded after 200 ms", dmi_mem[0x0d][1], 117 | (35 << 9));
+	vfe48_isp_disable(&vfe);
+
+	/* E4. lens shading at 1 fps: the same rule for the mesh tables */
+	fresh(2880, 2156);
+	for (i = 0; i < 884; i++)
+		mesh[i] = 6144;
+	set_mesh(mesh);
+	vfe48_isp_configure(&vfe, &line);
+	advance_ms(3000);
+	frames(3);
+	for (i = 0; i < 221; i++)
+		mesh[i] = 8192;
+	set_mesh(mesh);
+	CHECK("E4 first new mesh: bank 1, R 2.0", dmi_mem[0x12][5], 2048 | 1536 << 13);
+	advance_ms(1100);
+	frames(1);
+	for (i = 0; i < 221; i++)
+		mesh[i] = 4096;
+	set_mesh(mesh);
+	CHECK("E4 one frame (1.1 s) later: bank 0 not rewritten", dmi_mem[0x0e][5], 1536 | 1536 << 13);
+	CHECK("E4 bank bit still set", reg(0x6bc) >> 16 & 1, 1);
+	advance_ms(1000);
+	frames(1);
+	advance_ms(60);
+	CHECK("E4 two frames later: still not", dmi_mem[0x0e][5], 1536 | 1536 << 13);
+	advance_ms(1000);
+	frames(1);
+	advance_ms(60);
+	CHECK("E4 three frames later: bank 0 has R 1.0", dmi_mem[0x0e][5], 1024 | 1536 << 13);
+	CHECK("E4 bank bit clear", reg(0x6bc) >> 16 & 1, 0);
+	vfe48_isp_disable(&vfe);
+
+	/* E5. a new stream starts the count again (vfe_enable_output() sets the frame counter to 0 first) */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_NOISE, 96);
+	vfe48_isp_configure(&vfe, &line);
+	frames(500);
+	advance_ms(1000);
+	vfe48_isp_disable(&vfe);
+	vfe.line[VFE_LINE_PIX].output.sequence = 0;
+	vfe48_isp_configure(&vfe, &line);
+	advance_ms(300);
+	frames(2);
+	set_ctrl(A6L_CID_ISP_NOISE, 160);
+	CHECK("E5 second stream, two frames: no load", dmi_count[0x0d], 0);
+	frames(1);
+	advance_ms(60);
+	CHECK("E5 second stream, three frames: loaded", dmi_mem[0x0d][1], 117 | (35 << 9));
+	vfe48_isp_disable(&vfe);
+
+	test_fps = 30;
+}
+
+/*
+ * F (patch 0008). "ISP State": what user space reads instead of the module parameters. Lens shading is reported on
+ * only when this stream really runs with the block on.
+ */
+static void test_state(void)
+{
+	static u16 mesh[A6L_ISP_LSC_MESH_ENTRIES];
+	u16 np[A6L_ISP_NP_ENTRIES] = { 0 };
+	struct v4l2_ctrl *c;
+	unsigned int i;
+
+	for (i = 0; i < 884; i++)
+		mesh[i] = 6144;
+	for (i = 0; i < A6L_ISP_NP_STD_ENTRIES; i++)
+		np[i] = 32 * 64;
+	np[A6L_ISP_NP_LO_GRGB] = np[A6L_ISP_NP_HI_GRGB] = np[A6L_ISP_NP_LO_RB] = np[A6L_ISP_NP_HI_RB] = 128;
+	np[A6L_ISP_NP_ANCHOR_LO] = 160;
+	np[A6L_ISP_NP_ANCHOR_HI] = 224;
+	np[A6L_ISP_NP_VALID] = 1;
+
+	fresh(2880, 2156);
+	c = find_ctrl(A6L_CID_ISP_STATE);
+	CHECK("F1 state control exists", c != NULL, 1);
+	CHECK("F1 read only and volatile", c ? c->flags : 0, V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE);
+	CHECK("F1 capability bit", find_ctrl(A6L_CID_ISP_CAPS)->val, 0xf);
+	CHECK("F1 a write is refused", set_ctrl(A6L_CID_ISP_STATE, 1), -EINVAL);
+	CHECK("F1 no stream: only 'allowed'", get_state(), A6L_ISP_STATE_LSC_ALLOWED);
+	set_mesh(mesh);
+	CHECK("F1 mesh stored, no stream: still not on", get_state(), A6L_ISP_STATE_LSC_ALLOWED);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F1 streaming with a mesh", get_state(),
+	      A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED | A6L_ISP_STATE_LSC_ON | A6L_ISP_STATE_LSC_LIVE |
+	      A6L_ISP_STATE_ABF_ON);
+	CHECK("F1 and the block is on in the hardware", reg(0x040) >> 8 & 1, 1);
+	vfe48_isp_disable(&vfe);
+	CHECK("F1 after the stop", get_state(), A6L_ISP_STATE_LSC_ALLOWED);
+
+	/* the kernel switch at 0 with a mesh sent: the block is off and the state says so */
+	a6l_isp_lsc = 0;
+	fresh(2880, 2156);
+	set_mesh(mesh);
+	CHECK("F2 switch 0, no stream", get_state(), 0);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F2 switch 0, streaming: not on", get_state(), A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_ABF_ON);
+	CHECK("F2 block off in the hardware", reg(0x040) >> 8 & 1, 0);
+	vfe48_isp_disable(&vfe);
+
+	/* switch 1: on, but a new mesh waits for the next stream */
+	a6l_isp_lsc = 1;
+	fresh(2880, 2156);
+	set_mesh(mesh);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F3 switch 1: on, not live", get_state(),
+	      A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED | A6L_ISP_STATE_LSC_ON | A6L_ISP_STATE_ABF_ON);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_lsc = 2;
+
+	/* allowed, but nothing to apply: the default mesh, and a frame too small for the hardware grid */
+	fresh(2880, 2156);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F4 all-1.0 mesh: not on", get_state(),
+	      A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED | A6L_ISP_STATE_ABF_ON);
+	vfe48_isp_disable(&vfe);
+	fresh(64, 48);
+	set_mesh(mesh);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F4 64x48 (no grid): not on", get_state(),
+	      A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED | A6L_ISP_STATE_ABF_ON);
+	CHECK("F4 block off in the hardware", reg(0x040) >> 8 & 1, 0);
+	vfe48_isp_disable(&vfe);
+
+	/* the mesh arrives after the stream start: off for this stream (the driver applies it at the next one) */
+	fresh(2880, 2156);
+	vfe48_isp_configure(&vfe, &line);
+	set_mesh(mesh);
+	frames(10);
+	advance_ms(500);
+	CHECK("F5 mesh after the stream start: not on", get_state(),
+	      A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED | A6L_ISP_STATE_ABF_ON);
+	vfe48_isp_disable(&vfe);
+
+	/* noise filter bits */
+	fresh(2880, 2156);
+	set_profile(np);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F6 ABF with a profile", get_state() & (A6L_ISP_STATE_ABF_ON | A6L_ISP_STATE_ABF_PROFILE),
+	      A6L_ISP_STATE_ABF_ON | A6L_ISP_STATE_ABF_PROFILE);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_nf = 2;
+	fresh(2880, 2156);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("F6 ABF switched off in the kernel", get_state(), A6L_ISP_STATE_STREAMING | A6L_ISP_STATE_LSC_ALLOWED);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_nf = 3;
+
+	/* powered down with "live" left set (a failed stream start): not streaming */
+	fresh(2880, 2156);
+	set_mesh(mesh);
+	vfe48_isp_configure(&vfe, &line);
+	vfe.power_count = 0;
+	CHECK("F7 no power: not streaming", get_state(), A6L_ISP_STATE_LSC_ALLOWED);
+}
+
 /* "test_isp nplut": 72 control values on stdin -> the 64 table words, then the 3 noise-preserve words */
 static int nplut_cli(void)
 {
@@ -753,6 +1018,8 @@ int main(int argc, char **argv)
 	test_abf_sessions();
 	test_lsc();
 	test_noise_profile();
+	test_bank_guard_frames();
+	test_state();
 #ifdef A6L_TEST_EXTRA
 	A6L_TEST_EXTRA();
 #endif

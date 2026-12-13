@@ -225,9 +225,17 @@ MODULE_PARM_DESC(a6l_isp_lsc, "A6L ISP: lens shading correction: 0 = off, 1 = th
 /*
  * A table bank may be rewritten only when the hardware no longer reads it. The bank bit takes effect at the frame
  * start after the REG_UPDATE, so a second switch inside the same frame would rewrite the bank still in use (review
- * K3). Two frames at the lowest frame rate libcamera uses (15 fps) are 134 ms.
+ * K3).
+ * Patch 0008: 200 ms alone are two frames only down to 10 fps, and user space may ask for 1 fps. The guard is now
+ * 200 ms AND three completed frames of the PIX output since the bank was loaded. Three, not two: the first
+ * completion counted may belong to the frame before the one that was running (its interrupt waited for the lock
+ * the load held), the second to the running frame, which still used the old bank; the third is a frame that
+ * started after the REG_UPDATE, also when the REG_UPDATE missed one frame start. While frames do not arrive the
+ * change waits (the work looks again every 50 ms and stops with the stream).
  */
 #define ISP48_BANK_GUARD_MS		200
+#define ISP48_BANK_GUARD_FRAMES		3
+#define ISP48_BANK_POLL_MS		50
 #define ISP48_ABF_NR_REF		192	/* control value of the reference 8x-gain noise profile */
 
 /*
@@ -473,6 +481,16 @@ static void isp48_dmi_write32(struct vfe_device *vfe, u32 channel, const u32 *w,
 }
 
 /*
+ * Patch 0008: frames the PIX output has completed in this stream. vfe_enable_output() sets the counter to 0 before
+ * it programs the pipeline, the write-master interrupt adds one per frame (camss-vfe-gen1.c); both under
+ * output_lock, which every caller here holds.
+ */
+static u32 isp48_frames(const struct vfe_device *vfe)
+{
+	return vfe->line[VFE_LINE_PIX].output.sequence;
+}
+
+/*
  * ABF noise LUT for strength nr: the reference 8x profile scaled by nr / 192 (abf48.c: v = 8192 / (std x
  * edge_softness 3.0), x = min(v, 511), d = |x(next) - x|).
  */
@@ -554,19 +572,26 @@ static void isp48_abf_load_lut(struct vfe_device *vfe, struct vfe48_isp *isp, un
 	isp_clr(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
 	isp->abf_bank = bank;
 	isp->abf_bank_jiffies = jiffies;
+	isp->abf_bank_seq = isp48_frames(vfe);
 }
 
-static bool isp48_bank_guard_ok(unsigned long last)
+/* Bank loaded at "last" when the frame counter stood at "seq": may the other bank be rewritten now? */
+static bool isp48_bank_guard_ok(const struct vfe_device *vfe, unsigned long last, u32 seq)
 {
-	return time_after_eq(jiffies, last + msecs_to_jiffies(ISP48_BANK_GUARD_MS));
+	return time_after_eq(jiffies, last + msecs_to_jiffies(ISP48_BANK_GUARD_MS)) &&
+	       isp48_frames(vfe) - seq >= ISP48_BANK_GUARD_FRAMES;
 }
 
-/* Runs isp48_bank_work() when the guard time of a bank switched at "last" is over */
+/*
+ * Runs isp48_bank_work() when the guard time of a bank loaded at "last" is over; when only the frames are missing,
+ * a little later (the work looks again)
+ */
 static void isp48_bank_defer(struct vfe48_isp *isp, unsigned long last)
 {
 	unsigned long due = last + msecs_to_jiffies(ISP48_BANK_GUARD_MS) + 1;
+	unsigned long poll = max(msecs_to_jiffies(ISP48_BANK_POLL_MS), 1UL);
 
-	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : 1);
+	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : poll);
 }
 
 /*
@@ -599,6 +624,7 @@ static void isp48_lsc_load(struct vfe_device *vfe, struct vfe48_isp *isp, unsign
 		isp_w(vfe, ISP48_ROLLOFF_CFG + 4 * i, cfg[i]);
 	isp->lsc_bank = bank;
 	isp->lsc_bank_jiffies = jiffies;
+	isp->lsc_bank_seq = isp48_frames(vfe);
 	isp->lsc_dirty = false;
 }
 
@@ -607,7 +633,7 @@ static bool isp48_lsc_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
 {
 	if (!isp->lsc_on || a6l_isp_lsc < 2 || !isp->lsc_dirty)
 		return false;
-	if (!isp48_bank_guard_ok(isp->lsc_bank_jiffies)) {
+	if (!isp48_bank_guard_ok(vfe, isp->lsc_bank_jiffies, isp->lsc_bank_seq)) {
 		isp48_bank_defer(isp, isp->lsc_bank_jiffies);
 		return false;
 	}
@@ -707,7 +733,7 @@ static bool isp48_abf_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
 	} else if (!isp->nr || (isp->nr == isp->nr_lut && !isp->np_lut)) {
 		return false;
 	}
-	if (!isp48_bank_guard_ok(isp->abf_bank_jiffies)) {
+	if (!isp48_bank_guard_ok(vfe, isp->abf_bank_jiffies, isp->abf_bank_seq)) {
 		isp48_bank_defer(isp, isp->abf_bank_jiffies);
 		return false;
 	}
@@ -985,8 +1011,38 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+/*
+ * Patch 0008: "ISP State". What is on in the running stream is decided in vfe48_isp_configure() from the module
+ * parameters, the controls and the frame size; user space reads the outcome here instead of guessing it.
+ */
+static int vfe48_isp_g_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_device *vfe = container_of(ctrl->handler, struct vfe_device, a6l_isp.hdl);
+	struct vfe48_isp *isp = &vfe->a6l_isp;
+	unsigned long flags;
+	u32 state = 0;
+
+	if (ctrl->id != A6L_CID_ISP_STATE)
+		return -EINVAL;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (a6l_isp_lsc > 0)
+		state |= A6L_ISP_STATE_LSC_ALLOWED;
+	if (isp->live && vfe->power_count > 0) {
+		state |= A6L_ISP_STATE_STREAMING;
+		if (isp->lsc_on)
+			state |= A6L_ISP_STATE_LSC_ON | (a6l_isp_lsc >= 2 ? A6L_ISP_STATE_LSC_LIVE : 0);
+		if (isp->abf_on)
+			state |= A6L_ISP_STATE_ABF_ON | (isp->np_lut ? A6L_ISP_STATE_ABF_PROFILE : 0);
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	ctrl->val = state;
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops vfe48_isp_ctrl_ops = {
 	.s_ctrl = vfe48_isp_s_ctrl,
+	.g_volatile_ctrl = vfe48_isp_g_ctrl,
 };
 
 static const char * const vfe48_isp_gamma_menu[] = {
@@ -1029,6 +1085,7 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->bpc_session = false;
 	isp->abf_bank = 0;
 	isp->abf_bank_jiffies = jiffies;
+	isp->abf_bank_seq = 0;
 	memset(isp->np, 0, sizeof(isp->np));
 	isp->np_dirty = false;
 	isp->np_lut = false;
@@ -1039,9 +1096,10 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->lsc_dirty = false;
 	isp->lsc_bank = 0;
 	isp->lsc_bank_jiffies = jiffies;
+	isp->lsc_bank_seq = 0;
 	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
 
-	v4l2_ctrl_handler_init(hdl, 26);
+	v4l2_ctrl_handler_init(hdl, 27);
 
 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
 	cfg.name = "ISP Black Level";
@@ -1151,6 +1209,17 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	cfg.name = "ISP Capabilities";
 	cfg.max = A6L_ISP_CAPS;
 	cfg.def = A6L_ISP_CAPS;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	/* Patch 0008: what the driver does right now (vfe48_isp_g_ctrl) */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.type = V4L2_CTRL_TYPE_BITMASK;
+	cfg.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE;
+	cfg.id = A6L_CID_ISP_STATE;
+	cfg.name = "ISP State";
+	cfg.max = A6L_ISP_STATE_ALL;
+	cfg.def = 0;
 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 
 	if (hdl->error) {

@@ -31,7 +31,9 @@ struct v4l2_subdev;
 #define A6L_ISP_CAP_ABF_STRENGTH	0x1	/* ISP Noise Filter = wanted strength, table and blend follow it live */
 #define A6L_ISP_CAP_LSC			0x2	/* ISP Lens Shading Mesh is implemented */
 #define A6L_ISP_CAP_NOISE_PROFILE	0x4	/* ISP Noise Profile is implemented */
-#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC | A6L_ISP_CAP_NOISE_PROFILE)
+#define A6L_ISP_CAP_STATE		0x8	/* patch 0008: ISP State is implemented */
+#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC | A6L_ISP_CAP_NOISE_PROFILE | \
+					 A6L_ISP_CAP_STATE)
 /* patch 0006: u16[4 x 221] = R, Gr, Gb, B meshes of 17 x 13 gains, Q12 (4096 = 1.0 .. 32767) */
 #define A6L_CID_ISP_LSC_MESH		(A6L_CID_ISP_BASE + 7)
 #define A6L_ISP_LSC_MESH_ENTRIES	884
@@ -52,6 +54,19 @@ struct v4l2_subdev;
 #define A6L_ISP_NP_ANCHOR_HI		70
 #define A6L_ISP_NP_VALID		71
 #define A6L_ISP_NP_ENTRIES		72
+/*
+ * Patch 0008: read-only bit mask of what the driver does right now, read from the hardware state at each call, so
+ * that user space never has to guess from the module parameters (which it may not be allowed to read). The
+ * stream bits are valid once the stream runs; without a stream only LSC_ALLOWED is set.
+ */
+#define A6L_CID_ISP_STATE		(A6L_CID_ISP_BASE + 9)
+#define A6L_ISP_STATE_STREAMING		0x01	/* the Bayer pipeline is programmed and streaming */
+#define A6L_ISP_STATE_LSC_ALLOWED	0x02	/* a6l_isp_lsc is not 0: a mesh other than all 1.0 will be applied */
+#define A6L_ISP_STATE_LSC_ON		0x04	/* this stream runs with the lens shading block on */
+#define A6L_ISP_STATE_LSC_LIVE		0x08	/* ... and a new mesh is applied while it streams */
+#define A6L_ISP_STATE_ABF_ON		0x10	/* this stream runs with the ABF on */
+#define A6L_ISP_STATE_ABF_PROFILE	0x20	/* ... and its table comes from the ISP Noise Profile control */
+#define A6L_ISP_STATE_ALL		0x3f
 
 #define A6L_ISP_LUT_ENTRIES		512
 #define A6L_ISP_ABF_LUT_ENTRIES		64
@@ -86,6 +101,7 @@ struct vfe48_isp {
 	u32 abf_cfg;		/* ABF_CFG (0x5E8) as programmed, without the bank bit */
 	/* Patch 0005 */
 	unsigned long abf_bank_jiffies;	/* when the ABF bank was last loaded (guard time before the next switch) */
+	u32 abf_bank_seq;		/* patch 0008: frame counter of the PIX output at that moment */
 	/* Patch 0007 */
 	u16 np[A6L_ISP_NP_ENTRIES];	/* noise profile control */
 	bool np_dirty;			/* profile changed since the table was loaded */
@@ -99,6 +115,7 @@ struct vfe48_isp {
 	bool lsc_dirty;			/* mesh changed since the tables were loaded */
 	u8 lsc_bank;			/* table bank currently selected */
 	unsigned long lsc_bank_jiffies;
+	u32 lsc_bank_seq;		/* patch 0008 */
 	u32 lsc_w, lsc_h;		/* CAMIF frame of this stream */
 	struct isp48_lsc_grid lsc_grid;	/* hardware grid of this stream */
 	u16 lsc_mesh[A6L_ISP_LSC_MESH_ENTRIES];

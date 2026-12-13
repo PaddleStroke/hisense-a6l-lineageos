@@ -87,7 +87,7 @@ struct device { int unused; };
 #define EINVAL 22
 #define ERANGE 34
 
-/* V4L2 controls: the driver only needs creation and the s_ctrl callback */
+/* V4L2 controls: the driver only needs creation and the s_ctrl / g_volatile_ctrl callbacks */
 #define V4L2_CID_USER_BASE 0x00980900
 #define V4L2_CID_RED_BALANCE (V4L2_CID_USER_BASE + 14)
 #define V4L2_CID_BLUE_BALANCE (V4L2_CID_USER_BASE + 15)
@@ -97,7 +97,10 @@ enum { V4L2_CTRL_TYPE_INTEGER = 1, V4L2_CTRL_TYPE_MENU = 3, V4L2_CTRL_TYPE_BITMA
 #define V4L2_CTRL_FLAG_READ_ONLY 0x0004
 #define V4L2_CTRL_FLAG_VOLATILE 0x0080
 struct v4l2_ctrl;
-struct v4l2_ctrl_ops { int (*s_ctrl)(struct v4l2_ctrl *ctrl); };
+struct v4l2_ctrl_ops {
+	int (*s_ctrl)(struct v4l2_ctrl *ctrl);
+	int (*g_volatile_ctrl)(struct v4l2_ctrl *ctrl);
+};
 struct v4l2_ctrl_handler { int error; struct v4l2_ctrl *ctrls[64]; unsigned int n; };
 union v4l2_ctrl_ptr { u8 *p_u8; u16 *p_u16; u32 *p_u32; void *p; };
 struct v4l2_ctrl {
