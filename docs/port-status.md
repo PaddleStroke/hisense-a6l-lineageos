@@ -2824,3 +2824,9 @@ After each meaningful test: update this chart, link the report, and separate "co
   exit 0, a note is printed). Other failures stop as before. New `tools/tests/test-rom-adb-power.py` (12 checks);
   wipe-compat, flash-guards and keep-data suites still pass. Not run on a phone. The kits on the laptop still carry
   the old copy.
+- **Camera white-balance module signed (13 Dec, owner's yes).** The IPA module with patch 0124 (white balance held
+  to stock's reference points; WSL `camera-iq-20261211/out-de/ipa_soft_simple.so`, e25529d2) was signed as root in
+  WSL with the libcamera build's own IPA key, used in place and not copied. Checked afterwards as the build user:
+  the signature (29064a04) verifies with `prebuilt/ipa-public-key.pem`; that public key is inside both the new and
+  the installed `libcamera.so`; a module with one byte changed is refused; the old signature does not fit the new
+  module. No root-owned file was left. Nothing installed yet: the module goes into rel6 with the camera branch.
