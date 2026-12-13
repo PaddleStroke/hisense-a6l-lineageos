@@ -234,7 +234,7 @@ phase_prep() {
   [ -f $D/rom/user/user.mk ] && [ -f $D/rom/user/init.a6l.gpu-pm.rc ] || die "rom/user/ missing in the tree"
   grep -q '^ifeq ($(TARGET_BUILD_VARIANT),user)$' $D/rom/debug/adbkey.mk || die "rom/debug/adbkey.mk has no variant gate in the tree"
   [ -f $D/rom/sepolicy/vendor/a6l_reboot_guard.te ] || die "a6l_reboot_guard.te missing in the tree"
-  local f; for f in BoardConfig-release.mk release.mk recovery/recovery.fstab recovery/init.recovery.qcom.rc; do
+  local f; for f in BoardConfig-release.mk release.mk recovery/recovery.fstab recovery/init.recovery.qcom.rc recovery/a6l-recovery-aux.sh; do
     cmp -s <(tr -d '\r' < "$R/device/hisense/a6l/rom/release/$f") <(tr -d '\r' < $D/rom/release/$f) ||
       die "tree rom/release/$f differs from the repository"; done
   sha_is $RP/Image.gz-dtb 7dbeed3ad012f5e7014a0a507504080666c91afb3619a013d0f1869411daf4cb ||

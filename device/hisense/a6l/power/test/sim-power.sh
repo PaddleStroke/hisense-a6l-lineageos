@@ -224,7 +224,9 @@ echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo 2000000 > $G/c/current_max; :
     sleep 0.3; cat $G/c/current_max > $W/icl_at_5v; echo "state=off qc=0 pulses=0" > $H2/hvdcp_status;; esac; fi; sleep 0.05; done ) 2>/dev/null & DP=$!
 # PU_MAX (Q9 safety net, 10fac64): 1000 unless a case sets it. Each 1.2 s step below is ~12 evaluations at PERIOD=0.1
 # (~3 min of device time at PERIOD=15), so the default 4 would restore the pull-up inside every Q4/Q6/Q7 [DCP] step.
-QG() { HVP=$H2 UDCC=$U2 UDC=a800000.usb QC=${QC:-1} PULLUP=${PULLUP:-1} PU_MAX=${PU_MAX:-1000} BAT=$G/b CHG=$G/c PERIOD=0.1 HV_WAIT_N=20 HV_WAIT_STEP=0.1 exec dash $P/rom/a6l-chg-guard.sh; }   # exec: $! = the guard (SIGTERM test)
+# U1 (13 Dec 2026): the guard's wakeup source goes to a fake /sys/power (never the host's own)
+mkdir -p $W/wl; : > $W/wl/wake_lock; : > $W/wl/wake_unlock
+QG() { WL=${WL:-$W/wl} HVP=$H2 UDCC=$U2 UDC=a800000.usb QC=${QC:-1} PULLUP=${PULLUP:-1} PU_MAX=${PU_MAX:-1000} BAT=$G/b CHG=$G/c PERIOD=0.1 HV_WAIT_N=20 HV_WAIT_STEP=0.1 exec dash $P/rom/a6l-chg-guard.sh; }   # exec: $! = the guard (SIGTERM test)
 QG > $W/q.log 2>&1 & GP=$!
 qs() { echo "$1" > $G/b/temp; echo "$2" > $G/b/voltage_now; sleep 1.2; echo "$(cat $H2/hvdcp_enable)/$(cat $G/c/current_max)/$(cat $G/c/status)"; }
 exp "Q normal 25C at 9 V: QC kept, 2.0 A (clamped by the driver to hvdcp_icl_ua)" "$(qs 250 3900000)" 1/2000000/1
@@ -431,6 +433,31 @@ exp "Q12 the next plug-in is detected with USB data off, then connected" "$(sc)/
 n0=$(grep -c 'USB data taken off a second time' $W/q11.log)       # UDC state left "not attached": no host seen since
 pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6
 exp "Q12 no host seen before the unplug (no configuration): one disconnect, no second write" "$(sc)/$(( $(grep -c 'USB data taken off a second time' $W/q11.log) - n0 ))/$(grep -c 'ERROR' $W/q11.log)" disconnect/0/2
+# U1 (13 Dec 2026, t113): a wakeup source while a computer uses the port. The guard of Q11/Q12 is still running, unplugged.
+wl() { cat $W/wl/wake_lock; }; wu() { cat $W/wl/wake_unlock; }; wz() { : > $W/wl/wake_lock; : > $W/wl/wake_unlock; }
+aon() { grep -c "awake: on a computer" $1; }; aoff() { grep -c "awake: system suspend allowed again" $1; }
+DCPP="present=1 done=1 apsd=0x09/0x08 (DCP)"
+wz; a0=$(aon $W/q11.log); b0=$(aoff $W/q11.log)
+echo "not attached" > $UF/state; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2; echo configured > $UF/state; sleep 0.6
+exp "U1 on a computer port: wakeup source held, said once" "$(wl)/$(wu)/$(( $(aon $W/q11.log) - a0 ))" a6l_usb_host//1
+wz; echo suspended > $UF/state; sleep 1.0
+exp "U1 the computer suspends the bus: released" "$(wl)/$(wu)/$(( $(aoff $W/q11.log) - b0 ))/$(grep -c 'the computer suspended the bus' $W/q11.log)" /a6l_usb_host/1/1
+wz; echo configured > $UF/state; sleep 1.0
+exp "U1 the computer is back: held again" "$(wl)/$(wu)/$(( $(aon $W/q11.log) - a0 ))" a6l_usb_host//2
+wz; pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6; echo "not attached" > $UF/state
+exp "U1 unplugged: released" "$(wl)/$(wu)/$(( $(aoff $W/q11.log) - b0 ))" /a6l_usb_host/2
+wz; pt "$DCPP"; echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; sleep 1.6
+exp "U1 wall charger: no wakeup source" "$(wl)/$(wu)/$(( $(aon $W/q11.log) - a0 ))" //2
+pt "$OUTP"; echo 0 > $G/c/online; echo "[Unknown] SDP CDP DCP" > $G/c/usb_type; sleep 1.6
+wz; pt "$SDPP"; echo 1 > $G/c/online; echo "Unknown [SDP] CDP DCP" > $G/c/usb_type; sleep 1.2; echo configured > $UF/state; sleep 0.6
+kill -TERM $GP 2>/dev/null; wait $GP 2>/dev/null
+exp "U1 the guard is stopped while it holds the wakeup source: released" "$(wl)/$(wu)" a6l_usb_host/a6l_usb_host
+exp "U1 no error and no warning from the wakeup source in the Q11/Q12 guard" "$(grep -c 'awake: WARN' $W/q11.log)" 0
+wz; UAWAKE=0 Q10G > $W/u1b.log 2>&1 & GP=$!; sleep 1.2
+exp "U1 switched off (persist.vendor.a6l.usb.awake=0): nothing held; a lock left behind is released at start" "$(wl)/$(wu)/$(grep -c 'awake:' $W/u1b.log)" /a6l_usb_host/0
+kill $GP 2>/dev/null; wait $GP 2>/dev/null
+WL=$W/nowl Q10G > $W/u1c.log 2>&1 & GP=$!; sleep 1.5
+exp "U1 the kernel refuses the wakeup source: said once, the guard keeps running" "$(grep -c 'awake: WARN no wakeup source' $W/u1c.log)/$(grep -c 'ERROR' $W/u1c.log)/$(kill -0 $GP 2>/dev/null && echo alive)" 1/0/alive
 kill $GP 2>/dev/null; wait $GP 2>/dev/null; rm -f $H2/usb_port
 echo 1 > $G/c/online; echo "Unknown SDP CDP [DCP]" > $G/c/usb_type; echo "not attached" > $UF/state; echo connect > $UF/soft_connect
 # without the HVDCP parameters (older qcom_smbx, charger not loaded yet) the guard behaves as before

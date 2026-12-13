@@ -20,7 +20,8 @@ PRODUCT_SYSTEM_EXT_PROPERTIES += \
 
 # --- installable Lineage recovery (non-A/B OTA path: Updater -> RecoverySystem.installPackage -> uncrypt -> BCB -> recovery)
 PRODUCT_COPY_FILES += \
-    device/hisense/a6l/rom/release/recovery/init.recovery.qcom.rc:$(TARGET_COPY_OUT_RECOVERY)/root/init.recovery.qcom.rc
+    device/hisense/a6l/rom/release/recovery/init.recovery.qcom.rc:$(TARGET_COPY_OUT_RECOVERY)/root/init.recovery.qcom.rc \
+    device/hisense/a6l/rom/release/recovery/a6l-recovery-aux.sh:$(TARGET_COPY_OUT_RECOVERY)/root/a6l-recovery-aux.sh
 
 # --- update packages: no check of the kernel against Android's list of qualified kernel branches. With a kernel in the
 # build (BoardConfig-release.mk, for the recovery image) the build records its version and config in the target-files, and

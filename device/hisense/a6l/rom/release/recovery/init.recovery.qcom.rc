@@ -4,9 +4,24 @@ on init
     setprop sys.usb.configfs 1
     setprop sys.usb.controller a800000.usb
     symlink /dev/block/platform/soc@0/c0c4000.mmc /dev/block/bootdevice
+    # rel6 (13 Dec 2026, t114): the rear touch panel (FT5x06 3-0038) moved the menu under the fingers holding the
+    # phone. Off before the menu starts; the modules are loaded by then (first stage). A failed write only logs.
+    write /sys/bus/i2c/drivers/edt_ft5x06/unbind 3-0038
 
 on property:sys.usb.state=*
     write /sys/class/udc/a800000.usb/soft_connect connect
 
 on property:sys.usb.ffs.ready=1
     write /sys/class/udc/a800000.usb/soft_connect connect
+
+# rel6 (13 Dec 2026): front touch bound again if its probe failed, kernel log saved to /cache/recovery at every start
+# (/a6l-recovery-aux.sh). Runs in the domain of the recovery itself; not needed for the menu or an install.
+service a6l_recovery_aux /system/bin/sh /a6l-recovery-aux.sh
+    seclabel u:r:recovery:s0
+    user root
+    group root
+    oneshot
+    disabled
+
+on boot
+    start a6l_recovery_aux

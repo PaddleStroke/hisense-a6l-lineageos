@@ -2830,3 +2830,41 @@ After each meaningful test: update this chart, link the report, and separate "co
   the signature (29064a04) verifies with `prebuilt/ipa-public-key.pem`; that public key is inside both the new and
   the installed `libcamera.so`; a module with one byte changed is refused; the old signature does not fit the new
   module. No root-owned file was left. Nothing installed yet: the module goes into rel6 with the camera branch.
+- **rel6 content decided and written (13 Dec).** rel6 = rel5 + e-ink S1 + USB stay-awake + recovery fixes. The camera
+  work is NOT in rel6 (below). Nothing of this has run on a phone.
+  - **E-ink S1 merged** (`eink-s1-streamed-scanout`, 4432bd4). Review: the streaming logic read line by line (frame
+    hand-over under the job lock, underrun inserts the idle frame and never repeats a drive frame, no user of the frame
+    store after an update); host tests run from an exported copy: 43 pass, the 917 drive frames of the scenario equal
+    the source before S1 frame by frame in six timing configurations. Start-up: `rlimit rtprio 2 2` so the scan-out
+    thread gets SCHED_FIFO 2 while an update is driven; `--vblank-fault 0` from the rc (a missed vblank is logged,
+    not turned into a failed update and a full clear of the panel: it was only logged before S1, 9 of 403 updates);
+    `persist.vendor.eink.stream` / `.vblank_fault` switch both. To measure on the phone: time between updates
+    (0.84 s before, about 0.50 s expected from the timing model only), missed vblanks with the real-time priority.
+  - **Camera branch reviewed, sent back** (`camera-iq-abf-lsc`, independent review agent; finding 1 confirmed by
+    reading). 1: the lens shading compensation divides ALL exposure statistics by the mesh's mean gain (1.59 / 1.65 /
+    1.94), so a clipped pixel reads at most 0.63 of white and the highlight limit and the clip detection can never
+    trigger: bright skies would blow out. 2: the kernel's lens shading switch is read from sysfs with "on" assumed
+    when unreadable. 3: no way to switch the new hardware features off on a release build (module parameters need
+    root). 4: bank guard assumes 15 fps. Also: reloading tables while streaming has never run on hardware; merging
+    the branch changes no image (prebuilts, module and tables are not staged, `check-rom-v2-image.sh` pins the old
+    module). Checked and sound: sources equal base + patches byte for byte, host tests pass (kernel 156, libcamera
+    119, extraction 547), sanitizer runs over frame sizes, tables and driver sequences without fault, locking,
+    control layouts. A fix agent works on the branch (items 1 to 4, in `libcamera.so` so the signed IPA module stays).
+    The camera goes into the image after rel6, in a round of its own.
+  - **USB stay-awake (charge guard U1).** `/sys/power/wake_lock a6l_usb_host` while the cable is in and the finished
+    detection says USB host; released at the unplug, on a charger, or when the computer has suspended the bus at two
+    evaluations in a row; `persist.vendor.a6l.usb.awake=0` switches it off; a lock left by a previous instance is
+    released at start and at SIGTERM. Policy: `wakelock_use(a6l_chg_guard)`. Host tests: 9 new checks in
+    `power/test/sim-power.sh` (206 with the old ones). One old check (Q7, a path without `usb_port` that the new code
+    leaves at its first line) failed once in three runs of the changed tree; the committed tree passed its one run.
+    Timing-based test, cause not looked into.
+  - **Recovery (rel6).** (1) the init file unbinds the rear touch panel (3-0038) before the menu starts; (2)
+    `/a6l-recovery-aux.sh`, started once in the recovery's domain, binds the front touch (1-0038) again up to 10
+    times 2 s apart when its probe failed (the menu takes a late touch device: minui watches /dev/input), and (3)
+    saves the kernel log to `/cache/recovery/a6l_recovery_kmsg` at every start (previous one kept as `.1`), which a
+    bug report from Android collects. Why the front touch probe fails in the recovery is NOT known: (2) is an
+    attempt, (3) is how to find out. Five recovery-only rules on `sysfs_a6l_touch` (init: search + write; recovery:
+    dir read, write, link read). Offline check `rel6-recovery-policy-check.sh`: m4 gives exactly seven rules in the
+    recovery and none in Android, the rel5 recovery policy source compiles with them and refuses a forbidden one,
+    and the platform rules the helper needs (transition from a rootfs file, toybox, syslog_read, kmsg, cache files)
+    are in the compiled result. Host test `rom/release/recovery/tests/sim-recovery-aux.sh`: 10 checks pass.

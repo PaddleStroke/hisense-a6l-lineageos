@@ -17,7 +17,19 @@
 # soft_connect file of the UDC after every bind. In Android that write comes from /vendor/etc/init (vendor_init, which
 # may write sysfs_udc); in the recovery it comes from /init.recovery.qcom.rc, which runs as init, and init has no file
 # rule on sysfs_udc: the write is denied, the pull-up stays off and the host sees nothing at all.
+#
+# Rules 3 to 5, touch (rel6, 13 Dec 2026). /sys/bus/i2c/drivers/edt_ft5x06 is sysfs_a6l_touch (rom/sepolicy/vendor
+# genfs_contexts; in Android a6l_modules writes its bind file). In the recovery the init file unbinds the rear touch
+# panel (init has no write rule on any vendor sysfs type) and /a6l-recovery-aux.sh, which runs as recovery, binds the
+# front one again and looks at the links of the bound devices. The helper needs nothing else that the recovery
+# domain does not have already: it is started from a rootfs file (platform: domain_trans(init, rootfs, recovery)),
+# reads the kernel log (syslog_read), writes /dev/kmsg and files in /cache/recovery.
 recovery_only(`
   allow recovery cache_file:dir { getattr mounton };
   allow init sysfs_udc:file w_file_perms;
+  allow init sysfs_a6l_touch:dir search;
+  allow init sysfs_a6l_touch:file w_file_perms;
+  allow recovery sysfs_a6l_touch:dir r_dir_perms;
+  allow recovery sysfs_a6l_touch:file w_file_perms;
+  allow recovery sysfs_a6l_touch:lnk_file { getattr read };
 ')

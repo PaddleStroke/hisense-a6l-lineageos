@@ -108,6 +108,13 @@
 #     throughout. Two later unplugs the same evening were seen in 1.5 s. When online=0 and present=1 hold over MM_N
 #     evaluations in a row (the guard not suspending the input, no unplug pending), it is said once per episode with
 #     the input voltage (hvdcp_status), and the evaluations come every MM_TICKS ticks until then.
+#  U1 (13 Dec 2026, t113, first night of rel5 on a computer port with stay-awake off): the phone dropped off USB at
+#     every sleep, about once a minute with the e-ink clock (1420 disconnects in 10.6 h): a file copy, adb or
+#     tethering ends when the screen times out. A stock phone holds a wakeup source while a computer uses its port.
+#     Same here: /sys/power/wake_lock a6l_usb_host while the cable is in and the finished detection says USB host
+#     (usb_port SDP/CDP), released at the unplug, on a charger, or when the computer has suspended the bus at two
+#     evaluations in a row (a sleeping computer lets the phone sleep). Screen off and idle states are not touched.
+#     persist.vendor.a6l.usb.awake=0 switches it off. Needs usb_port (qcom_smbx); without it nothing is done.
 BAT=${BAT:-/sys/class/power_supply/qcom-battery}; CHG=${CHG:-/sys/class/power_supply/pm660-charger}
 PERIOD=${PERIOD:-15}; RETRY=${RETRY:-3}; ND_GRACE=${ND_GRACE:-4}      # N1: evaluations (about a minute) a missing gauge keeps the last decision
 # P1: the period is slept in TICKS slices of TICK s (default 1 s; a fractional PERIOD = one slice, as before)
@@ -265,7 +272,33 @@ port_mm() {         # Q13
     else mm=0; mm_n=0; fi
     return 0
 }
-trap 'gb_prev=${gb:-0}; gadget_bound && gb=1 || gb=0; [ "$pu" = disconnect ] && pu_write connect; exit 0' TERM INT
+WL=${WL:-/sys/power}; uaw=0; usus=0
+usb_awake() {       # U1. uaw: 0 = not held, 1 = held, 2 = refused (said once per plug-in)
+    [ -e $HVP/usb_port ] || return 0
+    port; w=0
+    v=${UAWAKE:-$(prop persist.vendor.a6l.usb.awake)}
+    if [ "$v" != 0 ] && [ "$pres" = 1 ] && port_host; then
+        w=1
+        case "$(rd $UDCC/$(udc_name)/state | tr -d ' \n')" in
+            suspended) usus=$((usus + 1)); [ $usus -ge 2 ] && w=0;;
+            *) usus=0;;
+        esac
+    else usus=0; fi
+    if [ $w = 1 ]; then
+        [ $uaw = 0 ] || return 0
+        if wr $WL/wake_lock a6l_usb_host; then uaw=1; log "awake: on a computer's USB port: no system suspend until the cable is pulled or the computer sleeps"
+        else uaw=2; log "awake: WARN no wakeup source ($WL/wake_lock refused): the phone drops off USB when it sleeps"; fi
+    elif [ $uaw != 0 ]; then
+        if [ $uaw = 1 ]; then
+            wr $WL/wake_unlock a6l_usb_host; x=""; [ $usus -ge 2 ] && x=" | the computer suspended the bus"
+            log "awake: system suspend allowed again ($pp$x)"
+        fi
+        uaw=0
+    fi
+    return 0
+}
+wr $WL/wake_unlock a6l_usb_host        # U1: a previous instance may have left its lock behind
+trap 'gb_prev=${gb:-0}; gadget_bound && gb=1 || gb=0; [ "$pu" = disconnect ] && pu_write connect; [ $uaw = 1 ] && wr $WL/wake_unlock a6l_usb_host; exit 0' TERM INT
 # Q10: the cable (usb_port present=) and the gadget binding are part of the key, so both are acted on within a TICK
 src_key() { kp=$(rd $HVP/usb_port); echo "$(rd $CHG/online)|$(rd $CHG/usb_type)|$(hv_state)|${kp%% done=*}|$(gadget_bound && echo bound)"; }
 source_icl() {      # input budget of the detected source; anything unknown is treated as SDP
@@ -352,7 +385,7 @@ while :; do
         [ "$tag" != "$lasttag" ] && [ "${state}${want}${applied}${icl}" != "$lastkey" ] && log "$tag"
         lastkey="${state}${want}${applied}${icl}"; lasttag=$tag
     fi
-    pullup; qc_mon; port_mm
+    pullup; qc_mon; port_mm; usb_awake
     err=""; [ "$applied" != "$want" ] && err=/err
     setprop vendor.a6l.chg.state "$state/$want/${applied:-?}$err" 2>/dev/null
     [ "${ONESHOT:-0}" = 1 ] && exit 0
