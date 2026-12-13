@@ -2894,3 +2894,26 @@ After each meaningful test: update this chart, link the report, and separate "co
     recovery in place. Not checkable offline: the hand-over itself and the install.
   - The laptop did not answer on the network from 22:10 on (ping and ssh, gateway fine): kits and packages are not
     copied yet (`run-rel6-transfer.sh`, `transfer-ota-rel6.sh`).
+- **Camera fix on `camera-iq-abf-lsc` checked and pushed (13 Dec, 9fdd363 kernel m8 + 45d490c libcamera 0125). Not
+  in an image, not run on a phone.**
+  - What changed: (1) the luminance histogram is built from real luminances; the bins from 0.88 x white up and the
+    brightest 1 % stay where they are, the other samples move towards black so the mean is still mean / gain
+    (`a6l_lsc_stats.h`, called from `swstats_cpu.cpp`; log line `A6L_LSCSTATS` every 75 frames). (2) a read-only
+    kernel control "ISP State" replaces the sysfs read; statistics are compensated only when the kernel reports the
+    block on in the running stream. (3) switches read at each camera open: `persist.vendor.a6l.hwisp.lsc`,
+    `.lsc.live`, `.abf.live`, `.abf.stock`, `.awblocus`. (4) the bank guard waits 200 ms and three finished frames.
+    (5) NaN gain guarded. The IPA module is the one signed on 13 Dec, unchanged (e25529d2).
+  - My check (`camfix-verify.sh`, from an export of the branch tip): the 11 Dec libcamera tree + patch 0125 equals
+    the tree the binaries were built from; kernel host tests 216 pass and fail (12) with the frame condition taken
+    out; libcamera host tests pass (dataspace 12, lsc 48, statistics 210, abf 55, white balance 28, extraction 547)
+    and the statistics test fails (83 of 207) when compensating the old way; both checksum files hold;
+    `out/libcamera.so` (c50077b9) is the build folder's library stripped, and the build tool would redo nothing but
+    its version stamp; the signature verifies. Scan of the 3690 added lines: no private data, no table data.
+  - Not verified by anyone: behaviour on the hardware; the exposure control's formulas are copied into the test, not
+    linked; with a large clipped sky the clipped share reads low (0.24 for 0.30), the limit still triggers; the look
+    (exposure cut by up to 0.5 EV in more scenes than before).
+  - **To do before an image carries it (rel7):** stage `/home/a6l/camera-iq-20261213/out/` (libcamera.so, HAL, IPA
+    module + signature) into `camera/libcamera/prebuilt/`, build the kernel module m8 (49428fd7) into the image and
+    update the pin in `tools/check-rom-v2-image.sh`, stage the stock tables outside git, install m8 and the new
+    library together (never the 11 Dec `out-de` library), and make the `persist.vendor.a6l.hwisp.*` switches
+    settable from `adb shell` on a release build (today a vendor-internal property type: refused under Enforcing).
