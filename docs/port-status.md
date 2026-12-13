@@ -2868,3 +2868,29 @@ After each meaningful test: update this chart, link the report, and separate "co
     recovery and none in Android, the rel5 recovery policy source compiles with them and refuses a forbidden one,
     and the platform rules the helper needs (transition from a rootfs file, toybox, syslog_read, kmsg, cache files)
     are in the compiled result. Host test `rom/release/recovery/tests/sim-recovery-aux.sh`: 10 checks pass.
+- **rel6 built, signed, checked, staged in WSL (13 Dec 21:43 to 22:20). Not on the laptop, not on a phone.**
+  - Build 16 min (incremental), sign 6 min, update package 2 min; disk check normal (C: 172 GiB free at signing, WSL
+    disk file unchanged at 890 GiB). Version `24.0-20261213`, build time 1797194687 (rel5: 1796995015, so the Updater
+    sees rel6 as newer). Images: system 9fe3cbb6, vendor c1290364, recovery 6a627914, boot 903db5a0 and dtbo 69251122
+    unchanged. Slot hash the switch must report for the rel6 Lineage recovery: **2de90a44c7396f7c**; diagnostic
+    8ecb8e9e as always.
+  - Before signing (`rel6-built-look.sh`): guard, e-ink rc, e-ink daemon with S1, recovery init file and helper equal
+    the repository; the recovery policy as built has our seven rules and the touch driver folder label; Android's
+    policy lets the guard write `/sys/power/wake_lock` with `block_suspend`. Two checks failed at first and were
+    wrong, not the image: the capability rule is written with `self`, and `allow init sysfs_a6l_touch:dir` is the
+    platform's own rule for every sysfs type (identical in rel5). Android has no file rule on the touch driver for
+    init or recovery.
+  - After signing (`rel6-image-look.sh`, vendor image unpacked and compared with rel5's): PASS. Changed files: guard,
+    `a6l_epdd`, `a6l_eink.rc`, the recovery image and its install script, the two policy files, three build.prop, 17
+    kernel modules by build stamp; nothing added or removed. Vendor policy: 14 new lines, all naming the charge guard
+    (`wakelock_use`), none lost. Recovery ramdisk against rel5's: helper, init file, policy, prop.default, and the
+    touch module by build stamp. Update certificate = rel5's. Switch simulation on the image's own files: 26 checks.
+  - Kits (WSL): `kit-r7c-rel6-20261213` (system + vendor, keeps /data) and `kit-r7c-rel6-revert-20261213` (back to
+    rel5), both verified; tools from main d94a8c0, so with the power-step fix 5d5f7b1.
+  - **Install from Settings, checked offline against rel5** (the release on the spare, whose recovery would do the
+    install): the package writes system, vendor and boot (boot = the pinned image) and nothing else; its device check
+    reads `ro.product.device`, which the recovery derives as `a6l`; `/misc` and `/cache` are in both fstabs;
+    `uncrypt` and its three services are in the system image; /data is ext4, so the package is made readable for the
+    recovery in place. Not checkable offline: the hand-over itself and the install.
+  - The laptop did not answer on the network from 22:10 on (ping and ssh, gateway fine): kits and packages are not
+    copied yet (`run-rel6-transfer.sh`, `transfer-ota-rel6.sh`).
