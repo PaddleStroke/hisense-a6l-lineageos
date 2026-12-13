@@ -21,6 +21,27 @@ $CC -O1 -Wall -Wextra -Wno-misleading-indentation $DRM -o t_white "$S/tests/test
 $CC -O1 -Wall -Wno-misleading-indentation $DRM -o t_flip "$S/tests/test_epdd_flip.c" "$S/tests/fake_tcon.c" -ldrm -ldl && ./t_flip > t_flip.log 2>&1 && grep -q "A6L_EPDD_FLIP_TEST PASS" t_flip.log && ok epdd-flip-late-event || { ko epdd-flip-late-event; grep FAIL t_flip.log; }
 $CC -O1 -Wall -Wextra -Wno-misleading-indentation $DRM -o epdd "$S/src/a6l_epdd.c" -ldrm -ldl && ok build-epdd || ko build-epdd
 $CC -O1 -Wall -Wextra -Wno-misleading-indentation $DRM -o mirror "$S/src/a6l_eink_mirror.c" "$S/src/eink_logic.c" -ldrm && ok build-mirror || ko build-mirror
+# S1 (11 Dec 2026, docs/review-20261211/eink.md 5.1): streamed scan-out, pooled frame store, rail hold. One scenario
+# (22 updates, 917 drive frames) through the real update path in six timing configurations: the drive frames that reach
+# the scan-out must be the ones the source before S1 scanned (tests/stream_golden.txt = its per-update digests: built with
+# -DA6L_EPDD_SRC=<a6l_epdd.c of commit 405cdc7>, "t_stream record serial"), each once and in order; an underrun only adds
+# idle frames. Then the unit cases (underrun rule, faults, rails, error paths, recovery clear, memory, runtime switch).
+python3 "$S/tests/gen_frames.py" epd --epd >/dev/null && $CC -O2 -Wall -Wextra -Wno-misleading-indentation $DRM -o t_stream "$S/tests/test_epdd_stream.c" "$S/tests/fake_tcon.c" -ldrm -ldl -lpthread && ok build-epdd-stream-test || ko build-epdd-stream-test
+tr -d '\r' < "$S/tests/stream_golden.txt" > s1-golden.txt
+for c in serial old stream stream-slowgen stream-free stream-under; do
+    timeout 300 ./t_stream record $c s1-$c epd > s1-$c.log 2>&1 && grep -q "A6L_EPDD_STREAM_RECORD PASS" s1-$c.log && cmp -s s1-$c.digest s1-golden.txt && cmp -s s1-$c.frames s1-serial.frames && ok "epdd-stream-sequence-$c ($(grep -o 'drive_frames=[0-9]* idle_inside=[0-9]*' s1-$c.log))" || { ko epdd-stream-sequence-$c; grep FAIL s1-$c.log; }
+done
+rm -rf s1_trace; timeout 600 ./t_stream unit epd > t_stream_unit.log 2>&1 && grep -q "A6L_EPDD_STREAM_TEST PASS" t_stream_unit.log && ok "epdd-stream-unit ($(grep -c '^ok' t_stream_unit.log) checks; $(grep -o 'before S1 [0-9]* ms, streamed [0-9]* ms' t_stream_unit.log) in the timing model)" || { ko epdd-stream-unit; grep FAIL t_stream_unit.log; }
+# the same scenario with the source before S1 itself, and its --dry frame dump against the new one's, when the repository history is at hand
+if git -C "$S" show 405cdc7:device/hisense/a6l/eink/src/a6l_epdd.c > s1-old-epdd.c 2>/dev/null && [ -s s1-old-epdd.c ]; then
+    $CC -O2 -w $DRM -DA6L_EPDD_SRC="\"$PWD/s1-old-epdd.c\"" -o t_stream_old "$S/tests/test_epdd_stream.c" "$S/tests/fake_tcon.c" -ldrm -ldl -lpthread && $CC -O1 -w $DRM -o epdd_old s1-old-epdd.c -ldrm -ldl || ko build-epdd-before-s1
+    b=0; for c in serial overlap; do timeout 300 ./t_stream_old record $c s1-before-$c epd > s1-before-$c.log 2>&1 && cmp -s s1-before-$c.frames s1-stream.frames && cmp -s s1-before-$c.frames s1-stream-under.frames || b=1; done
+    [ $b = 0 ] && ok "epdd-stream-before-after (source before S1, serial and overlapped: the same $(wc -l < s1-stream.frames) drive frames as streamed, frame by frame)" || ko epdd-stream-before-after
+    head -c $((0x70080)) /dev/zero > s1-wf.bin; printf 'show epd/p0.pgm reading\nshow epd/p8.pgm fastest\n' > s1-dry.cmds
+    d0=$(A6L_FAKE_TCON_CONTENT=1 ./epdd_old --dry - --lib ./libfake_tcon.so --waveform s1-wf.bin --script s1-dry.cmds 2>/dev/null | grep '^A6L_EINK_RLE' | sha256sum)
+    d1=$(A6L_FAKE_TCON_CONTENT=1 ./epdd --dry - --lib ./libfake_tcon.so --waveform s1-wf.bin --script s1-dry.cmds 2>/dev/null | grep '^A6L_EINK_RLE' | sha256sum)
+    [ -n "$d0" ] && [ "$d0" = "$d1" ] && [ "$d0" != "$(printf '' | sha256sum)" ] && ok "epdd-dry-dump-before-after (--dry frame dump bit-identical)" || ko "epdd-dry-dump-before-after"
+else echo "SKIP epdd-stream-before-after (no git history with commit 405cdc7 here; the golden digests above stand in for it)"; fi
 $CC -O2 -Wall -Wextra -o t_integer "$S/tests/test_plane_integer.c" "$S/src/eink_logic.c" && ./t_integer > t_integer.log 2>&1 && ok plane-integer-equivalence || { ko plane-integer-equivalence; cat t_integer.log; }
 $CC -O1 -Wall -Wextra -Wno-misleading-indentation $DRM -o t_appearance "$S/tests/test_mirror_appearance.c" "$S/src/eink_logic.c" -ldrm && ./t_appearance > t_appearance.log 2>&1 && ok mirror-appearance-frame-gate || { ko mirror-appearance-frame-gate; cat t_appearance.log; }
 # eink-round4: only LCD layout changes discard a capture (content flips of other planes / the e-ink lessee plane do not)
