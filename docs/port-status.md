@@ -2953,3 +2953,14 @@ After each meaningful test: update this chart, link the report, and separate "co
     file's size and hash on the phone are not verified.
   - Next: the owner wakes and unlocks the phone (or sets stay-awake); then `ota-push-look.sh` (file hash, phone log
     around 09:29:03 laptop time), a new copy if the file is short, and only then the install from Settings.
+- **rel6 package on the spare, verified; cause of the 09:29 drop read (14 Dec 12:58 to 13:00).**
+  - The owner unlocked the spare and set stay-awake (reads 15); the phone stays on USB.
+  - The first copy left no file in `Download/`. Phone log at the drop (phone clock = laptop clock minus 5 h 03 min 50 s):
+    `Going to sleep due to timeout (… activityTimeoutWM=10000 …)`, `millisSinceLastUserActivity=10001,
+    lastUserActivityEvent=other`, then `Waking up from Asleep (reason=WAKE_REASON_WAKE_KEY)` one second later, in a
+    cycle. So the Shift key did not count as user activity either; only the wake key re-woke the screen after each
+    10 s timeout, and once the key events were delayed during the copy the phone slept and suspended. It is the rel5
+    sleep-on-a-computer-port behaviour, not a new fault.
+  - Second copy (`ota-push-rel6.sh`, no key events): 1 file pushed, 1 735 937 915 bytes in 49 s;
+    `A6L_OTA_PUSH PASS d1f4d45e…`, hash computed on the phone. Slot re-read: `slot=lineage sha256=6ad97b2a…`.
+  - Ready for the install from Settings by the owner (Updater, Local update). After it: `rel6-verify.sh` (read-only).
