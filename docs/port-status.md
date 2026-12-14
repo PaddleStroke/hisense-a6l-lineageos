@@ -2936,3 +2936,20 @@ After each meaningful test: update this chart, link the report, and separate "co
     needs the owner's yes) and `rel6-verify.sh` (read-only check after the install).
   - Next, each on the owner's yes: `recsw lineage` (rel5's Lineage recovery, slot hash to expect 6ad97b2a), the
     package copy, then the install from Settings by the owner with the phone face up on a table.
+- **Update test prepared in part (14 Dec 09:10 to 09:35, owner's yes for the recovery write and the package copy).**
+  - The spare sleeps on the laptop port (stay-awake reads 0) and joins USB for 1 to 3 s at each minute (the e-ink
+    clock's wake), often with `device descriptor read/64, error -71` on the laptop. Two first attempts reached
+    nothing and wrote nothing.
+  - Screen kept on from the laptop without changing a setting: `input keyevent KEYCODE_WAKEUP` alone holds only 10 s
+    (the lock screen's own timeout; the wake key is not user activity once awake); adding `KEYCODE_SHIFT_LEFT` held
+    it 72 s (`mWakefulness=Awake` at +12 s and +24 s).
+  - **Recovery slot = rel5's Lineage recovery** (09:17:56, `prep-ota-switch.sh lineage`): `RESULT mode=lineage ok
+    slot=lineage sha256=6ad97b2a…` written and read back, first try, was diag; 131072 sectors written to the recovery
+    partition since boot (one slot); read-only check at 09:23:55 and 09:27:52 `slot=lineage`, same hash; 0 denials
+    for the switch. The diagnostic recovery is NOT in the slot until `recsw.sh diag` (owner's yes).
+  - **Package copy not confirmed** (`prep-ota-push.sh`): `adb push` sent all 1 735 937 915 bytes in 36 s (45.7 MB/s)
+    to `Download/` but ended with "0 files pushed" because the phone left USB at 09:29:03, the second the transfer
+    ended. Cause not known (the phone's log could not be read: no shell since, the USB windows are too short). The
+    file's size and hash on the phone are not verified.
+  - Next: the owner wakes and unlocks the phone (or sets stay-awake); then `ota-push-look.sh` (file hash, phone log
+    around 09:29:03 laptop time), a new copy if the file is short, and only then the install from Settings.
