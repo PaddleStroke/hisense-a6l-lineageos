@@ -15,8 +15,8 @@
 #     build   tools/rom-v2-pipeline.sh <tag> build (user, OUT_DIR=out-user: m systemimage vendorimage target-files-package
 #             otatools), then checks the unsigned target-files for a non-A/B release. Incremental when OUT_DIR already
 #             holds a build (only what changed is rebuilt); about 6 h into an empty OUT_DIR. Stops if C: runs low.
-#     sign    sign_target_files_apks with the release keys (as build-user.sh) + the Lineage extra recovery key mapped to
-#             releasekey; check_target_files_signatures; release-keys/user; otacerts = release certificate only
+#     sign    sign_target_files_apks with the release keys (as build-user.sh); no extra recovery key;
+#             check_target_files_signatures; release-keys/user; each otacerts.zip = the release certificate, one entry
 #     ota     tools/release/make-ota-from-signed.sh with the boot image 903db5a0 (proven on the spare, 27 Nov - 4 Dec)
 #     images  boot.img, dtbo.img, system.erofs, vendor.erofs, recovery.img + SHA256SUMS (what the kit tools flash)
 #     all     = check prep build sign ota images
@@ -323,7 +323,7 @@ PY
   log "$2 target-files: $msg"
 }
 
-# ---- phase: sign (= build-user.sh sign + Lineage extra recovery key -> releasekey + otacerts check) ---------------------
+# ---- phase: sign (= build-user.sh sign + otacerts check: release certificate, one entry) -------------------------------
 phase_sign() {
   as_user a6l sign; no_build_running; check_disk sign; mkdir -p "$RD"
   local tf; tf=$(cat "$W/unsigned-target-files.path")
@@ -340,9 +340,11 @@ phase_sign() {
     else echo "MISSING release key for APEX $name"; missing=1; fi
   done < <(unzip -p "$tf" META/apexkeys.txt | grep -v 'private_key="PRESIGNED"' | sed -n 's/^name="\([^"]*\)".*/\1/p')
   [ $missing = 0 ] || die "APEX keys missing: Pierre decides (gen-release-keys.sh A6L_KEYS_ADD_MISSING=1 --apex-from <tf>)"
-  # PRODUCT_EXTRA_RECOVERY_KEYS (vendor/lineage) adds the LineageOS key to the recovery otacerts; map it to our releasekey so
-  # the recovery accepts packages signed with the release key only.
-  ARGS+=(-k "vendor/lineage/build/target/product/security/lineage=$K/releasekey")
+  # 14 Dec 2026: the LineageOS extra recovery key is no longer mapped onto the release key here (that put the same file
+  # name twice into the recovery's otacerts.zip and the recovery refused to load its keys). lineage_gsi_a6l.mk empties
+  # PRODUCT_EXTRA_RECOVERY_KEYS for a release; a target-files built before that change is refused here.
+  ! unzip -p "$tf" META/misc_info.txt | grep -E '^extra_recovery_keys=.*[^ ]' ||
+    die "target-files still names an extra recovery key (rebuild with the current lineage_gsi_a6l.mk)"
   # G8: was `unzip -l | grep -q` on BOOT/RAMDISK only. The boot image that ships is checked in the ota and images phases
   # (check_shipped_boot); here the build-made ramdisks, of which the recovery's ships.
   tf_no_debug_ramdisk "$(unzip -Z1 "$tf")" unsigned
@@ -381,9 +383,13 @@ with zipfile.ZipFile(tf) as z:
         print('no RECOVERY/.../otacerts.zip'); ok = False
     for n in names:
         with zipfile.ZipFile(io.BytesIO(z.read(n))) as oz:
-            certs = {der(oz.read(m).decode()) for m in oz.namelist()}
-        good = certs == {rel}
-        print(f'{n}: {len(certs)} certificate(s), {"release only" if good else "NOT release only"}'); ok &= good
+            members = [i.filename for i in oz.infolist()]
+            certs = {der(oz.read(m).decode()) for m in members}
+        # the recovery's zip reader (libziparchive) refuses an archive that holds one name twice; Java's does not
+        single = len(members) == 1 and len(set(members)) == len(members)
+        good = certs == {rel} and single
+        print(f'{n}: {len(members)} entr{"y" if len(members) == 1 else "ies"}, {len(certs)} certificate(s), '
+              f'{"release only, one entry" if good else "NOT one release entry"}'); ok &= good
 sys.exit(0 if ok else 1)
 PY
   check_release_tf "$S" signed

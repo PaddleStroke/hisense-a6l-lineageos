@@ -2964,3 +2964,33 @@ After each meaningful test: update this chart, link the report, and separate "co
   - Second copy (`ota-push-rel6.sh`, no key events): 1 file pushed, 1 735 937 915 bytes in 49 s;
     `A6L_OTA_PUSH PASS d1f4d45e…`, hash computed on the phone. Slot re-read: `slot=lineage sha256=6ad97b2a…`.
   - Ready for the install from Settings by the owner (Updater, Local update). After it: `rel6-verify.sh` (read-only).
+- **First install from Settings (rel5 -> rel6): refused by the recovery, nothing written; cause found and fixed in
+  the build (14 Dec 13:00 to 14:10).**
+  - What worked: the Updater's "Local update" imported the package (1.7 GB in about 2 min) and
+    `RecoverySystem.verifyPackage` accepted it; "Install" ran `uncrypt` to the end (81 s; block map of 15 ranges on
+    `/dev/block/by-name/userdata` in `/cache/recovery/block.map`), the bootloader message was written and the phone
+    restarted into the recovery by itself (laptop: recovery on USB 13:45:37 to 13:45:47). The recovery read the
+    command (`--update_package=@/cache/recovery/block.map`), mounted /cache, mapped the 15 ranges, found no health
+    service (41 retries in 5 s, then "Using fake battery capacity 100") and went on.
+  - What failed (`/cache/recovery/last_log`, read from a bug report: `ota-recovery-log.sh`): `W:Zip: Found duplicate
+    entry home/a6l/.android-certs/releasekey.x509.pem`, `Failed to open /system/etc/security/otacerts.zip: Duplicate
+    entries in archive`, `Failed to load keys`, `error: 21`, `Installation aborted.` The recovery then restarted into
+    Android: still rel5 (1796995015), data intact, boot reason `recovery`, slot still the Lineage recovery (6ad97b2a).
+  - Cause: `tools/release/build-release.sh` mapped the LineageOS extra recovery key (vendor/lineage,
+    `PRODUCT_EXTRA_RECOVERY_KEYS`) onto the release key, so `sign_target_files_apks` wrote the release certificate
+    twice, under the same name, into the recovery's `otacerts.zip`. Android's Java zip reader accepts that; the
+    recovery's (libziparchive) refuses the archive. Present in every release so far (checked in the signed rel5 and
+    rel6 target-files: RECOVERY 2 entries, SYSTEM 1 entry). The sign phase only checked that every entry was the
+    release certificate.
+  - Consequence: no Lineage recovery built so far can install any package, from Settings or by "Apply from ADB". The
+    way back named before the test (sideload of the rel5 package) would not have worked.
+  - Fix: `lineage_gsi_a6l.mk` empties `PRODUCT_EXTRA_RECOVERY_KEYS` for a release; the sign phase no longer maps the
+    key, refuses a target-files that still names an extra recovery key, and its certificate check now wants exactly
+    one entry per `otacerts.zip`. The corrected check run against the signed rel6 files fails as it must
+    (`otacerts-check-test.sh`: "RECOVERY/…/otacerts.zip: 2 entries, 1 certificate(s), NOT one release entry").
+    NOT YET BUILT: whether the makefile assignment really removes the inherited key shows in the next build's
+    `META/misc_info.txt` (`extra_recovery_keys=`), which the sign phase now checks.
+  - Also read: the Updater refuses an install whose build date is older than the running build (`InstallUtils`,
+    DOWNGRADE), so the earlier note "no version or date condition" holds for the import only.
+  - Plan: rel7 = rel6 + this fix, flashed by kit (needs the diagnostic recovery back in the slot, owner's yes), then
+    a later build installed from Settings as the update test.

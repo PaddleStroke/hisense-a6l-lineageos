@@ -66,5 +66,12 @@ ifeq ($(A6L_RELEASE),1)
 PRODUCT_BUILD_RECOVERY_IMAGE := true
 PRODUCT_BUILD_BOOT_IMAGE := true
 TARGET_FORCE_OTA_PACKAGE := true
+# 14 Dec 2026 (first install from Settings, rel5 -> rel6, refused by the recovery): vendor/lineage adds the LineageOS key as
+# an extra recovery key. A release accepts packages signed with its own release key only, so the signing step mapped that
+# extra key onto the release key, and the recovery's otacerts.zip then held the SAME file name twice. The recovery's zip
+# reader refuses duplicate names ("Failed to open /system/etc/security/otacerts.zip: Duplicate entries in archive",
+# "Failed to load keys", error 21), so it could install nothing, from Settings or over adb. No extra key in a release:
+# the assignment drops what was inherited above (inherit-product only leaves a tag in the variable until the end).
+PRODUCT_EXTRA_RECOVERY_KEYS :=
 $(call inherit-product, device/hisense/a6l/rom/release/release.mk)
 endif
