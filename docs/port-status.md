@@ -2999,3 +2999,9 @@ After each meaningful test: update this chart, link the report, and separate "co
   WSL has 255 GiB free inside. The fall on C: is not this project: `Desktop\solidcraft` measures 305.7 GiB (139 GiB
   on 10 Dec), the page file 29.4 GiB (8 GiB before); `Desktop\A6L` is unchanged at 39.9 GiB. Setting the check aside
   is the owner's call for each run. Nothing was built; the tree's product makefile is not yet synced (prep did not run).
+- **rel7 build stopped by the C: floor, nothing built (14 Dec 14:39).** Owner's yes for the disk check on this run;
+  check and prep passed (the tree's `lineage_gsi_a6l.mk` = repository), then the build phase stopped at once: C: at
+  19 GiB free, below the 20 GiB floor. C: went 35.8 -> 19.4 -> 17.7 GiB free between 13:58 and 14:42 (1.6 GiB lost in
+  170 s). Not this project: vhdx unchanged at 890.32 GiB, no build running; 104.8 GiB of files written under
+  `Desktop\solidcraft` and 20.3 GiB under `Desktop\stairwright` in the last three hours. No release work until C: has
+  room again.
