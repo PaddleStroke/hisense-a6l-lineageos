@@ -2917,3 +2917,22 @@ After each meaningful test: update this chart, link the report, and separate "co
     update the pin in `tools/check-rom-v2-image.sh`, stage the stock tables outside git, install m8 and the new
     library together (never the 11 Dec `out-de` library), and make the `persist.vendor.a6l.hwisp.*` switches
     settable from `adb shell` on a release build (today a vendor-internal property type: refused under Enforcing).
+- **rel6 on the laptop; the spare read before the update test (14 Dec 08:30 to 08:38).** Nothing written to the phone.
+  - The laptop answers again (it was off the network from 13 Dec 22:10).
+  - Kits `rom-r7c-rel6-20261213` (keeps data) and `rom-r7c-rel6-revert-20261213` (back to rel5) copied and verified on
+    the laptop (`run-rel6-transfer.sh`: `PERSISTENT_KIT_VERIFIED` twice, `phone_touched: false`).
+  - Update packages copied to the laptop's `ota-packages` folder and verified there (`transfer-ota-rel6.sh`,
+    `A6L_OTA_TRANSFER PASS`): rel6 `d1f4d45e…` (1 735 937 915 bytes, the one to install from Settings), rel5
+    `74ce84f2…` (1 735 947 900 bytes, the way back by "Apply from ADB").
+  - Spare, read-only (`rel5-state-1214.sh`): `24.0-20261211`, user, release-keys, Enforcing; up 61 h since the flash
+    (boot reason `reboot,factory_reset`), no restart; encrypted, file-based; battery 100 %; recovery slot = diag
+    (8ecb8e9e); shared storage 102 GiB free; /cache 222 MiB free; Updater installed; 0 fatal exceptions. Stay-awake
+    reads 0 (it read 15 on 12 Dec; not changed by this work). The clock is still five hours behind.
+  - Offline facts added (`ota-facts5.sh`, `ota-facts6.sh`): the Updater keeps the package in `/data/lineageos_updates`
+    (`encryption=Require`); /data has file encryption only, no metadata encryption, so `uncrypt` can rewrite the
+    package in place for the recovery; `misc` and `cache` carry the platform's block device labels; the local import
+    copies the file, runs `RecoverySystem.verifyPackage` and marks it VERIFIED, with no version or date condition.
+  - Written, not run: `ota-push-rel6.sh` (copy the rel6 package to the phone's Download folder and verify it there;
+    needs the owner's yes) and `rel6-verify.sh` (read-only check after the install).
+  - Next, each on the owner's yes: `recsw lineage` (rel5's Lineage recovery, slot hash to expect 6ad97b2a), the
+    package copy, then the install from Settings by the owner with the phone face up on a table.
