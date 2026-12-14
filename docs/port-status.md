@@ -3005,3 +3005,24 @@ After each meaningful test: update this chart, link the report, and separate "co
   170 s). Not this project: vhdx unchanged at 890.32 GiB, no build running; 104.8 GiB of files written under
   `Desktop\solidcraft` and 20.3 GiB under `Desktop\stairwright` in the last three hours. No release work until C: has
   room again.
+- **rel7 built, signed, checked and staged; not on a phone (14 Dec 18:10 to 18:35).** C: back at 257 GiB free (owner
+  freed space), so everything ran under the normal disk check; the vhdx stayed at 890.32 GiB.
+  - Build 8 min. The unsigned target-files' `META/misc_info.txt` has no `extra_recovery_keys` line: the
+    `PRODUCT_EXTRA_RECOVERY_KEYS :=` in the release block of `lineage_gsi_a6l.mk` does remove the inherited key.
+  - Sign + update package + images 9 min. The release script's own check: recovery `otacerts.zip` 1 entry, 1
+    certificate, release only; system the same.
+  - Images: system 08379eb5, vendor 2a9f72de, recovery c35fa9c4, boot 903db5a0 and dtbo 69251122 unchanged. Slot hash
+    the switch must report for the rel7 Lineage recovery: 03aae47d672cd485...c58900. Update package
+    `lineage-24.0-20261214-UNOFFICIAL-gsi_a6l-signed.zip` d6bd67a658c31b22, build timestamp 1797268306.
+  - Independent check (`rel7-image-look.sh`): PASS. Recovery `otacerts.zip` has one entry with no repeated name, and
+    the same test sees two in rel6; that entry is the package's certificate. Recovery ramdisk against rel6 differs in
+    `otacerts.zip`, `prop.default` and the build stamp of one module only; recovery policy rules that differ: 0. Vendor
+    against rel6: the recovery image, its install script, build props and the 17 stamped kernel modules. Switch
+    simulation on the image's files: 26 checks pass.
+  - Kits `rel7` (system + vendor over rel5, keep-data) and `rel7-revert` (back to rel5) staged in WSL and verified on
+    the laptop; they carry main's tool with the power-step fix. The rel7 update package is on the laptop, verified.
+    `flash-rel7.sh` written on the laptop from the rel4 keep-data script: it first wants the diagnostic recovery in the
+    slot (switch check), keeps the 4 KiB bootloader-message repair, no wipe option. Not run.
+  - Spare unchanged: rel5, encrypted, slot = rel5's Lineage recovery (6ad97b2a), battery 100 %, stay-awake 15 (owner's).
+  - Next, each on the owner's yes: switch writes the diagnostic recovery back; flash the rel7 kit; switch writes rel7's
+    Lineage recovery; then a later build (rel8) installed from Settings is the real update test.
