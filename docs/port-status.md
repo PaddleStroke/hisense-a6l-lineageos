@@ -2994,3 +2994,8 @@ After each meaningful test: update this chart, link the report, and separate "co
     DOWNGRADE), so the earlier note "no version or date condition" holds for the import only.
   - Plan: rel7 = rel6 + this fix, flashed by kit (needs the diagnostic recovery back in the slot, owner's yes), then
     a later build installed from Settings as the update test.
+- **rel7 build not started: disk check refused (14 Dec 13:58).** C: has 35.8 GiB free (172 GiB on 13 Dec evening); the
+  check wants room for 30 GiB of vhdx growth. The vhdx is unchanged at 890.3 GiB (no growth in six release builds),
+  WSL has 255 GiB free inside. The fall on C: is not this project: `Desktop\solidcraft` measures 305.7 GiB (139 GiB
+  on 10 Dec), the page file 29.4 GiB (8 GiB before); `Desktop\A6L` is unchanged at 39.9 GiB. Setting the check aside
+  is the owner's call for each run. Nothing was built; the tree's product makefile is not yet synced (prep did not run).
