@@ -3026,3 +3026,36 @@ After each meaningful test: update this chart, link the report, and separate "co
   - Spare unchanged: rel5, encrypted, slot = rel5's Lineage recovery (6ad97b2a), battery 100 %, stay-awake 15 (owner's).
   - Next, each on the owner's yes: switch writes the diagnostic recovery back; flash the rel7 kit; switch writes rel7's
     Lineage recovery; then a later build (rel8) installed from Settings is the real update test.
+- **rel7 flashed on the spare, data kept (t115, 14 Dec 22:18 to 22:31, laptop time); runs; the USB stay-awake (U1) does not work yet.**
+  - Owner's yes for both steps ("Yes, flash rel7").
+  - Switch `diag`: diagnostic recovery written and read back on the first try (slot 8ecb8e9e, was lineage); second read-only
+    check agrees; 131072 sectors written to the recovery partition; no denial for the switch's domain.
+  - `start-flash-rel7.sh`: kits intact, kit role system+vendor keep-data, battery 100 %; rel5 logs saved
+    (`t115-kmsg-rel5-before-rel7.txt`, `t115-logcat-rel5-before-rel7.txt`, laptop). Flash started 22:22:57.
+  - In the diagnostic recovery: the 4 KiB bootloader message read `boot-recovery` (8698abf4, left by the Lineage recovery
+    visit) and was rewritten to the block the kit tool accepts (8ac9baa0), as planned.
+  - Kit tool: predecessor verified (rel5), boot and dtbo skipped as unchanged, system and vendor written and read back
+    (vendor 2a9f72de), invariants unchanged, **`worker_exit 0`: the power-step fix 5d5f7b1 has now run on a phone**.
+    `STAGE FLASH_OK`, restart 22:30:34, on USB as adb 15 s later.
+  - Verified read-only on rel7 (`rel7-verify.sh`): build `24.0-20261214` release-keys, utc 1797268306, Enforcing, boot
+    completed at 61 s, boot reason `reboot,ota`; /data encrypted (file-based); Download still holds the rel6 package
+    (data kept); battery 99 %, charging on USB; slot = diag; no fatal exception, no tombstone, system server started once;
+    stay-awake 15 and USB debugging kept. E-ink panel bring-up line OK (attempt 1), rails on/off.
+  - **U1 fails on its first run on a phone.** Guard line at 90.97 s: `awake: WARN no wakeup source (/sys/power/wake_lock
+    refused): the phone drops off USB when it sleeps`. Cause read from the phone: `avc: denied { dac_override }` for
+    `a6l_chg_guard` (2 at that moment). The node is radio:wakelock 0660 (platform init.rc); the guard's service is
+    `user root`, `group root system`, with no dac_override. `CONFIG_PM_WAKELOCKS=y` in the running kernel and
+    `wakelock_use(a6l_chg_guard)` is in the policy, so only the group was missing. a6l_epdd and a6l_einklock, whose wake
+    locks work, are in group wakelock.
+  - Fix for the next image (rel8), NOT YET BUILT: `group root system wakelock` in `power/rom/init.a6l-power.rc`, plus a
+    static test for it. Until then rel7 behaves as rel5 on a computer port: it drops off USB when it sleeps unless
+    stay-awake is on (it is, owner's setting).
+  - Not checked on rel7: the guard's other lines on a real unplug/replug, e-ink S1 timing during an update (the daemon's
+    properties are not readable by adb on a release build), the recovery fixes (they only show in the Lineage recovery,
+    which is not in the slot).
+  - Other denials seen in the first 100 s (not new with rel7 as far as compared: tmpfs writes of a6l_radio_ctl 14,
+    a6l_modules 10 = the kmsg_debug node; hal_wifi_default -> a wifi debug property 3).
+  - `test-rom-static.sh` reports 16 failures on main before and after this change (same list): stale expectations
+    (B10, B13, B14, recovery policy rule counts and others), to be brought up to date; none is from this change.
+  - Next, each on the owner's yes: switch `lineage` with rel7's recovery (slot hash to expect 03aae47d); build rel8
+    (rel7 + guard group fix + camera round) and install it from Settings.

@@ -229,7 +229,9 @@ exp "usb-port: the parameters are covered by the guard's SELinux label" "$(grep 
 # t89 (4 Dec 2026): the guard's pull-up writes were refused (dac_override): soft_connect is system:system 0220, so the
 # guard's service must be in group system, and a refused write must be logged
 exp "usb-port: soft_connect belongs to group system, group-writable" "$(grep -c -E '^    (chown system system|chmod 0220) /sys/class/udc/a800000.usb/soft_connect$' $D/init/init.a6l.usb.rc)" 2
-exp "usb-port: the guard's service is in group system" "$(grep -A8 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    group root system')/$(grep -A8 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    user root')" 1/1
+exp "usb-port: the guard's service is in group system" "$(grep -A12 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    group root system wakelock')/$(grep -A12 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -x '    user root')" 1/1
+# t115 (U1 on a phone, rel7): the wake lock node is radio:wakelock 0660; the guard needs the group and the policy macro
+exp "usb-awake: the guard's service is in group wakelock and its domain may use wake locks" "$(grep -A12 '^service a6l_chg_guard ' $D/../power/rom/init.a6l-power.rc | grep -c -E '^    group .*\bwakelock\b')/$(grep -c -x 'wakelock_use(a6l_chg_guard)' $D/sepolicy/vendor/a6l_chg_guard.te)" 1/1
 # t90: the gadget's owner binds again right after the disconnect; the guard writes it a second time
 exp "usb-port: the guard takes USB data off a second time after the owner's rebind" "$(grep -c 'log "usb: USB data taken off a second time' $D/../power/rom/a6l-chg-guard.sh)/$(grep -c 'REBIND_WAIT=${REBIND_WAIT:-$TICK}' $D/../power/rom/a6l-chg-guard.sh)" 1/1
 exp "usb-port: a refused pull-up write is logged" "$(grep -c 'log "ERROR: usb: write soft_connect $1 refused' $D/../power/rom/a6l-chg-guard.sh)" 1
