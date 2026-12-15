@@ -3106,3 +3106,28 @@ After each meaningful test: update this chart, link the report, and separate "co
   14 Dec removed from Download; the rel8 package copied in 49 s and verified on the phone (02febe9a1bff7b03,
   1736434114 bytes). Nothing installed, nothing restarted. Spare: rel7, battery 100 %, stay-awake 15, slot = rel7's
   Lineage recovery (03aae47d, read-only check). Next: the owner installs it from Settings, then `rel8-verify.sh`.
+- **E-ink proposal 2 (review 5.2) written by an agent on branch `eink-p2-capture` (d1c9d00, pushed, 3 commits on
+  174190c); NOT on main, not built, not run on a phone (15 Dec).**
+  - Step A (complete): NEON luma/compose and area resize in `eink_logic.c`, the scalar code kept as reference and
+    fallback, switch `--neon` / `debug.a6l.eink.neon`. One scalar defect found and fixed on the way: `area_axis_build()`
+    read past a 16-entry weight array for reductions above 14 (the phone's factors 1.5 and 1.625 were never affected).
+  - Step B (written, default unchanged): a 720x1440 fence-completed picture from system_server over a socket
+    (`frameworks/base` patch 0011, class `A6lEinkCapture`), mirror options `--capture drm|fenced|compare`
+    (`debug.a6l.eink.capture`), default `drm` = today's path. `compare` drives the panel the old way and only measures
+    the new picture against it. Two transports: hardware buffer (needs a small JNI library and binder access to the
+    allocator HAL) or a copy through shared memory.
+  - My check: branch tip pushed; only e-ink files and the new patch are touched, no scan-out or drive file; a trial
+    merge into main (66c901a) has no conflict; scan of the 2136 added lines: nothing private. Host tests from a clean
+    export of the tip: 46 pass, 0 fail, 1 skip (as on main). The NEON code ran only under qemu-aarch64 (11767 checks,
+    same digest as the scalar run). I did not re-run the agent's one-off checks (patch 0011 applies after 0001-0010,
+    the Java classes compile against the tree's framework, the user policy links with the new rules).
+  - Not executed anywhere: NEON on the phone, the system_server side, the virtual display, the fence, the
+    hardware-buffer transport, the policy on a device, a soong build.
+  - Findings against the review: the compositor's buffers are write-combined here too (minigbm msm backend), so the read
+    is not a cached one: estimate 30-80 ms per capture, not 20-40 ms (unmeasured). Compositor scaling is bilinear, so
+    thin strokes may alias: to be looked at in `compare` mode before any switch. The socket is the first core-to-vendor
+    socket in the tree and needs the `socket_between_core_and_vendor_violators` attribute. Windows marked secure are
+    blank on the new picture by default and visible on today's path: owner's decision.
+  - Left undone: an event wake (the mirror still paces itself), landscape pictures, a Settings switch.
+  - Plan: not in rel8. After the rel8 update test, merge for rel9 with the default unchanged and run the on-phone
+    comparison (agent's steps: boot line, NEON on/off timings, compare mode on still screens, denials, fenced mode).
