@@ -35,6 +35,9 @@ cc_binary {
         "src/a6l_eink_mirror.c",
         "src/eink_logic.c",
     ],
+    // 5.2 step B: the fenced capture imports and reads the compositor's buffer (AHardwareBuffer, LLNDK)
+    cflags: ["-DA6L_FCAP_AHB"],
+    shared_libs: ["libnativewindow"],
 }
 
 // Stock vendor library (pure computation: the software TCON). Copied from firmware/extracted/vendor/lib64 by

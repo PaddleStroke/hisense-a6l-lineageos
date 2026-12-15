@@ -672,3 +672,77 @@ int plane_copy_policy(uint8_t *dst, size_t n, size_t chunk, int retries, int max
         return PCOPY_TORN;
     }
 }
+
+/* ---------------- 12. fenced capture: protocol, selection, comparison (5.2 step B; see eink_logic.h) ---------------- */
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t get64(const uint8_t *p) { return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32; }
+void fcap_encode(uint8_t out[FCAP_MSG_SIZE], const struct fcap_msg *m) {
+    put32(out, FCAP_MAGIC); put16(out + 4, FCAP_VERSION); put16(out + 6, m->type); put32(out + 8, m->seq); put32(out + 12, m->flags);
+    put32(out + 16, m->width); put32(out + 20, m->height); put32(out + 24, m->stride); put32(out + 28, m->format);
+    put32(out + 32, m->rotation); put32(out + 36, m->size);
+    put64(out + 40, m->t_queue_ns); put64(out + 48, m->t_fence_ns); put64(out + 56, m->t_send_ns);
+}
+int fcap_decode(struct fcap_msg *m, const uint8_t in[FCAP_MSG_SIZE]) {
+    memset(m, 0, sizeof *m);
+    if (get32(in) != FCAP_MAGIC) return -1;
+    if (get16(in + 4) != FCAP_VERSION) return -2;
+    m->type = get16(in + 6); if (m->type < FCAP_HELLO || m->type > FCAP_ERROR) return -3;
+    m->seq = get32(in + 8); m->flags = get32(in + 12); m->width = get32(in + 16); m->height = get32(in + 20);
+    m->stride = get32(in + 24); m->format = get32(in + 28); m->rotation = get32(in + 32); m->size = get32(in + 36);
+    m->t_queue_ns = get64(in + 40); m->t_fence_ns = get64(in + 48); m->t_send_ns = get64(in + 56);
+    return 0;
+}
+int fcap_frame_check(const struct fcap_msg *m, uint32_t want_w, uint32_t want_h, int copy) {
+    if (m->type != FCAP_FRAME) return 1;
+    if (!m->seq) return 2;
+    if (m->width != want_w || m->height != want_h) return 3;
+    if (m->format != FCAP_FMT_RGBA8888 && m->format != FCAP_FMT_BGRA8888) return 4;
+    if (m->rotation > 3) return 5;
+    if (!copy != !(m->flags & FCAP_F_COPY)) return 6;
+    if (copy) {	/* widths are bounded first, so none of the products below can wrap */
+        if (want_w == 0 || want_h == 0 || want_w > 8192 || want_h > 8192) return 3;
+        if (m->stride < want_w * 4 || m->stride > want_w * 4 + 4096) return 7;
+        if ((uint64_t)m->size < (uint64_t)m->stride * (want_h - 1) + (uint64_t)want_w * 4 || m->size > (64u << 20)) return 8;
+    }
+    return 0;
+}
+const char *fcap_frame_reason(int code) {
+    static const char *const r[] = {"ok", "not a frame", "no sequence number", "not the size asked for", "unknown pixel format",
+                                    "bad rotation", "not the transport asked for", "bad row stride", "buffer too small or too large"};
+    return code >= 0 && code < (int)(sizeof r / sizeof r[0]) ? r[code] : "unknown";
+}
+enum fcap_mode fcap_mode_parse(const char *s) {
+    if (s && !strcmp(s, "fenced")) return FCAP_MODE_FENCED;
+    if (s && !strcmp(s, "compare")) return FCAP_MODE_COMPARE;
+    return FCAP_MODE_DRM;
+}
+const char *fcap_mode_name(enum fcap_mode m) { return m == FCAP_MODE_FENCED ? "fenced" : m == FCAP_MODE_COMPARE ? "compare" : "drm"; }
+struct fcap_plan fcap_select(enum fcap_mode mode, int fit_stretch, int landscape_source, int may_try) {
+    struct fcap_plan p = {0, 0, NULL};
+    if (mode == FCAP_MODE_DRM) return p;	/* why stays NULL: nothing to explain, it was not asked for */
+    if (!fit_stretch) { p.why = "only --fit stretch is rendered by the system side"; return p; }
+    if (landscape_source) { p.why = "a landscape source is not offered"; return p; }
+    if (!may_try) { p.why = "the fenced source failed, waiting before the next try"; return p; }
+    p.fetch = 1; p.drive_fenced = mode == FCAP_MODE_FENCED;
+    return p;
+}
+void fcap_health_fail(struct fcap_health *h, double now) {
+    double wait = h->fails >= 5 ? 30 : (double)(1u << h->fails);	/* 1, 2, 4, 8, 16, 30, 30 ... s */
+    if (h->fails < 1000) h->fails++;
+    h->retry_at = now + wait;
+}
+void fcap_health_ok(struct fcap_health *h) { h->fails = 0; h->retry_at = 0; h->frames++; }
+int fcap_health_may_try(const struct fcap_health *h, double now) { return !h->fails || now >= h->retry_at; }
+void img_diff_compute(struct img_diff *d, const uint8_t *a, const uint8_t *b, size_t n) {
+    memset(d, 0, sizeof *d); d->n = (uint32_t)n;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x = a[i] > b[i] ? (uint32_t)(a[i] - b[i]) : (uint32_t)(b[i] - a[i]);
+        if (!x) continue;
+        d->differ++; d->sum_abs += x; if (x > 8) d->over8++; if (x > 32) d->over32++; if (x > d->max_abs) d->max_abs = x;
+        if ((a[i] >= 128) != (b[i] >= 128)) d->bw_flips++;
+    }
+}

@@ -299,3 +299,67 @@ int eink_simd_enabled(void);
 void luma_convert(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, int w, int h, int bgr,
                   const uint8_t *lut);
 void lut_apply(uint8_t *dst, const uint8_t *src, size_t n, const uint8_t lut[256]);	/* dst[i] = lut[src[i]]; dst may be src */
+
+/* ---------------- 12. fenced capture: protocol with the system side (review 11 Dec 2026, 5.2 step B) ---------------- */
+/* The mirror (vendor) is the client of a unix stream socket that system_server listens on (abstract name
+ * FCAP_SOCKET_NAME; frameworks/base patch 0011, class A6lEinkCapture). While a client is connected the system side keeps
+ * a rear-sized virtual display on the front screen's layer stack; the compositor renders every changed front frame
+ * into it and each buffer comes with a completion fence. The mirror asks for the newest COMPLETED frame when it wants
+ * to capture: it never reads memory the compositor is still writing or the panel is scanning.
+ *
+ * Every message is FCAP_MSG_SIZE bytes, little-endian, same layout in both directions:
+ *    0 u32 magic 'A','6','F','C'    4 u16 version    6 u16 type     8 u32 seq      12 u32 flags
+ *   16 u32 width                   20 u32 height    24 u32 stride (bytes per row)  28 u32 format
+ *   32 u32 rotation (0..3)         36 u32 size (bytes)
+ *   40 u64 t_queue_ns   48 u64 t_fence_ns   56 u64 t_send_ns      (CLOCK_MONOTONIC of the system side)
+ * The exchange is strictly in step, the client speaks first, one request outstanding at most:
+ *   HELLO (width, height wanted; flags FCAP_F_SECURE, FCAP_F_COPY)  ->  READY (width, height, format, flags granted)
+ *   WANT (seq = last frame the client has, 0 = none)  ->  SAME (seq)            nothing newer is complete
+ *                                                     or  FRAME (...) + buffer   the newest completed frame
+ *   DONE (seq)                                        the client has finished reading; the buffer may be reused
+ *   ERROR (flags = enum fcap_err) from either side, then the sender closes.
+ * FRAME buffer: without FCAP_F_COPY the hardware buffer itself follows the header as one message
+ * (AHardwareBuffer_sendHandleToUnixSocket); stride and size are 0 and come from the buffer. With FCAP_F_COPY the
+ * header carries one file descriptor (SCM_RIGHTS) of shared memory holding size bytes, rows stride apart (the system
+ * side copied the pixels; also what the host tests use). The system side keeps the frame until DONE. */
+#define FCAP_SOCKET_NAME "a6l_eink_fcap"
+#define FCAP_MAGIC 0x43463641u
+#define FCAP_VERSION 1
+#define FCAP_MSG_SIZE 64
+enum fcap_type { FCAP_HELLO = 1, FCAP_READY = 2, FCAP_WANT = 3, FCAP_SAME = 4, FCAP_FRAME = 5, FCAP_DONE = 6, FCAP_ERROR = 7 };
+enum { FCAP_F_SECURE = 1,	/* HELLO: secure windows shown (as the scan-out path shows them), not blanked */
+       FCAP_F_COPY = 2 };	/* HELLO / READY / FRAME: pixels in shared memory, not the hardware buffer */
+enum { FCAP_FMT_RGBA8888 = 1, FCAP_FMT_BGRA8888 = 2 };	/* byte order in memory */
+enum fcap_err { FCAP_E_PROTOCOL = 1, FCAP_E_SIZE = 2, FCAP_E_DISPLAY = 3, FCAP_E_BUFFER = 4, FCAP_E_BUSY = 5 };
+struct fcap_msg {
+    uint16_t type; uint32_t seq, flags, width, height, stride, format, rotation, size;
+    uint64_t t_queue_ns, t_fence_ns, t_send_ns;
+};
+void fcap_encode(uint8_t out[FCAP_MSG_SIZE], const struct fcap_msg *m);
+/* 0 = decoded; -1 bad magic, -2 unknown version, -3 unknown type */
+int fcap_decode(struct fcap_msg *m, const uint8_t in[FCAP_MSG_SIZE]);
+/* A FRAME header the client will read pixels for: 0 = usable, else a reason (fcap_frame_reason()). copy = the
+ * FCAP_F_COPY transport was asked for; then stride and size must describe a buffer that holds w x h pixels. */
+int fcap_frame_check(const struct fcap_msg *m, uint32_t want_w, uint32_t want_h, int copy);
+const char *fcap_frame_reason(int code);
+
+/* which capture feeds the panel. drm: the existing scan-out read (default until the two have been compared on a
+ * phone). fenced: the path above, with the existing one as the fallback whenever it is not usable. compare: the
+ * existing path drives the panel, the fenced frame is fetched as well and only measured against it. */
+enum fcap_mode { FCAP_MODE_DRM = 0, FCAP_MODE_FENCED = 1, FCAP_MODE_COMPARE = 2 };
+enum fcap_mode fcap_mode_parse(const char *s);	/* "fenced", "compare"; anything else (unset, unknown) = drm */
+const char *fcap_mode_name(enum fcap_mode m);
+struct fcap_plan { int fetch, drive_fenced; const char *why; };	/* fetch: ask the system side; why: set when not fetched */
+/* fit_stretch: the system side renders the whole front screen onto the whole panel, which is only --fit stretch;
+ * landscape_source: a source wider than high needs the 1440x720 picture, not offered; may_try: fcap_health below */
+struct fcap_plan fcap_select(enum fcap_mode mode, int fit_stretch, int landscape_source, int may_try);
+/* The fenced source failed (not connected, timeout, bad frame): the existing capture is used and the connection is
+ * tried again after 1, 2, 4 ... 30 s. A good frame resets it. */
+struct fcap_health { unsigned fails, fallbacks, frames; double retry_at; };
+void fcap_health_fail(struct fcap_health *h, double now);
+void fcap_health_ok(struct fcap_health *h);
+int fcap_health_may_try(const struct fcap_health *h, double now);
+
+/* two pictures of the same size (compare mode): how far apart */
+struct img_diff { uint32_t n, differ, over8, over32, max_abs, bw_flips; uint64_t sum_abs; };	/* bw_flips: opposite sides of 128 */
+void img_diff_compute(struct img_diff *d, const uint8_t *a, const uint8_t *b, size_t n);

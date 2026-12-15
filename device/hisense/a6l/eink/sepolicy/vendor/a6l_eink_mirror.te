@@ -47,3 +47,23 @@ allow a6l_eink_mirror kmsg_debug_device:chr_file w_file_perms;
 # with the type the mirror already reads (sys.a6l.eink.touch_guard_ms -> a6l_eink_animation_prop, exact uint) in
 # eink/switcher/sepolicy/system_ext/private/property_contexts at the next system build.
 dontaudit a6l_eink_mirror system_prop:file { getattr open read map };
+
+# Fenced capture (review 11 Dec 2026, docs/review-20261211/eink.md 5.2 step B; NOT YET RUN ON A PHONE). Used only when
+# debug.a6l.eink.capture = fenced or compare; the default capture needs none of the rules below.
+# 1. The socket. The mirror connects to the abstract socket @a6l_eink_fcap that system_server listens on
+# (frameworks/base patch 0011, A6lEinkCapture) and is handed the compositor's rear-sized buffer. A socket between a
+# vendor domain and system_server is what full Treble forbids (system/sepolicy/private/domain.te, full_treble_only
+# neverallows): the attribute is the declared exception for this one domain. Properties cannot carry a buffer, and a
+# HAL would have system_server call into a vendor service for every front frame.
+typeattribute a6l_eink_mirror socket_between_core_and_vendor_violators;
+allow a6l_eink_mirror system_server:unix_stream_socket connectto;
+# 2. The descriptors that arrive on it. Hardware-buffer transport: the buffer's dma-buf was created by the allocator HAL
+# (fd use on that domain is already allowed above). Copy transport (debug.a6l.eink.fcap_copy = 1): system_server's own
+# shared memory, mapped read-only.
+allow a6l_eink_mirror system_server:fd use;
+allow a6l_eink_mirror system_server_tmpfs:file { getattr map read };
+# 3. Hardware-buffer transport only: importing the buffer (AHardwareBuffer_recvHandleFromUnixSocket -> libui) asks the
+# allocator HAL over binder which mapper library to load, then maps the buffer through that library (gpu_device,
+# allowed above). The copy transport needs neither line.
+binder_use(a6l_eink_mirror)
+hal_client_domain(a6l_eink_mirror, hal_graphics_allocator)

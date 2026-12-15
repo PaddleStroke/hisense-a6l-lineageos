@@ -57,6 +57,12 @@
  *        [--neon 0|1] (review 11 Dec 2026, 5.2 step A; default 1: luma/compose, area resize and tone table use the
  *        arm64 NEON kernels of eink_logic.c section 10, whose output is the scalar code's byte for byte; 0 = the scalar
  *        code. rc: persist.vendor.eink.neon, read when the service starts)
+ *        [--capture drm|fenced|compare] [--fcap-socket NAME] [--fcap-copy 0|1] [--fcap-secure 0|1] (review 11 Dec 2026,
+ *        5.2 step B; default drm = the scan-out read above. fenced: the picture comes from the system side as a
+ *        rear-sized, completed compositor buffer (eink_logic.h section 12), only with --fit stretch, and the scan-out
+ *        read stays the fallback. compare: the scan-out read drives the panel and each fenced frame is measured against
+ *        it in the log. Without these options the live properties debug.a6l.eink.capture / .fcap_copy / .fcap_secure
+ *        decide (adb shell setprop, also on a user build; gone at restart). NAME: '@name' = abstract socket)
  *   live properties (dualux, 25 Sep): persist.sys.a6l.eink.refresh (auto|quality|partial|fast|fastest, overrides .reading),
  *        persist.sys.a6l.eink.clear_every, vendor.eink.clear_req (any change = ghost refresh; written by a6l_dualux),
  *        persist.sys.a6l.eink.contrast (0..100, black/white point stretch before the e-ink quantisation),
@@ -77,6 +83,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -605,8 +612,22 @@ static int capture_drm(void) {
         LOG("capture stages: planes=%d culled=%d sync=%.0f ms copy=%.0f ms compose=%.0f ms benign_flips=%d", n, first, sync_ms, copy_ms, compose_ms, cap_benign);
     return 0;
 }
+/* 5.2 step B: the part of capture_drm() that reads no pixel: is the front screen on, which buffers are on it */
+static int front_probe(void) {
+    if (drm_fd < 0 && !drm_allowed()) return CAP_FRONT_OFF;
+    if (drm_fd < 0 && drm_open_once()) { LOG("WARN no KMS card with an LCD connector"); return -1; }
+    uint32_t crtc = 0; int lw = 0, lh = 0;
+    if (!lcd_crtc(&crtc, &lw, &lh)) return CAP_FRONT_OFF;
+    struct a6l_plane_snapshot s; int sr = a6l_plane_snapshot_read(drm_fd, crtc, &s);
+    if (sr > 0) return CAP_FRONT_OFF;
+    if (sr < 0) { LOG("WARN capture tuple required query failed: %s", strerror(errno)); return -1; }
+    scan_sig = scan_signature(&s, crtc); lw = (int)s.width; lh = (int)s.height;
+    if (lw != front_w || lh != front_h) { LOG("front display %dx%d", lw, lh); front_w = lw; front_h = lh; }
+    return 0;
+}
 #else
 static int capture_drm(void) { LOG("FAIL built without DRM"); return -1; }
+static int front_probe(void) { return 0; }
 static int scanout_changed(void) { return 1; }	/* eink-round9: no probe without DRM */
 #endif
 
@@ -669,6 +690,200 @@ static void resample(void) {
      * faster: the 6 Oct logs show resize=100-104 ms per capture, paid twice between a finger lift and the settled update */
     if (area_resize(&resizer, gray, gw, gh, out, out_w, out_h, ox, oy, dw, dh, lut)) { static int w; if (!w++) LOG("WARN resize: out of memory"); }
 }
+/* ---------------- fenced capture client (review 11 Dec 2026, docs/review-20261211/eink.md 5.2 step B) ---------------- */
+/* The protocol and what the system side does are described in eink_logic.h section 12. This side: connect while a
+ * fenced frame is wanted, ask for the newest completed frame at each capture, copy its rows out of the buffer (the
+ * read), give the buffer back, turn the copy into the 720x1440 grey picture with the tone curve (the conversion).
+ * Anything that goes wrong closes the connection and the existing scan-out capture is used for that capture; the
+ * connection is tried again after a growing pause (fcap_health). No appearance ACK is ever made up here: the caller
+ * treats a fenced picture exactly as it treats a scan-out picture. */
+#if defined(__ANDROID__) && defined(A6L_FCAP_AHB)
+#include <android/hardware_buffer.h>
+#define FCAP_HAVE_AHB 1
+#else
+#define FCAP_HAVE_AHB 0	/* host build: only the shared-memory (copy) transport */
+#endif
+#define P_CAPTURE "debug.a6l.eink.capture"	/* drm | fenced | compare; debug.*: settable from adb shell, gone at restart */
+#define P_FCAP_COPY "debug.a6l.eink.fcap_copy"	/* 1 = ask the system side for a copy in shared memory */
+#define P_FCAP_SECURE "debug.a6l.eink.fcap_secure"	/* 1 = secure windows shown, as the scan-out path shows them */
+#define CAP_FCAP_FALLBACK 3	/* capture_fenced(): not usable now, take the existing capture */
+static const char *fcap_socket = "@" FCAP_SOCKET_NAME;	/* '@' = abstract name; a path in the host tests */
+static int fcap_mode_forced = -1, fcap_copy_forced = -1, fcap_secure_forced = -1;
+static enum fcap_mode fcap_mode_cur = FCAP_MODE_DRM; static int fcap_copy = !FCAP_HAVE_AHB, fcap_secure;
+static int fcap_fd = -1, fcap_conn_copy, fcap_conn_secure, fcap_have, fcap_bgr; static uint32_t fcap_seq;
+static struct fcap_health fcap_h;
+static uint8_t fcap_pic[OW * OH], fcap_lut[256], *fcap_rows; static size_t fcap_rows_cap, fcap_stride;
+struct fcap_times { double request_ms, fence_ms, import_ms, read_ms, convert_ms, age_ms; uint32_t seq, rotation; };
+static void fcap_close(const char *why) {
+    if (fcap_fd >= 0) { close(fcap_fd); fcap_fd = -1; if (why) LOG("fcap: disconnected (%s)", why); }
+    fcap_have = 0; fcap_seq = 0;
+}
+static int fcap_fail(const char *what, int code) {
+    fcap_close(NULL); fcap_health_fail(&fcap_h, now()); fcap_h.fallbacks++;
+    LOG("WARN fcap: %s (%d): the existing capture is used, next try in %.0f s (failure %u in a row)", what, code, fcap_h.retry_at - now(), fcap_h.fails);
+    return -1;
+}
+static int fcap_send(const struct fcap_msg *m) {
+    uint8_t b[FCAP_MSG_SIZE]; size_t o = 0; fcap_encode(b, m);
+    while (o < sizeof b) { ssize_t r = send(fcap_fd, b + o, sizeof b - o, MSG_NOSIGNAL); if (r < 0 && errno == EINTR) continue; if (r <= 0) return -1; o += (size_t)r; }
+    return 0;
+}
+/* one message; *rfd = the file descriptor that came with it (-1 = none); any further descriptor is closed */
+static int fcap_recv(struct fcap_msg *m, int *rfd) {
+    uint8_t b[FCAP_MSG_SIZE]; size_t o = 0; *rfd = -1;
+    while (o < sizeof b) {
+        union { char buf[CMSG_SPACE(8 * sizeof(int))]; struct cmsghdr align; } cb; struct iovec io = {b + o, sizeof b - o};
+        struct msghdr mh; memset(&mh, 0, sizeof mh); mh.msg_iov = &io; mh.msg_iovlen = 1; mh.msg_control = cb.buf; mh.msg_controllen = sizeof cb.buf;
+        ssize_t r = recvmsg(fcap_fd, &mh, MSG_CMSG_CLOEXEC);
+        if (r < 0 && errno == EINTR) continue;
+        if (r > 0) for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+            size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < nfd; i++) { int fd; memcpy(&fd, CMSG_DATA(c) + i * sizeof fd, sizeof fd); if (*rfd < 0) *rfd = fd; else close(fd); }
+        }
+        if (r <= 0) { if (*rfd >= 0) { close(*rfd); *rfd = -1; } return -1; }
+        o += (size_t)r;
+    }
+    if (fcap_decode(m, b)) { if (*rfd >= 0) { close(*rfd); *rfd = -1; } return -2; }
+    return 0;
+}
+static int fcap_connect(void) {
+    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; size_t n = strlen(fcap_socket); socklen_t al;
+    if (!n || n >= sizeof a.sun_path) return -1;
+    if (fcap_socket[0] == '@') { memcpy(a.sun_path + 1, fcap_socket + 1, n - 1); al = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n); }
+    else { memcpy(a.sun_path, fcap_socket, n); al = sizeof a; }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) return -1;
+    struct timeval tv = {0, 400000};	/* every read and write on this socket is bounded */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, (struct sockaddr *)&a, al)) { close(fd); return -1; }
+#ifdef __ANDROID__
+    struct ucred uc; socklen_t ul = sizeof uc;	/* the peer must be system (system_server); SELinux allows no other peer */
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &ul) || uc.uid != 1000) { close(fd); LOG("WARN fcap: the peer is not system"); return -1; }
+#endif
+    fcap_fd = fd; fcap_conn_copy = fcap_copy; fcap_conn_secure = fcap_secure; fcap_have = 0; fcap_seq = 0;
+    struct fcap_msg h, r; int rfd; memset(&h, 0, sizeof h);
+    h.type = FCAP_HELLO; h.width = OW; h.height = OH; h.flags = (fcap_secure ? FCAP_F_SECURE : 0) | (fcap_copy ? FCAP_F_COPY : 0);
+    if (fcap_send(&h) || fcap_recv(&r, &rfd)) { close(fcap_fd); fcap_fd = -1; return -1; }
+    if (rfd >= 0) close(rfd);
+    if (r.type != FCAP_READY || r.width != OW || r.height != OH || !(r.flags & FCAP_F_COPY) != !fcap_copy) {
+        LOG("WARN fcap: hello refused (type %u, %ux%u, flags %u)", r.type, r.width, r.height, r.flags); close(fcap_fd); fcap_fd = -1; return -1; }
+    LOG("fcap: connected to %s (%dx%d, %s, secure windows %s)", fcap_socket, OW, OH, fcap_copy ? "copy in shared memory" : "hardware buffer",
+        r.flags & FCAP_F_SECURE ? "shown" : "blanked");
+    return 0;
+}
+static int fcap_rows_reserve(size_t need) {
+    if (need <= fcap_rows_cap) return 0;
+    free(fcap_rows); fcap_rows = malloc(need); fcap_rows_cap = fcap_rows ? need : 0;
+    return fcap_rows ? 0 : -1;
+}
+static void fcap_convert(void) {
+    luma_convert(fcap_pic, OW, fcap_rows, fcap_stride, OW, OH, fcap_bgr, lut); memcpy(fcap_lut, lut, sizeof fcap_lut);
+}
+/* 1 = fcap_pic is a newer frame, 0 = nothing newer: fcap_pic is still the screen, -1 = not usable now (connection
+ * closed, back-off started) */
+static int fcap_fetch(struct fcap_times *tm) {
+    memset(tm, 0, sizeof *tm);
+    if (lut_contrast < 0) lut_build(0);
+    if (fcap_fd >= 0 && (fcap_conn_copy != fcap_copy || fcap_conn_secure != fcap_secure)) fcap_close("transport or secure setting changed");
+    double t0 = now();
+    if (fcap_fd < 0 && fcap_connect()) return fcap_fail("no connection to the system side", errno);
+    struct fcap_msg w, f; int bfd = -1; memset(&w, 0, sizeof w); w.type = FCAP_WANT; w.seq = fcap_have ? fcap_seq : 0;
+    if (fcap_send(&w)) return fcap_fail("request not sent", errno);
+    int rr = fcap_recv(&f, &bfd);
+    if (rr) return fcap_fail(rr == -2 ? "reply not understood" : "no reply", errno);
+    double t1 = now(); tm->request_ms = (t1 - t0) * 1000; tm->seq = f.seq;
+    if (f.type == FCAP_SAME) {
+        if (bfd >= 0) close(bfd);
+        if (!fcap_have || f.seq != fcap_seq) return fcap_fail("the system side has no completed frame yet", (int)f.seq);
+        if (memcmp(fcap_lut, lut, sizeof fcap_lut)) fcap_convert();	/* contrast / inversion changed: same pixels, new curve */
+        return 0;
+    }
+    if (f.type == FCAP_ERROR) { if (bfd >= 0) close(bfd); return fcap_fail("the system side reported an error", (int)f.flags); }
+    int why = fcap_frame_check(&f, OW, OH, fcap_conn_copy);
+    if (why) { if (bfd >= 0) close(bfd); return fcap_fail(fcap_frame_reason(why), why); }
+    size_t stride, need;
+    if (fcap_conn_copy) {
+        struct stat st;
+        if (bfd < 0 || fstat(bfd, &st) || st.st_size < (off_t)f.size) { if (bfd >= 0) close(bfd); return fcap_fail("frame without usable shared memory", bfd); }
+        void *va = mmap(NULL, f.size, PROT_READ, MAP_SHARED, bfd, 0); close(bfd);
+        if (va == MAP_FAILED) return fcap_fail("shared memory not mapped", errno);
+        stride = f.stride; need = stride * (OH - 1) + (size_t)OW * 4;
+        double t2 = now(); tm->import_ms = (t2 - t1) * 1000;
+        if (fcap_rows_reserve(need)) { munmap(va, f.size); return fcap_fail("out of memory", 0); }
+        memcpy(fcap_rows, va, need); munmap(va, f.size);
+        tm->read_ms = (now() - t2) * 1000;
+    } else {
+        if (bfd >= 0) close(bfd);
+#if FCAP_HAVE_AHB
+        AHardwareBuffer *hb = NULL; int e = AHardwareBuffer_recvHandleFromUnixSocket(fcap_fd, &hb);
+        if (e || !hb) return fcap_fail("hardware buffer not received or not imported", e);
+        AHardwareBuffer_Desc d; memset(&d, 0, sizeof d); AHardwareBuffer_describe(hb, &d);
+        if (d.width != OW || d.height != OH || d.stride < OW || d.stride > OW + 1024 ||
+            (d.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM && d.format != AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)) {
+            AHardwareBuffer_release(hb); return fcap_fail("hardware buffer of an unexpected size or format", (int)d.format); }
+        stride = (size_t)d.stride * 4; need = stride * (OH - 1) + (size_t)OW * 4;
+        void *va = NULL; e = AHardwareBuffer_lock(hb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &va);
+        double t2 = now(); tm->import_ms = (t2 - t1) * 1000;
+        if (e || !va) { AHardwareBuffer_release(hb); return fcap_fail("hardware buffer not readable", e); }
+        if (fcap_rows_reserve(need)) { AHardwareBuffer_unlock(hb, NULL); AHardwareBuffer_release(hb); return fcap_fail("out of memory", 0); }
+        memcpy(fcap_rows, va, need);
+        AHardwareBuffer_unlock(hb, NULL); AHardwareBuffer_release(hb);
+        tm->read_ms = (now() - t2) * 1000;
+#else
+        return fcap_fail("this build reads only the copy transport (--fcap-copy 1)", 0);
+#endif
+    }
+    struct fcap_msg dn; memset(&dn, 0, sizeof dn); dn.type = FCAP_DONE; dn.seq = f.seq;
+    if (fcap_send(&dn)) return fcap_fail("release not sent", errno);
+    double t3 = now();
+    fcap_stride = stride; fcap_bgr = f.format == FCAP_FMT_BGRA8888; fcap_convert();
+    tm->convert_ms = (now() - t3) * 1000; tm->rotation = f.rotation;
+    if (f.t_queue_ns && f.t_fence_ns >= f.t_queue_ns) tm->fence_ms = (double)(f.t_fence_ns - f.t_queue_ns) / 1e6;
+    if (f.t_queue_ns) { double age = now() * 1000 - (double)f.t_queue_ns / 1e6; tm->age_ms = age > 0 && age < 60000 ? age : 0; }	/* same clock on the phone */
+    fcap_seq = f.seq; fcap_have = 1; fcap_health_ok(&fcap_h);
+    if (fcap_h.frames <= 5 || fcap_h.frames % 120 == 0 || tm->request_ms + tm->import_ms + tm->read_ms + tm->convert_ms > 100)
+        LOG("fcap stages: frame %u (seq %u, rotation %u): request %.1f ms, fence %.1f ms after the compositor queued it, import %.1f ms, read %.1f ms, conversion %.1f ms, age at the end %.0f ms",
+            fcap_h.frames, f.seq, f.rotation, tm->request_ms, tm->fence_ms, tm->import_ms, tm->read_ms, tm->convert_ms, tm->age_ms);
+    return 1;
+}
+/* The fenced picture as the capture of this cycle: return values of capture_drm(), or CAP_FCAP_FALLBACK. */
+static int capture_fenced(void) {
+    if (!strcmp(source, "drm")) {	/* the front-off pause and the idle probe still come from the LCD CRTC */
+        int pr = front_probe();
+        if (pr) { if (pr == CAP_FRONT_OFF) fcap_close("front screen off"); return pr; }
+    }
+    struct fcap_times tm;
+    if (fcap_fetch(&tm) < 0) return CAP_FCAP_FALLBACK;
+    if (gray_alloc(front_w, front_h)) return -1;	/* gw x gh = the front screen (touch map; the fallback's canvas) */
+    out_w = OW; out_h = OH; geo_ox = geo_oy = 0; geo_dw = OW; geo_dh = OH;
+    memcpy(out, fcap_pic, sizeof out);
+    return 0;
+}
+/* compare mode: out = the existing path's picture of this capture; fetch the fenced one and measure the distance */
+static void fcap_compare(double existing_ms) {
+    static unsigned n; struct fcap_times tm; double t0 = now();
+    int r = fcap_fetch(&tm); if (r < 0) return;
+    struct img_diff d; img_diff_compute(&d, out, fcap_pic, sizeof out);
+    int still = strcmp(source, "drm") ? 1 : !scanout_changed();	/* no buffer flip on the LCD since the existing capture began */
+    if (r == 1 || n < 3) {
+        if (n < 20 || n % 10 == 0)
+            LOG("fcap compare %u: existing %.0f ms, fenced %.1f ms (%s); pixels differing %u of %u, mean |d| %.2f, max %u, >8: %u, >32: %u, across mid-grey: %u; screen %s",
+                n, existing_ms, (now() - t0) * 1000, r ? "new frame" : "same frame", d.differ, d.n, d.n ? (double)d.sum_abs / d.n : 0, d.max_abs, d.over8, d.over32, d.bw_flips,
+                still ? "still" : "changed in between (numbers not comparable)");
+        if (outdir && n < 50) { char p[600]; snprintf(p, sizeof p, "%s/fcap-compare-%03u.pgm", outdir, n); FILE *fp = fopen(p, "wb"); if (fp) { fprintf(fp, "P5\n%d %d\n255\n", OW, OH); fwrite(fcap_pic, 1, sizeof fcap_pic, fp); fclose(fp); } }
+        n++;
+    }
+}
+static void fcap_read_settings(void) {	/* live: checked with the other live properties */
+    char v[96]; enum fcap_mode m = fcap_mode_cur; int cp = fcap_copy, se = fcap_secure;
+    if (fcap_mode_forced >= 0) m = (enum fcap_mode)fcap_mode_forced; else if (use_props) { prop_get(P_CAPTURE, v, sizeof v); m = fcap_mode_parse(v); }
+    if (fcap_copy_forced >= 0) cp = fcap_copy_forced; else if (use_props) cp = prop_int(P_FCAP_COPY, !FCAP_HAVE_AHB) == 1;
+    if (fcap_secure_forced >= 0) se = fcap_secure_forced; else if (use_props) se = prop_int(P_FCAP_SECURE, 0) == 1;
+    if (!FCAP_HAVE_AHB) cp = 1;
+    if (m != fcap_mode_cur) { LOG("capture path: %s (was %s)", fcap_mode_name(m), fcap_mode_name(fcap_mode_cur)); fcap_mode_cur = m; memset(&fcap_h, 0, sizeof fcap_h); }
+    fcap_copy = cp; fcap_secure = se;
+}
+
 #define NT ((OW / TS) * (OH / TS))
 static uint8_t cur_t[NT], prev_t[NT], shown_t[NT]; static int have_prev, have_shown, cur_land, shown_land, prev_land;
 /* Mean tiles can alias equal-area text changes. These private grey snapshots
@@ -1189,6 +1404,10 @@ int main(int argc, char **argv) {
         else if (OPT("--copy-guard-kib")) guard_chunk = atoi(v) > 0 ? (size_t)atoi(v) * 1024 : 0;	/* round5: 0 = default (see pcopy_chunk) */
         else if (OPT("--pipeline")) pipeline = atoi(v) != 0;
         else if (OPT("--neon")) eink_simd_set(atoi(v) != 0);	/* review 11 Dec 2026, 5.2 step A */
+        else if (OPT("--capture")) { if (strcmp(v, "drm") && strcmp(v, "fenced") && strcmp(v, "compare")) { fprintf(stderr, "unknown capture path: %s\n", v); return 2; }
+            fcap_mode_forced = (int)fcap_mode_parse(v); }	/* 5.2 step B */
+        else if (OPT("--fcap-socket")) fcap_socket = v; else if (OPT("--fcap-copy")) fcap_copy_forced = atoi(v) != 0;
+        else if (OPT("--fcap-secure")) fcap_secure_forced = atoi(v) != 0;
         else if (OPT("--guard-max")) {	/* eink-round4: N discards / MS since the first one, then the newest capture is accepted */
             int nd, ms;
             if (sscanf(v, "%d,%d", &nd, &ms) == 2 && nd >= 0 && nd <= 100 && ms >= 0 && ms <= 10000) { guard_max_discards = nd; guard_max_ms = ms; }
@@ -1227,7 +1446,9 @@ int main(int argc, char **argv) {
         pcopy_chunk(guard_chunk, 0) / 1024, guard_chunk ? "" : " (--copy-guard-kib 0 is no longer honoured: default)", guard_max_discards, guard_max_ms);
     int active = 0, paused = 0, frame = 0, fails = 0; double next_cap = now(), next_props = now();
     idle_bo_init(&ibo, interval_ms, idle_knee, idle_max_ms); double next_probe = now(), touch_seen = 0; int bo_logged = 0;	/* eink-round9 */
+    fcap_read_settings();
     LOG("start: source=%s interval=%d mode=%s reading=%d clear-every=%d active=%s fit=%s neon=%d%s", source, interval_ms, mode_name(mode), reading, pcfg.clear_every, pcfg.active_mode, fit == FIT_STRETCH ? "stretch" : fit == FIT_CROP ? "crop" : "letterbox", eink_simd_enabled(), dry ? " DRY" : "");
+    if (fcap_mode_cur != FCAP_MODE_DRM) LOG("capture path: %s (socket %s, %s)", fcap_mode_name(fcap_mode_cur), fcap_socket, fcap_copy ? "copy in shared memory" : "hardware buffer");
     LOG("tone: black clip %d, white clip %d, gamma %.2f; release settle %d ms (max %d ms)", tone_black, tone_white, tone_gamma / 100.0, pcfg.release_quiet_ms, pcfg.release_max_ms);
     while (!stop && (!frames_max || frame < frames_max)) {
         double t = now();
@@ -1248,6 +1469,7 @@ int main(int argc, char **argv) {
                 touch_lock(); double ta = touch_activity_t; touch_unlock(); if (ta > activity_t) activity_t = ta;
                 static double published; if (reader_sleep_on && activity_t > published) { char b[32]; snprintf(b, sizeof b, "%.3f", activity_t); prop_set("vendor.eink.activity", b); published = activity_t; } }
             if (r1 && !refresh_mode[0]) { pcfg.reading = reading; ps.cfg.reading = reading; policy_epoch++; LOG("reading mode %s", reading ? "on" : "off"); }
+            fcap_read_settings();
             int rc1, ce1; if (read_live_props(&rc1, &ce1)) {
                 LOG("ghost refresh requested (%s=%s)", P_CLEAR_REQ, clear_req);
                 queue_manual_refresh();
@@ -1268,6 +1490,7 @@ int main(int argc, char **argv) {
             LOG("mirror ON%s", reading ? " (reading)" : ""); next_cap = t; idle_bo_reset(&ibo); }
         if (mode != EINK_MIRROR && active) { active = 0; staged.valid = 0; policy_epoch++; touch_lock(); forward = 0; touch_release_all(); touch_unlock(); qn = 0; queue_cmd("power off", 0); LOG("mirror OFF (e-ink keeps the last picture)"); }
         if (!dry && epd < 0) epd_connect();
+        if (fcap_fd >= 0 && (!active || paused || fcap_mode_cur == FCAP_MODE_DRM)) fcap_close(!active ? "mirror off" : paused ? "front screen off" : "capture path drm");	/* the system side renders for us only while connected */
         { static double next_touch_scan; touch_lock(); if (touch_fd < 0 && t >= next_touch_scan) { next_touch_scan = t + 5; input_quiet = 1; touch_attach(); input_quiet = 0; } touch_unlock(); }
         set_state(!active ? "off" : epd < 0 && !dry ? "mirror-no-epdd" : paused ? "mirror-paused" : reading ? "mirror-reading" : "mirror");
         /* wait for input / replies / the next capture */
@@ -1350,9 +1573,14 @@ int main(int argc, char **argv) {
         if (!appearance_scanout_barrier(capture_appearance)) { next_cap = now() + 0.02; continue; }
         double ivl = capture_interval(&ps);
         next_cap += ivl; if (next_cap < now()) next_cap = now() + ivl;
-        double t0 = now(); int rc;
+        double t0 = now(); int rc = CAP_FCAP_FALLBACK, fenced = 0;
         if (capture_delay_ms > 0) usleep((useconds_t)capture_delay_ms * 1000);	/* host tests only */
-        if (!strcmp(source, "screencap")) rc = capture_screencap();
+        /* 5.2 step B: the fenced picture when it is selected and usable, else (and by default) the existing capture */
+        struct fcap_plan plan = fcap_select(fcap_mode_cur, fit == FIT_STRETCH, front_w > front_h, fcap_health_may_try(&fcap_h, t0));
+        { static const char *said; if (plan.why != said && fcap_mode_cur != FCAP_MODE_DRM) { if (plan.why) LOG("fcap: not used now: %s", plan.why); said = plan.why; } }
+        if (plan.drive_fenced) { rc = capture_fenced(); fenced = rc == 0; }
+        if (rc != CAP_FCAP_FALLBACK) { /* decided by the fenced path: a picture, front off or an error */ }
+        else if (!strcmp(source, "screencap")) rc = capture_screencap();
         else if (!strcmp(source, "drm")) rc = capture_drm();
         else if (!strncmp(source, "file:", 5)) rc = capture_file(source + 5);
         else if (!strncmp(source, "files:", 6)) { static int last_ok; char pth[512]; snprintf(pth, sizeof pth, source + 6, frame);
@@ -1378,7 +1606,8 @@ int main(int argc, char **argv) {
             int guard = rear_face_guard || !rear_face; rear_face = rear_face_read();	/* 20 Nov 2026: only on the e-ink face */
             touch_lock(); if (rear_face) { touch_enable("front screen on", guard); rear_face_guard = 0; } touch_unlock(); idle_bo_reset(&ibo); }
         fails = 0; double tcap = now() - t0;
-        double tr = now(); resample(); cur_land = out_w > out_h; tiles(cur_t); double tresample = now() - tr;
+        double tr = now(); if (!fenced) resample(); cur_land = out_w > out_h; tiles(cur_t); double tresample = now() - tr;
+        if (plan.fetch && !plan.drive_fenced) fcap_compare((tcap + tresample) * 1000);	/* compare mode: measured only, never shown */
         est_capture_s = 0.7 * est_capture_s + 0.3 * (tcap + tresample);
         appearance_snapshot(after_appearance, sizeof after_appearance);
         if (strcmp(capture_appearance, after_appearance)) capture_appearance[0] = 0;

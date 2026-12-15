@@ -12,6 +12,10 @@ PRODUCT_PACKAGES += \
     libtcon_eink \
     a6l_epd_waveform_fallback
 
+# Fenced capture (review 11 Dec 2026, 5.2 step B): the JNI call of the system side (frameworks/base patch
+# 0011-a6l-eink-fenced-capture.patch). Off until debug.a6l.eink.capture is set; see a6l_eink_mirror.c.
+PRODUCT_PACKAGES += liba6l_einkcap_jni
+
 PRODUCT_COPY_FILES += \
     device/hisense/a6l/eink/config/A6L_side_keys.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/A6L_side_keys.kl \
     device/hisense/a6l/eink/config/a6l-eink-rear-touch.idc:$(TARGET_COPY_OUT_VENDOR)/usr/idc/a6l-eink-rear-touch.idc

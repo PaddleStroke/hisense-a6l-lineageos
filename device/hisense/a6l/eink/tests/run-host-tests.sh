@@ -3,6 +3,7 @@
 # eink3 offline tests on a Linux host (no phone, no QEMU): unit tests of the policy / key / touch logic, then a6l_epdd
 # (host build, fake libtcon) + a6l_eink_mirror (host build) end to end over the control socket, then key + rear-touch
 # events through FIFOs. Needs cc/clang, libdrm headers (libdrm-dev), python3 + numpy. usage: run-host-tests.sh [WORKDIR]
+# Optional (their tests are SKIPPED without them): aarch64-linux-gnu-gcc + qemu-aarch64 (NEON kernels), javac + java (fenced-capture protocol).
 set -uo pipefail
 S=$(cd "$(dirname "$0")/.." && pwd); W=${1:-$(mktemp -d)}; mkdir -p "$W"; cd "$W"
 CC=${CC:-cc}; DRM=$(pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm); pass=0; fail=0
@@ -48,7 +49,7 @@ $CC -O2 -Wall -Wextra -o t_integer "$S/tests/test_plane_integer.c" "$S/src/eink_
 # strides). The native run has no NEON on x86: it checks the scalar code and the new entry points against their models.
 # The NEON code itself runs in the second test, built for aarch64 and run under qemu-user; that test is SKIPPED, not
 # passed, when the cross compiler (A64CC) or qemu-aarch64 (QEMU_A64) is missing. Both runs must print the same digest.
-$CC -O2 -Wall -Wextra -o t_simd "$S/tests/test_simd.c" "$S/src/eink_logic.c" && ./t_simd > t_simd.log 2>&1 && grep -q "A6L_SIMD_TEST PASS" t_simd.log && ok "simd-reference-native ($(grep -o 'checks=[0-9]*' t_simd.log) $(grep -o 'neon_built=[01]' t_simd.log))" || { ko simd-reference-native; grep -m5 FAIL t_simd.log; }
+$CC -O2 -Wall -Wextra -o t_simd "$S/tests/test_simd.c" "$S/src/eink_logic.c" && ./t_simd > t_simd.log 2>&1 && grep -q "A6L_SIMD_TEST PASS" t_simd.log && ok "simd-reference-native ($(grep -o 'checks=[0-9]*' t_simd.log) $(grep -o 'neon_built=[01]' t_simd.log | tail -1))" || { ko simd-reference-native; grep -m5 FAIL t_simd.log; }
 A64CC=${A64CC:-aarch64-linux-gnu-gcc}; QEMU_A64=${QEMU_A64:-qemu-aarch64}
 if command -v "$A64CC" >/dev/null 2>&1 && command -v "$QEMU_A64" >/dev/null 2>&1; then
     $A64CC -O2 -Wall -Wextra -static -o t_simd_a64 "$S/tests/test_simd.c" "$S/src/eink_logic.c" && timeout 900 "$QEMU_A64" ./t_simd_a64 > t_simd_a64.log 2>&1 && grep -q "A6L_SIMD_TEST PASS .*neon_built=1 " t_simd_a64.log \
@@ -110,5 +111,21 @@ timeout 60 python3 "$S/tests/prewarm_test.py" ./mirror 'frames/f%d.raw' "$W" > p
 timeout 60 python3 "$S/tests/invert_test.py" ./mirror 'frames/f%d.raw' "$W" > invert.out 2>&1 && grep -q "INVERT_TEST PASS" invert.out && ok "mirror-invert (persist.sys.a6l.eink.invert)" || { ko mirror-invert; cat invert.out; }
 # eink-round9: idle capture back-off (static page: ~34 captures in 12 s instead of ~115)
 timeout 60 python3 "$S/tests/idle_backoff_test.py" ./mirror frames/f0.raw "$W" > idle_backoff.out 2>&1 && grep -q "IDLE_BACKOFF_TEST PASS" idle_backoff.out && ok "mirror-idle-backoff ($(grep -o 'captures in 12 s.*' idle_backoff.out))" || { ko mirror-idle-backoff; cat idle_backoff.out; }
+# review 11 Dec 2026 (docs/review-20261211/eink.md 5.2 step B): fenced capture. Host tests cover the message layout
+# (C, and the Java encoder of the system side taken out of frameworks/base patch 0011), frame validation, path
+# selection, back-off, the comparison numbers, and the mirror end to end against a stand-in for the system side
+# (copy transport). NOT covered anywhere off the phone: the compositor's buffer and fence, the hardware-buffer
+# transport, A6lEinkCapture itself, SELinux.
+$CC -O1 -Wall -Wextra -o t_fcap "$S/tests/test_fcap.c" "$S/src/eink_logic.c" && ./t_fcap > t_fcap.log 2>&1 && grep -q "A6L_FCAP_TEST PASS" t_fcap.log && ok "fcap-logic ($(grep -o 'checks=[0-9]*' t_fcap.log))" || { ko fcap-logic; grep -m5 FAIL t_fcap.log; }
+FWP="$S/../rom/android/patches/frameworks/base/0011-a6l-eink-fenced-capture.patch"
+if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1 && [ -f "$FWP" ]; then
+    rm -rf fcapj; mkdir -p fcapj/com/android/server/display fcapj/cls
+    tr -d '\r' < "$FWP" | awk '/^\+\+\+ b\/.*A6lEinkCaptureProtocol\.java/{on=1; next} /^--- /{on=0} on && /^\+/{print substr($0, 2)}' > fcapj/com/android/server/display/A6lEinkCaptureProtocol.java
+    javac -Xlint:all -Werror -d fcapj/cls fcapj/com/android/server/display/A6lEinkCaptureProtocol.java "$S/tests/FcapProtocolCheck.java" > fcapj/javac.log 2>&1 \
+        && java -cp fcapj/cls FcapProtocolCheck vectors > fcapj/java.hex 2> fcapj/java.log && ./t_fcap vectors > fcapj/c.hex && [ "$(wc -l < fcapj/c.hex)" = 200 ] && cmp -s fcapj/java.hex fcapj/c.hex \
+        && java -cp fcapj/cls FcapProtocolCheck decode fcapj/c.hex 2>> fcapj/java.log | grep -q "FCAP_JAVA_PROTOCOL_PASS 200" \
+        && ok "fcap-protocol-java-equals-c (the patch's Java encoder and the C one: the same 200 messages, byte for byte, decoded both ways)" || { ko fcap-protocol-java-equals-c; cat fcapj/javac.log fcapj/java.log 2>/dev/null | head -20; }
+else echo "SKIP fcap-protocol-java-equals-c (needs javac, java and the frameworks/base patch 0011 beside this tree)"; fi
+timeout 300 python3 "$S/tests/fcap_test.py" ./mirror frames "$W" > fcap_e2e.out 2>&1 && grep -q "FCAP_E2E_TEST PASS" fcap_e2e.out && ok "mirror-fenced-capture ($(grep -o 'checks=[0-9]*' fcap_e2e.out): default never contacts the system side; fenced pictures exact; fallback, reconnect, compare, live switch)" || { ko mirror-fenced-capture; grep -v '^DEBUG' fcap_e2e.out | tail -15; }
 echo "EINK3_HOST_TESTS pass=$pass fail=$fail (workdir $W)"
 [ $fail = 0 ]
