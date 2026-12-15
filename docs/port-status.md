@@ -3131,3 +3131,29 @@ After each meaningful test: update this chart, link the report, and separate "co
   - Left undone: an event wake (the mirror still paces itself), landscape pictures, a Settings switch.
   - Plan: not in rel8. After the rel8 update test, merge for rel9 with the default unchanged and run the on-phone
     comparison (agent's steps: boot line, NEON on/off timings, compare mode on still screens, denials, fenced mode).
+- **rel8 installed on the spare FROM SETTINGS: the first update through the Updater and the Lineage recovery that works
+  end to end (t116, 15 Dec 10:01 to 10:05, laptop time).**
+  - The owner imported `lineage-24.0-20261215-UNOFFICIAL-gsi_a6l-signed.zip` in the Updater and tapped Install.
+  - Laptop USB log: 10:01:10 the phone leaves USB (restart), 10:01:26 it is back as the recovery (18d1:d001), 10:04:23
+    it leaves again, 10:04:45 it is back as Android. About 3 min in the recovery, 3 min 35 s from restart to Android
+    on USB. The recovery that installed it is rel7's (the one with one entry in otacerts.zip).
+  - Verified read-only (`rel8-verify.sh`, `rel8-look2.sh`): build `24.0-20261215` release-keys, utc 1797320893,
+    Enforcing, boot completed at 70 s, boot reason `reboot,ota`; /data encrypted (file-based) and kept (Download still
+    holds the package; USB debugging kept; stay-awake 15 at 107 s, although one read at 70 s returned 0); no fatal
+    exception, no tombstone, system server started once; battery 95 %.
+  - Recovery slot: still rel7's Lineage recovery (03aae47d). rel8's switch calls it `unknown` because it only knows
+    the diagnostic recovery and its own Lineage recovery (201be63e); the install did not rewrite the slot.
+  - **Guard stay-awake (U1) now takes its lock:** `A6L_CHG_GUARD awake: on a computer's USB port: no system suspend
+    until the cable is pulled or the computer sleeps` at 91.9 s; no dac_override denial for the guard; 0 suspend entries.
+    Not yet shown: the phone staying on USB while asleep with stay-awake off.
+  - **E-ink S1 seen working in the log for the first time** (the daemon's lines are in logcat on rel8): update 6
+    `(streamed)`, scan-out started with 5 frames ready, 39 frames scanned, 0 underruns, shown in 647 ms, missed vblanks
+    during drive 0 (5 in total since boot).
+  - Camera, as far as it can be read without opening it: kernel module m8 loaded (parameters `a6l_isp_lsc`,
+    `a6l_isp_np`, `a6l_isp_abf_live` present), provider and cameraserver running, 3 camera devices, three stock tables
+    in the image, no denial for the camera HAL. The six switches carry the new label and the shell can read them
+    (unset = the library's defaults). Not done: opening the camera, a picture, the log lines of lens shading and
+    noise profile, setting a switch.
+  - The 09:55 USB drops (three in 30 s) before the install are not explained; they were before the restart.
+  - This meets the condition set for the main phone ("the update from Settings must work first"). Still to do on the
+    spare before that: the camera by hand, a night on rel8, the stay-awake test with the setting off.
