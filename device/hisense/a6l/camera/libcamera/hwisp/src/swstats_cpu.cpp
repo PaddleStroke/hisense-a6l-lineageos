@@ -470,6 +470,17 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
 
 	sharedStats_->valid = valid;
 	sharedStats_->a6lFlags = valid ? a6lFlags_ : 0;	/* A6L camera-iq 0113 */
+	/* A6L round 2 (0126) */
+	if (valid && toneLive_) {
+		sharedStats_->a6lFlags |= SwIspStats::kA6lToneLive;
+		sharedStats_->a6lToneGain = toneGain_;
+	}
+	if (afMeasured_) {
+		sharedStats_->a6lFlags |= SwIspStats::kA6lAfEveryFrame;
+		sharedStats_->a6lAfLuma = afLuma_;
+		sharedStats_->a6lAfFrame = static_cast<uint16_t>(frame);
+		afMeasured_ = false;
+	}
 	statsReady.emit(frame, bufferId);
 }
 
@@ -892,56 +903,12 @@ void SwStatsCpu::processNv12Frame(MappedFrameBuffer &in)
 					      << "), the others x " << res.scale;
 	}
 
-	/*
-	 * A6L AF focus measure, in the units of the Bayer statistic (8-bit RAW green; the IPA normalises by
-	 * (mean G - black)^2): 2x2-averaged luma, linearised through the inverse of the session LUT and the
-	 * green WB gain, squared difference of consecutive blocks 4 sensor pixels apart (2 output pixels at the
-	 * usual 2:1 PIX scaling, 4 above 2000 px wide), on the centre half x half of the window.
-	 * Round 3 differenced the gamma-encoded Y codes instead: that measure falls by ~2x per EV of exposure
-	 * increase once divided by the linear mean, so AE convergence during a sweep (dim scenes, stream start)
-	 * biased the scan towards the first, far positions, and single-pixel differences amplified noise.
-	 */
-	const unsigned int dist = window_.width > 2000 ? 4 : 2;
-	const float linScale = lscRange * yuvInvGains_[1];	/* A6L 0125: as the green sum */
-	unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
-	unsigned int sx1 = window_.x + window_.width * 3 / 4;
-	unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
-	unsigned int sy1 = window_.y + window_.height * 3 / 4;
-	unsigned int sharpStep = step;
-	/*
-	 * A6L camera-iq 0109: tap to focus: the AF window of this frame (clamped and at least 1/5 of the frame each way
-	 * by setAfWindow()). A window less than half the frame high samples twice as many rows, so the number of
-	 * differences stays close to the centre-window case.
-	 */
-	if (!afWindow_.isNull()) {
-		sx0 = static_cast<unsigned int>(afWindow_.x) & ~1U;
-		sx1 = afWindow_.x + afWindow_.width;
-		sy0 = static_cast<unsigned int>(afWindow_.y) & ~1U;
-		sy1 = afWindow_.y + afWindow_.height;
-		if (afWindow_.height * 2 < window_.height)
-			sharpStep = std::max(2U, step / 2);
-	}
-	const auto linY = [&](float code) {
-		const int i = std::clamp(static_cast<int>(code), 0, 254);
-		const float f = code - static_cast<float>(i);
-		return (yuvLin_[i] + (yuvLin_[i + 1] - yuvLin_[i]) * f) * linScale;
-	};
-	double sharpSum = 0.0;
-	uint32_t sharpCount = 0;
-	for (unsigned int y = sy0; y + 1 < sy1; y += sharpStep) {
-		const uint8_t *r0 = yPlane + static_cast<size_t>(y) * stride_;
-		const uint8_t *r1 = r0 + stride_;
-		float prev = -1.0f;
-		for (unsigned int x = sx0; x + 1 < sx1; x += dist) {
-			const float v = linY((r0[x] + r0[x + 1] + r1[x] + r1[x + 1]) * 0.25f);
-			if (prev >= 0.0f) {
-				const double d = static_cast<double>(v) - prev;
-				sharpSum += d * d;
-				sharpCount++;
-			}
-			prev = v;
-		}
-	}
+	/* A6L AF focus measure (round 2: a6lFocusMeasure() below, unchanged arithmetic) */
+	double sharpSum = 0.0, lumaSum = 0.0;
+	uint32_t sharpCount = 0, lumaCount = 0;
+	a6lFocusMeasure(yPlane, sharpSum, sharpCount, lumaSum, lumaCount);
+	afLuma_ = lumaCount ? static_cast<float>(lumaSum / lumaCount) : 0.0f;
+	afMeasured_ = afEvery_;
 
 	/*
 	 * A6L 0106: keep sumG (AF / quality log use it); give R and B the sums whose ratios to the black-subtracted G
@@ -969,6 +936,83 @@ void SwStatsCpu::processNv12Frame(MappedFrameBuffer &in)
 	stats.sharpnessCount += sharpCount;
 }
 
+/*
+ * A6L round 2 (0126): the focus measure of the NV12 statistics as a function of its own, so that it can run on the
+ * frames between two statistics frames too. lumaSum / lumaCount = mean of the linearised block values of the focus
+ * window, in the units of the measure.
+ */
+void SwStatsCpu::a6lFocusMeasure(const uint8_t *yPlane, double &sharpSum, uint32_t &sharpCount, double &lumaSum,
+				 uint32_t &lumaCount) const
+{
+	/*
+	 * A6L AF focus measure, in the units of the Bayer statistic (8-bit RAW green; the IPA normalises by
+	 * (mean G - black)^2): 2x2-averaged luma, linearised through the inverse of the session LUT and the
+	 * green WB gain, squared difference of consecutive blocks 4 sensor pixels apart (2 output pixels at the
+	 * usual 2:1 PIX scaling, 4 above 2000 px wide), on the centre half x half of the window.
+	 * Round 3 differenced the gamma-encoded Y codes instead: that measure falls by ~2x per EV of exposure
+	 * increase once divided by the linear mean, so AE convergence during a sweep (dim scenes, stream start)
+	 * biased the scan towards the first, far positions, and single-pixel differences amplified noise.
+	 */
+	const unsigned int step = window_.width > 2000 ? 8 : 4;
+	const unsigned int dist = window_.width > 2000 ? 4 : 2;
+	/* A6L 0125: as the green sum, divided by the frame-mean gain of the lens shading correction */
+	const float lscInv = lscGain_ > 1.0f ? 1.0f / std::min(lscGain_, a6l_lsc_stats::kGainMax) : 1.0f;
+	const float linScale = (255.0f - yuvBlack8_) * lscInv * yuvInvGains_[1];
+	unsigned int sx0 = (window_.x + window_.width / 4) & ~1U;
+	unsigned int sx1 = window_.x + window_.width * 3 / 4;
+	unsigned int sy0 = (window_.y + window_.height / 4) & ~1U;
+	unsigned int sy1 = window_.y + window_.height * 3 / 4;
+	unsigned int sharpStep = step;
+	/*
+	 * A6L camera-iq 0109: tap to focus: the AF window of this frame (clamped and at least 1/5 of the frame each way
+	 * by setAfWindow()). A window less than half the frame high samples twice as many rows, so the number of
+	 * differences stays close to the centre-window case.
+	 */
+	if (!afWindow_.isNull()) {
+		sx0 = static_cast<unsigned int>(afWindow_.x) & ~1U;
+		sx1 = afWindow_.x + afWindow_.width;
+		sy0 = static_cast<unsigned int>(afWindow_.y) & ~1U;
+		sy1 = afWindow_.y + afWindow_.height;
+		if (afWindow_.height * 2 < window_.height)
+			sharpStep = std::max(2U, step / 2);
+	}
+	const auto linY = [&](float code) {
+		const int i = std::clamp(static_cast<int>(code), 0, 254);
+		const float f = code - static_cast<float>(i);
+		return (yuvLin_[i] + (yuvLin_[i + 1] - yuvLin_[i]) * f) * linScale;
+	};
+	for (unsigned int y = sy0; y + 1 < sy1; y += sharpStep) {
+		const uint8_t *r0 = yPlane + static_cast<size_t>(y) * stride_;
+		const uint8_t *r1 = r0 + stride_;
+		float prev = -1.0f;
+		for (unsigned int x = sx0; x + 1 < sx1; x += dist) {
+			const float v = linY((r0[x] + r0[x + 1] + r1[x] + r1[x + 1]) * 0.25f);
+			lumaSum += v;
+			lumaCount++;
+			if (prev >= 0.0f) {
+				const double d = static_cast<double>(v) - prev;
+				sharpSum += d * d;
+				sharpCount++;
+			}
+			prev = v;
+		}
+	}
+}
+
+/* A6L round 2 (0126): a frame that is not a statistics frame: only the focus measure, straight into the shared buffer */
+void SwStatsCpu::processNv12Focus(MappedFrameBuffer &in)
+{
+	if (!yuvInverseValid_ || stats_.empty())
+		return;
+	double sharpSum = 0.0, lumaSum = 0.0;
+	uint32_t sharpCount = 0, lumaCount = 0;
+	a6lFocusMeasure(in.planes()[0].data(), sharpSum, sharpCount, lumaSum, lumaCount);
+	sharedStats_->sharpness = static_cast<uint64_t>(sharpSum + 0.5);
+	sharedStats_->sharpnessCount = sharpCount;
+	afLuma_ = lumaCount ? static_cast<float>(lumaSum / lumaCount) : 0.0f;
+	afMeasured_ = true;
+}
+
 /**
  * \brief Calculate statistics for a frame in one go
  * \param[in] frame The frame number
@@ -980,6 +1024,8 @@ void SwStatsCpu::processNv12Frame(MappedFrameBuffer &in)
 void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
 {
 	if (frame % kStatPerNumFrames) {
+		if (afEvery_ && processFrame_ == &SwStatsCpu::processNv12Frame)
+			processNv12Focus(input);
 		finishFrame(frame, bufferId);
 		return;
 	}

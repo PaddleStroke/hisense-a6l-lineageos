@@ -23,9 +23,16 @@
  * Built with -DA6L_TEST_0122 the gain is handed over the way patch 0122 did (folded into the inverse white balance
  * gains, as debayer_hwisp.cpp of 0122 did before calling setYuvInverse()): the mean checks still pass and the
  * highlight checks fail. run-tests.sh requires that failure, so the test is shown to detect the defect.
+ *
+ * Round 2 (patch 0126), at the end of main(): the layout of the two structures shared with the IPA module, the
+ * tone flag and gain in the statistics, and the focus measure on the frames between two statistics frames (same
+ * value as on a statistics frame for the same picture, lower for a blurred one, tagged with its frame number).
+ * run-tests.sh also builds this file against a copy of swstats_cpu.cpp without the call that measures those
+ * frames: the checks named "focus on frame" must then fail.
  */
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +43,7 @@
 #include <libcamera/stream.h>
 
 #include "libcamera/internal/mapped_framebuffer.h"
+#include "libcamera/internal/software_isp/debayer_params.h"
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
 using namespace libcamera;
@@ -364,6 +372,81 @@ int main(int argc, char **argv)
 			      real.yHistogram == other.yHistogram && real.sum_.g() == other.sum_.g() &&
 			      real.sharpness == other.sharpness);
 		}
+	}
+#endif
+
+#ifndef A6L_TEST_0122
+	/* ---- round 2 (0126) ---- */
+	check("layout: SwIspStats is 304 bytes", sizeof(SwIspStats) == 304, sizeof(SwIspStats), 304);
+	check("layout: a6lFlags at 1", offsetof(SwIspStats, a6lFlags) == 1, offsetof(SwIspStats, a6lFlags), 1);
+	check("layout: a6lAfFrame at 2", offsetof(SwIspStats, a6lAfFrame) == 2, offsetof(SwIspStats, a6lAfFrame), 2);
+	check("layout: a6lToneGain at 4", offsetof(SwIspStats, a6lToneGain) == 4, offsetof(SwIspStats, a6lToneGain), 4);
+	check("layout: sum_ still at 8", offsetof(SwIspStats, sum_) == 8, offsetof(SwIspStats, sum_), 8);
+	check("layout: sharpness still at 288", offsetof(SwIspStats, sharpness) == 288, offsetof(SwIspStats, sharpness), 288);
+	check("layout: a6lAfLuma at 300", offsetof(SwIspStats, a6lAfLuma) == 300, offsetof(SwIspStats, a6lAfLuma), 300);
+	check("layout: DebayerParams::a6lToneGain is the last member",
+	      offsetof(DebayerParams, a6lToneGain) + sizeof(float) + alignof(DebayerParams) > sizeof(DebayerParams) &&
+	      offsetof(DebayerParams, a6lToneGain) > offsetof(DebayerParams, analogueGain),
+	      offsetof(DebayerParams, a6lToneGain), sizeof(DebayerParams));
+	{
+		const auto run = [&](uint32_t frame) {
+			std::array<float, 256> lin;
+			for (unsigned int i = 0; i < 256; i++)
+				lin[i] = i / 255.0f;
+			stats.setYuvInverse(lin, Matrix<float, 3, 3>::identity(), RGB<float>({ 1.0f / kGainR, 1.0f, 1.0f / kGainB }), kBlack);
+			stats.setA6lLscGain(1.0f, static_cast<float>(kHighlightQuantile));
+			stats.setA6lAeMeter(0);
+			MappedFrameBuffer in(nullptr, MappedFrameBuffer::MapFlag::Read);
+			stats.processFrame(frame, 0, in);
+			return *static_cast<const SwIspStats *>(sharedMem);
+		};
+		/* a textured picture: the ramp of the even scene with a 4-pixel pattern on it */
+		const auto texture = [&](bool blurred) {
+			drawScene(Even, 0.5);
+			for (unsigned int y = 0; y < kH; y++)
+				for (unsigned int x = 0; x < kW; x++) {
+					const int d = blurred ? 0 : (((x / 4) + (y / 4)) & 1 ? 20 : -20);
+					frameY[y * kW + x] = static_cast<uint8_t>(std::clamp(frameY[y * kW + x] + d, 0, 255));
+				}
+		};
+		texture(false);
+		/* the tone curve's flag and gain */
+		stats.setA6lTone(true, 1.75f);
+		SwIspStats st = run(0);
+		check("tone: flag set on a statistics frame", st.valid && (st.a6lFlags & SwIspStats::kA6lToneLive), st.a6lFlags, 4);
+		check("tone: the gain of the frame's curve is reported", st.a6lToneGain == 1.75f, st.a6lToneGain, 1.75);
+		stats.setA6lTone(false, 1.0f);
+		st = run(4);
+		check("tone: no flag without a live curve", st.valid && !(st.a6lFlags & SwIspStats::kA6lToneLive), st.a6lFlags, 0);
+		check("focus: no flag while the switch is off", !(st.a6lFlags & SwIspStats::kA6lAfEveryFrame), st.a6lFlags, 0);
+		const SwIspStats off = st;
+		st = run(5);
+		check("focus: frames between statistics frames carry nothing while the switch is off", !st.valid && st.a6lFlags == 0,
+		      st.a6lFlags, 0);
+		/* the focus measure on every frame */
+		stats.setA6lAfEveryFrame(true);
+		const SwIspStats s8 = run(8);
+		check("focus: a statistics frame has the flag and its number", s8.valid && (s8.a6lFlags & SwIspStats::kA6lAfEveryFrame) &&
+		      s8.a6lAfFrame == 8, s8.a6lAfFrame, 8);
+		check("focus: the measure of a statistics frame is the one without the switch",
+		      s8.sharpness == off.sharpness && s8.sharpnessCount == off.sharpnessCount && s8.sharpness > 0, s8.sharpness, off.sharpness);
+		check("focus: the window's mean is reported", s8.a6lAfLuma > 10.0f && s8.a6lAfLuma < 240.0f, s8.a6lAfLuma, 0);
+		const SwIspStats s9 = run(9);
+		check("focus on frame 9: not a statistics frame, flag and number", !s9.valid && s9.a6lFlags == SwIspStats::kA6lAfEveryFrame &&
+		      s9.a6lAfFrame == 9, s9.a6lAfFrame, 9);
+		check("focus on frame 9: same picture, same measure", s9.sharpness == s8.sharpness && s9.sharpnessCount == s8.sharpnessCount &&
+		      s9.a6lAfLuma == s8.a6lAfLuma, s9.sharpness, s8.sharpness);
+		texture(true);
+		const SwIspStats s10 = run(10);
+		check("focus on frame 10: a blurred picture measures less than a tenth", !s10.valid && s10.a6lAfFrame == 10 &&
+		      s10.sharpnessCount == s8.sharpnessCount && s10.sharpness * 10 < s8.sharpness, s10.sharpness, s8.sharpness / 10.0);
+		check("focus on frame 10: same brightness", std::fabs(s10.a6lAfLuma / s8.a6lAfLuma - 1.0f) < 0.02f, s10.a6lAfLuma, s8.a6lAfLuma);
+		const std::array<uint32_t, SwIspStats::kYHistogramSize> h8 = s8.yHistogram;
+		check("focus on frame 10: the histogram and sums of the last statistics frame are untouched",
+		      s10.yHistogram == h8 && s10.sum_.g() == s8.sum_.g(), 0, 0);
+		stats.setA6lAfEveryFrame(false);
+		st = run(13);
+		check("focus: off again, nothing on frame 13", !st.valid && st.a6lFlags == 0, st.a6lFlags, 0);
 	}
 #endif
 

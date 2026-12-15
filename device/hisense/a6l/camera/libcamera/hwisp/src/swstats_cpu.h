@@ -80,6 +80,20 @@ public:
 		lscGain_ = gain;
 		lscQuantile_ = highlightQuantile;
 	}
+	/*
+	 * A6L round 2 (0126): the tone curve follows the exposure control while streaming (live) and the gain of the
+	 * curve the next frame was made with; reported in SwIspStats (kA6lToneLive, a6lToneGain).
+	 */
+	void setA6lTone(bool live, float gain)
+	{
+		toneLive_ = live;
+		toneGain_ = gain;
+	}
+	/*
+	 * A6L round 2 (0126): the focus measure on every frame, not only on the statistics frames (NV12 input only).
+	 * Frames between two statistics frames then carry sharpness, sharpnessCount and a6lAfLuma and nothing else.
+	 */
+	void setA6lAfEveryFrame(bool on) { afEvery_ = on; }
 
 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
 	{
@@ -140,6 +154,10 @@ private:
 
 	void processBayerFrame2(MappedFrameBuffer &in);
 	void processNv12Frame(MappedFrameBuffer &in);
+	/* A6L round 2 (0126) */
+	void a6lFocusMeasure(const uint8_t *yPlane, double &sharpSum, uint32_t &sharpCount, double &lumaSum,
+			     uint32_t &lumaCount) const;
+	void processNv12Focus(MappedFrameBuffer &in);
 
 	/* A6L hw-ISP NV12 statistics state */
 	std::array<float, 256> yuvLin_{};
@@ -156,6 +174,12 @@ private:
 	float lscGain_ = 1.0f;		/* A6L 0125 */
 	float lscQuantile_ = 0.0f;	/* A6L 0125: 0 = the default of a6l_lsc_stats.h */
 	std::vector<uint32_t> lscFine_;	/* A6L 0125: fine luminance histogram of the frame being processed */
+	/* A6L round 2 (0126) */
+	bool toneLive_ = false;
+	float toneGain_ = 1.0f;
+	bool afEvery_ = false;
+	bool afMeasured_ = false;	/* the focus fields of the frame being finished were measured */
+	float afLuma_ = 0.0f;
 
 	processFrameFn processFrame_;
 

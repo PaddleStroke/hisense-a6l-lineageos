@@ -60,6 +60,13 @@ constexpr uint32_t kCidIspLsc = kCidIspBase + 7;
 /* camss 0008 (A6L 0125): read-only bit mask of what the driver does right now (bits: a6l_lsc.h kState*) */
 constexpr uint32_t kCapState = 0x8;
 constexpr uint32_t kCidIspState = kCidIspBase + 9;
+/* A6L round 2 (0126, camss 0009) */
+constexpr uint32_t kCapLutLive = 0x10;
+constexpr uint32_t kStateLutLive = 0x40;
+constexpr uint32_t kCidIspLutLive = kCidIspBase + 10;
+constexpr uint32_t kCidIspLutState = kCidIspBase + 11;
+/* how the tone curve follows the exposure control's wish (a6l_tone_follow.h) */
+constexpr a6l_tone::FollowTuning kToneFollow{};
 /*
  * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
  * session now starts from this fixed strength (the module's own boot default) instead of what the previous session
@@ -594,6 +601,41 @@ bool A6lVfeIspControls::readLut(std::array<uint16_t, 512> &lut, int &mode) const
 	return true;
 }
 
+/* A6L round 2 (0126) */
+bool A6lVfeIspControls::hasLutLive() const
+{
+	return fd_ >= 0 && hasLut_ && (caps_ & kCapLutLive);
+}
+
+bool A6lVfeIspControls::setLutLive(bool on)
+{
+	if (!hasLutLive())
+		return false;
+	struct v4l2_control c = {};
+	c.id = kCidIspLutLive;
+	c.value = on ? 1 : 0;
+	if (ioctl(fd_, VIDIOC_S_CTRL, &c) < 0) {
+		LOG(Debayer, Warning) << "A6L_TONE: the live LUT control failed: " << strerror(errno);
+		return false;
+	}
+	return true;
+}
+
+bool A6lVfeIspControls::readLutState(std::array<uint32_t, 4> &state) const
+{
+	if (!hasLutLive())
+		return false;
+	struct v4l2_ext_control c = {};
+	c.id = kCidIspLutState;
+	c.size = sizeof(state);
+	c.p_u32 = state.data();
+	struct v4l2_ext_controls cs = {};
+	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
+	cs.count = 1;
+	cs.controls = &c;
+	return ioctl(fd_, VIDIOC_G_EXT_CTRLS, &cs) == 0;
+}
+
 bool A6lVfeIspControls::readNoise(int &nr) const
 {
 	if (fd_ < 0 || !hasNr_)
@@ -871,6 +913,7 @@ void DebayerHwIsp::setA6lTuning(const std::string &tuningFile)
 		tone_.blackPoint = std::clamp(adj["blackPoint"].get<float>().value_or(0.0f), 0.0f, 0.1f);
 	}
 	tone_.valid = true;
+	toneYaml_ = tone_;
 	LOG(Debayer, Info) << "A6L_HWISP: 0115 tuning tone gamma " << tone_.gamma << " contrast " << tone_.contrast
 			   << " blackPoint " << tone_.blackPoint << " (" << tuningFile << ")";
 }
@@ -973,6 +1016,39 @@ int DebayerHwIsp::configure(const StreamConfiguration &inputCfg,
 	 */
 	toeOverride_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_TOE", "persist.vendor.a6l.hwisp.toe", -1), -1, 1000);
 	softToe_ = a6lKnob("LIBCAMERA_A6L_HWISP_SOFTTOE", "persist.vendor.a6l.hwisp.softtoe", 1) != 0;
+	/*
+	 * A6L round 2 (0126): persist.vendor.a6l.hwisp.tone (percent, default 0 = off): the tone curve follows the
+	 * exposure control while streaming. The kernel (camss 0009) loads a LUT into a running stream only when asked
+	 * here; with the switch at 0 the request is withdrawn and everything is as before. A kernel with that patch
+	 * is followed by its LUT generations, never by the sysfs parameter.
+	 */
+	toneKnob_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_TONE", "persist.vendor.a6l.hwisp.tone", 0), 0, 200);
+	/*
+	 * persist.vendor.a6l.hwisp.look (percent, default 0): a little more contrast and a black point on the
+	 * tuning file's tone (a6l_look.h; the IPA module applies the same to its parameters and adds saturation).
+	 */
+	lookKnob_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LOOK", "persist.vendor.a6l.hwisp.look", 0), 0, 200);
+	if (toneYaml_.valid) {
+		const a6l_look::Tone lk = a6l_look::apply({ toneYaml_.contrast, toneYaml_.blackPoint, 1.0f }, lookKnob_);
+		tone_ = toneYaml_;
+		tone_.contrast = lk.contrast;
+		tone_.blackPoint = lk.blackPoint;
+		if (lookKnob_ > 0)
+			LOG(Debayer, Info) << "A6L_LOOK: switch " << lookKnob_ << ": contrast " << toneYaml_.contrast << " -> "
+					   << tone_.contrast << ", blackPoint " << toneYaml_.blackPoint << " -> " << tone_.blackPoint;
+	}
+	const bool lutLiveCap = controls_->hasLutLive();
+	bool toneAsked = false;
+	if (lutLiveCap) {
+		liveLut_ = false;
+		toneAsked = controls_->setLutLive(toneKnob_ > 0) && toneKnob_ > 0;
+	}
+	/* the lift of the last session stays only for a quick restart with the switch still on */
+	if (own_.lut && !own_.boot && ownGainEv_ != 0.0 && ownBaseValid_ &&
+	    (!toneAsked || lastStopNs_ == 0 || a6lMonoNs() - lastStopNs_ > 5000000000LL)) {
+		a6l_tone::toneLut(ownGammaExp_, ownContrastExp_, ownToe_, softToe_, own_.norm, own_.lut16);
+		ownGainEv_ = 0.0;
+	}
 	if ((!own_.lut || own_.boot) && tone_.valid && controls_->hasLut()) {
 		a6l_tone::tuningLut(tone_, toeOverride_, softToe_, own_.norm, own_.lut16);
 		own_.lut = own_.boot = true;
@@ -1014,6 +1090,33 @@ int DebayerHwIsp::configure(const StreamConfiguration &inputCfg,
 	stats_->setA6lAeMeter(aeMeter_);
 	stats_->setA6lRobustAwb(a6lKnob("LIBCAMERA_A6L_HWISP_AWB", "persist.vendor.a6l.hwisp.awb", 0) != 0 ? 1 : 0);
 	stats_->setA6lFlags(0);
+	/* A6L round 2 (0126): whether the kernel follows is read at the first frame (it reports it while streaming) */
+	ownStart_ = ownWrite == a6l_tone::StartWrite::Written;
+	lutFollow_ = false;
+	lutBusy_ = false;
+	lutPending_ = -1;
+	toneStateDue_ = lutLiveCap;
+	toneStateTries_ = 0;
+	toneWrites_ = 0;
+	toneLogs_ = 0;
+	toneUncertain_ = 0;
+	follower_.reset(ownStart_ ? ownGainEv_ : 0.0);
+	stats_->setA6lTone(false, 1.0f);
+	/*
+	 * persist.vendor.a6l.hwisp.affast (default 0): the focus measure on every frame (the IPA reads the same
+	 * switch and then focuses on them); .lightsharp (percent, default 100; 0 = the plain copy of 0116): a light
+	 * sharpening of preview-only frames (a6l_preview_sharp.h).
+	 */
+	afEvery_ = a6lKnob("LIBCAMERA_A6L_HWISP_AFFAST", "persist.vendor.a6l.hwisp.affast", 0) != 0 ? 1 : 0;
+	stats_->setA6lAfEveryFrame(afEvery_ != 0);
+	lightSharp_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LIGHTSHARP", "persist.vendor.a6l.hwisp.lightsharp", 100), 0, 200);
+	lastLightSharp_ = -1;
+	LOG(Debayer, Info) << "A6L_HWISP: round 2 switches: tone " << toneKnob_
+			   << (toneKnob_ == 0 ? " (off)" : lutLiveCap ? (toneAsked ? " (asked the kernel for live LUT loads)"
+									       : " (the kernel refused the request)")
+							     : " (kernel without live LUT loads: no effect)")
+			   << ", focus measure " << (afEvery_ ? "on every frame" : "on statistics frames")
+			   << ", preview sharpening " << lightSharp_ << "%";
 	timed_.clear();
 	lastTs_ = 0;
 	lastSeq_ = 0;
@@ -1165,7 +1268,8 @@ void DebayerHwIsp::applyParams(const DebayerParams &params)
 					return false;
 		return true;
 	};
-	if (lastParams_ &&
+	/* A6L round 2 (0126): with a LUT that follows, every frame may bring a step of the tone curve */
+	if (!lutFollow_ && lastParams_ &&
 	    lastParams_->blackLevel == params.blackLevel && lastParams_->gains == params.gains &&
 	    lastParams_->gamma == params.gamma && lastParams_->contrastExp == params.contrastExp &&
 	    sameMatrix(lastParams_->combinedMatrix, params.combinedMatrix))
@@ -1195,6 +1299,9 @@ void DebayerHwIsp::applyParams(const DebayerParams &params)
 		s.toe = b < 0.99f ? std::clamp(k / (1.0f - b), 0.0f, 0.2f) : 0.0f;
 		if (toeOverride_ >= 0)
 			s.toe = toeOverride_ / 10000.0f;	/* A6L 0112 */
+		/* round 2: rounding noise of the solve above must not make a new LUT (each one is loaded now) */
+		if (lutFollow_)
+			s.toe = std::round(s.toe * 10000.0f) / 10000.0f;
 	}
 	s.gains = params.gains;
 	s.ccm = params.combinedMatrix;
@@ -1216,10 +1323,37 @@ void DebayerHwIsp::applyParams(const DebayerParams &params)
 	 * has an infinite slope at 0 and turned the dark floor (veil, black plastic) into 25-35 codes.
 	 */
 	std::array<uint16_t, 512> lut;
-	a6l_tone::toneLut(static_cast<double>(params.gamma), params.contrastExp, s.toe, softToe_, s.lutNorm, lut);	/* A6L 0115 */
+	/*
+	 * A6L round 2 (0126): the tone gain. One step of the follower towards the exposure control's wish (towards
+	 * no lift when the switch is off), at most one LUT per kToneFollow.minInterval frames and none while the
+	 * last one is not certainly in use; a change of the base curve waits for the same conditions.
+	 */
+	const a6l_tone::Follower followerBefore = follower_;
+	double gainEv = 0.0;
+	bool lutLoad = false;
+	if (lutFollow_ && controls_ && controls_->valid() && controls_->hasLut()) {
+		follower_.step(toneKnob_ > 0 ? static_cast<double>(params.a6lToneGain) : 1.0, frames_, lutBusy_, kToneFollow);
+		gainEv = follower_.appliedEv;
+	}
+	a6l_tone::toneLut(static_cast<double>(params.gamma), params.contrastExp, s.toe, softToe_, s.lutNorm, lut,
+			  std::exp2(gainEv));	/* A6L 0115 */
+	if (lutFollow_ && controls_ && controls_->valid() && controls_->hasLut()) {
+		if (!own_.lut || lut != own_.lut16) {
+			if (!own_.lut || follower_.mayWrite(frames_, lutBusy_, kToneFollow)) {
+				lutLoad = true;
+			} else {
+				/* not now: keep the LUT that is loaded */
+				lut = own_.lut16;
+				s.lutNorm = own_.norm;
+				gainEv = ownGainEv_;
+			}
+		}
+	}
 
-	if (!controls_ || !controls_->valid() || ctrlFailures_ >= 3)
+	if (!controls_ || !controls_->valid() || ctrlFailures_ >= 3) {
+		follower_ = followerBefore;
 		return;
+	}
 	if (!controls_->hasLut())
 		srgbLut(s.lutNorm);	/* the kernel keeps its sRGB table */
 	const int64_t t0 = a6lMonoNs();
@@ -1232,6 +1366,42 @@ void DebayerHwIsp::applyParams(const DebayerParams &params)
 			own_.lut16 = lut;
 			own_.lut = true;
 			own_.boot = false;
+			/* round 2: its tone gain, and what rebuilds it without the gain */
+			ownGainEv_ = gainEv;
+			ownGammaExp_ = static_cast<double>(params.gamma);
+			ownContrastExp_ = params.contrastExp;
+			ownToe_ = s.toe;
+			ownBaseValid_ = true;
+		}
+		if (lutLoad) {
+			/* the kernel loads it when its bank guard allows; remember its generation */
+			std::array<uint32_t, 4> ls{};
+			if (!controls_->readLutState(ls)) {
+				lutBusy_ = true;	/* unknown: no further LUT before the state can be read again */
+			} else if (ls[0] == lutTrack_.hwGen) {
+				/* the kernel saw no change: the table equals the one it holds and the hardware uses */
+				lutSlots_[lutTrack_.now].gainEv = gainEv;
+				lutSlots_[lutTrack_.now].norm = s.lutNorm;
+			} else {
+				int slot = 0;
+				while (slot < 2 && (slot == lutTrack_.now || slot == lutTrack_.before))
+					slot++;
+				lutSlots_[slot].gen = ls[0];
+				lutSlots_[slot].gainEv = gainEv;
+				lutSlots_[slot].norm = s.lutNorm;
+				lutPending_ = slot;
+				lutPendingFrame_ = frames_;
+				lutBusy_ = true;
+			}
+			follower_.wrote(frames_);
+			toneWrites_++;
+			if (toneLogs_ < 30 || toneWrites_ % 40 == 0) {
+				toneLogs_++;
+				LOG(Debayer, Info) << "A6L_TONE frame " << frames_ << ": LUT " << toneWrites_ << " with tone gain "
+						   << gainEv << " EV (wish "
+						   << (params.a6lToneGain >= 1.0f ? std::log2(params.a6lToneGain) : -1.0f)
+						   << " EV), generation " << ls[0];
+			}
 		}
 		own_.black14 = black14;
 		own_.wb = wb;
@@ -1261,9 +1431,39 @@ void DebayerHwIsp::applyParams(const DebayerParams &params)
 		if (frames_ <= 8)
 			LOG(Debayer, Info) << "A6L_HWISP: params applied at frame " << frames_ << ": black " << black14
 					   << " toe " << s.toe << " wb " << wb[0] << "/" << wb[1] << "/" << wb[2];
-	} else if (++ctrlFailures_ >= 3) {
-		LOG(Debayer, Error) << "A6L_HWISP: ISP controls failed 3 times, stopped writing them";
+	} else {
+		follower_ = followerBefore;	/* round 2: the step was not written */
+		if (++ctrlFailures_ >= 3)
+			LOG(Debayer, Error) << "A6L_HWISP: ISP controls failed 3 times, stopped writing them";
 	}
+}
+
+/*
+ * A6L round 2 (0126): first frame of a stream: does the kernel load LUT changes into it? Its "ISP State" says so
+ * only while streaming. If it does, the stream's LUT (generation and gain) is the start of the track.
+ */
+void DebayerHwIsp::confirmTone()
+{
+	uint32_t state = 0;
+	std::array<uint32_t, 4> ls{};
+	const bool known = controls_ && controls_->readIspState(state) && controls_->readLutState(ls);
+	if (known && !(state & a6l_lsc::kStateStreaming) && ++toneStateTries_ < 3)
+		return;	/* not streaming yet in the kernel's eyes: look again at the next frame */
+	toneStateDue_ = false;
+	lutFollow_ = known && (state & a6l_lsc::kStateStreaming) && (state & kStateLutLive);
+	if (lutFollow_) {
+		lutSlots_[0].gen = ls[1];
+		lutSlots_[0].gainEv = ownStart_ ? ownGainEv_ : 0.0;
+		lutSlots_[0].norm = active_.lutNorm;
+		lutTrack_.start(ls[1], 0);
+		lutPending_ = -1;
+		follower_.reset(lutSlots_[0].gainEv);
+	}
+	LOG(Debayer, Info) << "A6L_TONE: " << (lutFollow_ ? "the kernel loads LUT changes into this stream" :
+					       known ? "no live LUT loads in this stream" : "kernel LUT state not readable")
+			   << (lutFollow_ && toneKnob_ > 0 ? ", tone curve follows the exposure control" : "")
+			   << " (switch " << toneKnob_ << ", start gain " << follower_.appliedEv << " EV, generation " << ls[1]
+			   << ")";
 }
 
 void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
@@ -1340,6 +1540,39 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 	const uint32_t seq = input->metadata().sequence;
 	const bool statsFrame = frame % SwStatsCpu::kStatPerNumFrames == 0;
 	bool timedUsed = false, uncertain = false;
+	/*
+	 * A6L round 2 (0126): the LUT of this frame, from the kernel's LUT state (which generation the hardware uses
+	 * since which frame) and the frame's sequence number.
+	 */
+	const a6l_tone::ToneLutNorm *frameLut = nullptr;
+	bool lutEither = false;
+	float frameToneGain = 1.0f;
+	if (toneStateDue_)
+		confirmTone();
+	if (lutFollow_) {
+		std::array<uint32_t, 4> ls{};
+		if (controls_->readLutState(ls) && ls[1] != lutTrack_.hwGen) {
+			int slot = lutPending_ >= 0 ? lutPending_ : lutTrack_.now;
+			for (int i = 0; i < 3; i++)
+				if (lutSlots_[i].gen == ls[1] && (i == lutPending_ || i == lutTrack_.now))
+					slot = i;
+			lutTrack_.observe(ls[1], ls[2], slot);
+			if (lutPending_ >= 0 && lutSlots_[lutPending_].gen == ls[1])
+				lutPending_ = -1;
+		}
+		const a6l_tone::LutTrack::Which which = lutTrack_.which(seq);
+		const LutSlot &slot = lutSlots_[which == a6l_tone::LutTrack::Which::Before ? lutTrack_.before : lutTrack_.now];
+		lutEither = which == a6l_tone::LutTrack::Which::Either;
+		toneUncertain_ += lutEither && statsFrame;
+		frameLut = &slot.norm;
+		frameToneGain = static_cast<float>(std::exp2(slot.gainEv));
+		lutBusy_ = lutPending_ >= 0 || !lutTrack_.settled(lutTrack_.hwGen, seq);
+		/* a LUT the kernel never loads: nothing more is written, the statistics keep the LUT in use */
+		if (lutPending_ >= 0 && frames_ - lutPendingFrame_ == 90)
+			LOG(Debayer, Warning) << "A6L_TONE: LUT generation " << lutSlots_[lutPending_].gen
+					      << " not loaded after 90 frames (hardware at " << lutTrack_.hwGen
+					      << "): the tone curve stays as it is";
+	}
 	int64_t interval = 33333333;
 	if (assoc_ && !timed_.empty() && ts > 0) {
 		if (lastTs_ > 0 && ts > lastTs_ && seq > lastSeq_) {
@@ -1387,21 +1620,22 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 		lastTs_ = ts;
 		lastSeq_ = seq;
 	}
-	stats_->setA6lFlags(timedUsed ? static_cast<uint8_t>(SwIspStats::kA6lStateTimed |
-							      (uncertain ? SwIspStats::kA6lStateUncertain : 0))
-				      : 0);
+	stats_->setA6lFlags(static_cast<uint8_t>((timedUsed ? SwIspStats::kA6lStateTimed : 0) |
+						 ((timedUsed && uncertain) || lutEither ? SwIspStats::kA6lStateUncertain : 0)));
+	stats_->setA6lTone(lutFollow_ && toneKnob_ > 0, frameToneGain);
 	/* A6L 0125: first frame of a stream: is the lens shading correction really applied? */
 	if (lscStateDue_)
 		confirmLsc();
 	if (st->valid) {
+		const a6l_tone::ToneLutNorm &lutNorm = frameLut ? *frameLut : st->lutNorm;
 		std::array<float, 256> lin;
 		unsigned int j = 0;
 		for (unsigned int v = 0; v < 256; v++) {
 			const float t = v / 255.0f;
-			while (j < kLutEntries - 1 && st->lutNorm[j + 1] < t)
+			while (j < kLutEntries - 1 && lutNorm[j + 1] < t)
 				j++;
-			const float a = st->lutNorm[j];
-			const float b = j < kLutEntries - 1 ? st->lutNorm[j + 1] : 1.0f;
+			const float a = lutNorm[j];
+			const float b = j < kLutEntries - 1 ? lutNorm[j + 1] : 1.0f;
 			const float f = b > a ? std::clamp((t - a) / (b - a), 0.0f, 1.0f) : 0.0f;
 			lin[v] = (j + f) / 512.0f;
 		}
@@ -1508,6 +1742,18 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 		chromaPass_.resize(static_cast<size_t>(uvRows) * w);
 	uint8_t *const uvOut = chroma2 > 0 ? chromaPass_.data() : dstUV;
 	const size_t uvOutStride = chroma2 > 0 ? w : outStride;
+	/* A6L round 2 (0126): light sharpening of preview-only frames instead of the plain copy */
+	const a6l_preview::Params lightSharp =
+		light && sharpScale_ > 0 ? a6l_preview::params(params.analogueGain, lightSharp_ * sharpScale_ / 100)
+					 : a6l_preview::Params{};
+	if (light && lightSharp.amountQ6 != lastLightSharp_) {
+		if (lastLightSharp_ < 0 || frames_ % 150 == 0) {
+			LOG(Debayer, Info) << "A6L_HWISP: preview sharpening " << lightSharp.amountQ6 << "/64 coring "
+					   << lightSharp.th16 << "/16 (gain " << params.analogueGain << ", switch " << lightSharp_
+					   << "%)";
+			lastLightSharp_ = lightSharp.amountQ6;
+		}
+	}
 	const unsigned int nParts = std::clamp(threads_, 1U, 8U);
 	std::vector<std::array<uint32_t, 256>> hists(useDetail && detailMode_ == 2 ? nParts : 0);
 	for (auto &hh : hists)
@@ -1524,6 +1770,13 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 		}
 		for (unsigned int y = y0; y < y1 && (!useDetail || light); y++) {
 			const uint8_t *c = srcY + static_cast<size_t>(y) * inputStride_;
+			if (light && lightSharp.amountQ6 > 0 && y >= 2 && y + 2 < h) {
+				a6l_preview::sharpenRow(c - 2 * inputStride_, c, c + 2 * inputStride_, dstY + y * outStride, w,
+							lightSharp);
+				if (hist && (y & 7) == 0)
+					a6lNoiseHistRow(srcY, inputStride_, w, h, y, hist);
+				continue;
+			}
 			if (light || sharpQ8 <= 0 || y == 0 || y + 1 >= h || w < 3) {
 				memcpy(dstY + y * outStride, c, w);
 				if (hist && (y & 7) == 0)
@@ -1878,6 +2131,13 @@ void DebayerHwIsp::stop()
 {
 	LOG(Debayer, Info) << "A6L_HWISP: stop after " << frames_ << " frames";
 	LOG(Debayer, Info) << "A6L_HWISP: 0116 frames full " << fullFrames_ << " light " << lightFrames_;
+	/* A6L round 2 (0126) */
+	lastStopNs_ = a6lMonoNs();
+	if (lutFollow_)
+		LOG(Debayer, Info) << "A6L_TONE: " << toneWrites_ << " LUTs loaded in this stream, last tone gain "
+				   << follower_.appliedEv << " EV, " << toneUncertain_
+				   << " statistics frames left out around a LUT switch";
+	lutFollow_ = false;
 	if (assoc_ && statsFrames_)
 		LOG(Debayer, Info) << "A6L_HWSTATE summary: " << statsFrames_ << " stats frames, " << writes_
 				   << " state writes, " << uncertainFrames_ << " uncertain, " << modelDiffFrames_

@@ -56,6 +56,9 @@ g++ -std=c++17 -O1 -Wall -Wextra -I"$H/../src" -o "$B/test_abf" "$H/test_abf.cpp
 g++ -std=c++17 -O1 -Wall -Wextra -I"$H/../src" -o "$B/test_awb_locus" "$H/test_awb_locus.cpp"
 "$B/test_awb_locus"
 cmp "$H/../src/a6l_abf.h" "$T/src/libcamera/software_isp/a6l_abf.h" || { echo "a6l_abf.h of the tree differs from hwisp/src"; exit 1; }
+# round 2 (kernel 0009, libcamera 0126 and 0127): tone curve that follows the scene, focus sample on every frame,
+# preview sharpening, look switch; each new test also against weakened code
+bash "$H/run-round2.sh" "$T" "$B"
 gcc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
     -I"$K/tests/shim" -I"$K/src" -o "$B/test_isp" "$K/tests/test_isp.c" -lm
 X=${A6L_EXTRACTED:-$A6L/firmware/extracted}

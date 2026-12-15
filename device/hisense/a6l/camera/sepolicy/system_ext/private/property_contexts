@@ -6,3 +6,8 @@ persist.vendor.a6l.hwisp.lsc.ae     u:object_r:a6l_hwisp_switch_prop:s0 exact in
 persist.vendor.a6l.hwisp.abf.live   u:object_r:a6l_hwisp_switch_prop:s0 exact int
 persist.vendor.a6l.hwisp.abf.stock  u:object_r:a6l_hwisp_switch_prop:s0 exact int
 persist.vendor.a6l.hwisp.awblocus   u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.tone       u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.affast     u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.look       u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.lightsharp u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.aeclip     u:object_r:a6l_hwisp_switch_prop:s0 exact int

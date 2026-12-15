@@ -32,8 +32,9 @@ struct v4l2_subdev;
 #define A6L_ISP_CAP_LSC			0x2	/* ISP Lens Shading Mesh is implemented */
 #define A6L_ISP_CAP_NOISE_PROFILE	0x4	/* ISP Noise Profile is implemented */
 #define A6L_ISP_CAP_STATE		0x8	/* patch 0008: ISP State is implemented */
+#define A6L_ISP_CAP_LUT_LIVE		0x10	/* patch 0009: ISP Live LUT and ISP LUT State are implemented */
 #define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC | A6L_ISP_CAP_NOISE_PROFILE | \
-					 A6L_ISP_CAP_STATE)
+					 A6L_ISP_CAP_STATE | A6L_ISP_CAP_LUT_LIVE)
 /* patch 0006: u16[4 x 221] = R, Gr, Gb, B meshes of 17 x 13 gains, Q12 (4096 = 1.0 .. 32767) */
 #define A6L_CID_ISP_LSC_MESH		(A6L_CID_ISP_BASE + 7)
 #define A6L_ISP_LSC_MESH_ENTRIES	884
@@ -66,7 +67,28 @@ struct v4l2_subdev;
 #define A6L_ISP_STATE_LSC_LIVE		0x08	/* ... and a new mesh is applied while it streams */
 #define A6L_ISP_STATE_ABF_ON		0x10	/* this stream runs with the ABF on */
 #define A6L_ISP_STATE_ABF_PROFILE	0x20	/* ... and its table comes from the ISP Noise Profile control */
-#define A6L_ISP_STATE_ALL		0x3f
+#define A6L_ISP_STATE_LUT_LIVE		0x40	/* patch 0009: a LUT written while this stream runs is loaded into it */
+#define A6L_ISP_STATE_ALL		0x7f
+/*
+ * Patch 0009: the RGB LUT follows the ISP Gamma LUT control while streaming, when user space asks for it here (1)
+ * and the module parameter a6l_isp_live_lut allows it (2 = when asked, the default; 1 = always; 0 = never). An older
+ * libcamera never writes this control and keeps the behaviour it expects: a LUT written while streaming is
+ * programmed at the next stream start.
+ */
+#define A6L_CID_ISP_LUT_LIVE		(A6L_CID_ISP_BASE + 10)
+/*
+ * Patch 0009: read-only u32[4], which LUT the hardware uses, so that user space can tell by the buffer sequence
+ * number which frames were produced with which LUT:
+ *   [0] generation of the stored LUT: one more at every write of ISP Gamma, and of ISP Gamma LUT in gamma mode 2
+ *   [1] generation the hardware was last told to use (stream start, or the bank switch of a live load)
+ *   [2] frames the pixel output had completed in this stream when that was written (0 at stream start)
+ *   [3] frames completed now (0 without a stream)
+ * A buffer's sequence number is the value that counter had before the frame's completion was counted. Frames up to
+ * sequence [2] were produced with the previous LUT, frames from [2] + 3 on with generation [1]; [2] + 1 and
+ * [2] + 2 may be either.
+ */
+#define A6L_CID_ISP_LUT_STATE		(A6L_CID_ISP_BASE + 11)
+#define A6L_ISP_LUT_STATE_ENTRIES	4
 
 #define A6L_ISP_LUT_ENTRIES		512
 #define A6L_ISP_ABF_LUT_ENTRIES		64
@@ -86,6 +108,17 @@ struct vfe48_isp {
 	u8 pattern;		/* ISP_BAYER_* start pixel pattern of the sink format */
 	u8 gamma;		/* 0 = RGB LUT module off, 1 = sRGB LUT, 2 = custom LUT control */
 	u8 gamma_bank;		/* RGB LUT bank currently selected */
+	/* Patch 0009: RGB LUT reload while streaming (the other bank, then the bank select, under the bank guard) */
+	u8 lut_live_req;		/* ISP Live LUT control */
+	bool gamma_dirty;		/* LUT or gamma mode changed since the selected bank was loaded */
+	unsigned long gamma_bank_jiffies;	/* when the LUT bank was last selected */
+	u32 gamma_bank_seq;		/* frame counter of the PIX output at that moment */
+	u32 lut_gen;			/* generation of the stored LUT / gamma mode */
+	u32 lut_gen_hw;			/* generation the hardware was last told to use */
+	u32 lut_seq_hw;			/* frame counter when it was told */
+	u32 lut_load_gen;		/* generation of the snapshot below */
+	u32 stream_gen;			/* one more at every stream start: a load never continues into another stream */
+	u16 lut_load[A6L_ISP_LUT_ENTRIES];	/* snapshot being loaded (the control may change between the chunks) */
 	u16 black;		/* BLS offset, 14-bit pipeline units (RAW10 code x 16) */
 	u16 wb[3];		/* R, G, B white balance gains, Q7 */
 	u16 dgain;		/* digital gain in DEMUX, Q10 (1024 = 1.0) */

@@ -115,6 +115,145 @@ does not cover: `debayer_hwisp.cpp` itself is not run on the host (the decision 
 and tested in `test_lsc.cpp`, 48 checks; the calls around it are only compiled), and the real control loop over
 several frames.
 
+## 15 Dec 2026: second picture-quality round (kernel 0009, 0126, 0127)
+
+Written after the owner compared rel8 with the stock phone: backlit scenes darker than stock, slower focus, colours a
+little flat, live view softer. No phone was available: everything below is host-tested, simulated or
+cross-compiled, and **nothing of it has run on a phone**. Every change has a switch; with the defaults only the
+preview sharpening is active.
+
+- `patches/0126` (core tree, after 0125) and `patches/0127` (IPA tree, after 0124; the IPA module changes and must
+  be signed again by the owner). Both carry the two shared headers `debayer_params.h` and `swisp_stats.h`, which
+  must be the same in both trees. Kernel: `../../../kernel/camera/hwisp/patches/0009` (module "m9").
+- New sources: `src/a6l_tone_follow.h` (core: steps of the tone curve, which LUT made a frame),
+  `src/a6l_preview_sharp.h`, `src/a6l_look.h` (same file in both trees), and copies of the IPA tree's
+  `a6l_tone_ae.h`, `a6l_af_fast.h`, `af_search.h`, `a6l_aeawb.h` for the host tests (`run-round2.sh` compares them
+  with an IPA tree named by `A6L_IPA_TREE`). `src/a6l_lut_session.h` is now the tree's file with the tone gain.
+- `src/R14-TREE-SHA256SUMS` still describes the r14 tree; it was not redone for this round.
+
+### A. Tone curve that follows the scene (`tone`, default 0 = off)
+
+Before: one tone LUT per stream and an exposure that may go at most `highlightMaxCut` (0.5 EV) under the mean
+target, so a window clips, and what the mean does to a room in front of it nothing gives back.
+
+Now, with the switch on and a kernel module with patch 0009 (the core asks for live LUT loads through the new
+control and says so in the log; with an older module the switch has no effect):
+
+- The exposure control (`a6l_tone_ae.h`, called from `agc.cpp`) may cut the exposure further for clipped
+  highlights, up to `toneMaxCut` (1.3 EV), but never more than `highlightMaxCut` beyond what the tone curve of the
+  frame it is looking at already gives back, and it holds the exposure down while the curve is still on its way
+  back (no dip and no flash). When the median of the picture is under half its mean (backlit) it raises the
+  exposure by up to `toneBacklightExposure` (2 EV) and asks for up to `toneBacklightMax` (0.7 EV) of lift. The
+  measured cut and backlight are smoothed and held inside a band of `toneHold` (0.12 EV), so a scene that stands
+  still gives an exposure and a curve that stand still. All of it fades out between analogue gain 4 and 12.
+- The wish goes to the core as a tone gain G: the LUT becomes the session's curve read at G x / (1 + (G - 1) x)
+  (shadows and mid-tones lifted by up to G, white stays white). The core (`a6l_tone_follow.h`) moves the LUT in
+  steps of 0.04 to 0.12 EV, at least 6 frames apart, not before the kernel reports the previous LUT in use, with a
+  dead band of 0.05 EV and 0.12 EV to turn round.
+- The statistics are linearised with the LUT that made each frame: the kernel reports the generation in the
+  hardware and the frame counter at its bank switch; the two frames after a switch may be either and are left
+  out of white balance and exposure.
+
+`tests/sim_tone.cpp` runs the real headers in a model of sensor, kernel guard and scene. Its figures (reference
+surface, 8-bit output code; "today" = switch off): desk to a window 40 times brighter over 35 % of the frame: room
+2.9 today, 52.6 with the switch, never under 50.8 on the way, no flash when the window leaves; front camera, face
+before a lamp: 36 today, 102 with the switch (133 without the lamp); a still backlit scene with 3 % noise: one LUT
+in 20 s; a window appearing at once: the room ends at 74 (today 28) after settling at 64 and rising for about 3 s.
+The largest change of the picture by one LUT switch is 4.8 codes. These are properties of the model: the balance
+between room and window (`toneBacklightExposure`, `toneMaxCut`) is a guess that needs the owner's eye, and the
+share of the frame at white grows with it (1.5 % to 15 % in the first scene).
+
+Not done: face detection or any metering window; local tone mapping; the stock tone data was not used.
+Found on the way: front and wide have `clipBoost: 3.0` (main was set to 1.0 on 12 Oct because a small blown-out
+window blacked out the room); in the simulation that is what takes the face before a lamp from 134 to 36. The
+switch `aeclip` (tenths; default -1 = the tuning file) overrides it at run time: `aeclip 10` is the main camera's
+value. With `tone` on the boost only counts inside the bounded cut.
+
+### B. Focus (`affast`, default 0 = off)
+
+How long a refocus takes today, from the code (`af.cpp`, `af_search.h`, main tuning; 30 frames a second, one focus
+sample per statistics frame = every 4th frame = 133 ms): noticing the change needs the median of 5 samples to cross
+(3 samples) and then 6 medians in a row, about 8 samples = 1.07 s (0.8 s when the brightness changed too); then up
+to 4 samples (0.53 s) until two medians agree; the local climb takes 8 frames per lens position (settle, 2
+samples), typically 2 or 3 positions = 0.5 to 0.8 s. Together 1.6 to 2.4 s; when the local climb fails, a full
+sweep follows (5 or 6 coarse positions of 4 frames, 3 fine ones of 8 frames) = about 1.5 s more. Most of the time
+is waiting for samples, not moving the lens.
+
+With the switch the core measures the focus window on every frame (`swstats_cpu.cpp`, same arithmetic, tagged
+with the frame number) and the IPA module uses those samples: 1 = while watching a focused scene (median of 7
+frames, 9 in a row, about 0.4 s instead of 1.07 s), the search as today; 2 = in the search too (3 samples per
+position, 6 frames instead of 8); 3 = and 3 frames of settling instead of 4.
+
+`tests/sim_af.cpp` (the real search, a model of the glue, lens and noise; 400 sessions per row). Refocus after a
+pan, median, mid noise: today 1.27 s (far to near) and 1.80 s (near to far); switch 1: 0.87 and 1.27 s; switch 2:
+0.73 and 1.03 s; switch 3: 0.67 and 0.93 s, with the same accuracy, **if the noise of the measure is independent
+from frame to frame**. That is not known: the only logs are 133 ms apart. If the noise is the same for four
+frames (the other bound), every level of the switch costs accuracy and stability in the simulation (rescans on a
+still scene 0.5 to 0.7 a minute against 0, lens further than 20 DAC from the peak at the end in 6 to 15 % of the
+pans against 0 to 6 %) for the same gain in time. With the switch on the IPA logs the spread and the frame-to-frame
+correlation of the measure at a still lens (`A6L_AF_FAST noise ...`): that line decides which level is right.
+The lens model (there two frames after the move) and the 3-frame settle of level 3 are not measured either.
+
+Phase detection: the stock phone uses it on the main sensor. Here the sensor driver
+(`kernel/camera/imx576_a6l.c`) has three modes whose register tables are the stock ones; each writes 0x3e20 = 1
+and 0x3e37 = 1, which on related Sony sensors are the phase-detection output settings (from memory of those
+sensors' drivers, not verified for this one). So the sensor may already be sending phase data on a second CSI-2
+data type, but nothing exposes it: the driver has one source pad, one media bus code and no frame descriptor, the
+camss path of this port captures the picture's data type into one video node, and no code reads phase pixels.
+Using it needs the data type and layout of that output, a second capture path (an RDI line of camss) for it, the
+calibration (the stock phone's is in its proprietary tuning) and a phase-to-defocus algorithm: not small, not
+started.
+
+### C. Colour and contrast (`look`, percent, default 0 = off)
+
+From the tuning files and the tone code, not from pictures (there are no picture pairs): front and wide use
+gamma 3.2 with contrast 1.3 and no black point. Without a black point the LUT has no toe, so a level of 2 % of
+the range is shown at code 39 (main, with black point 0.012: about 8): lifted, grey shadows are the most likely
+reason those two look flat. Main: stock matrices with saturation 1.15 and contrast 1.125; nothing stands out, a
+little more of both is a matter of taste. `a6l_look.h` at 100: contrast + 0.03, saturation + 5 %, black point at
+least 0.003 (which on front and wide brings the toe in: 2 % goes to about code 17, mid-grey from 122 to 110).
+Other values scale the contrast and saturation; the toe is there at any value above 0. A proposal to look at.
+
+### D. Preview sharpening (`lightsharp`, percent, default 100 = on; 0 = the plain copy of 0116)
+
+`a6l_preview_sharp.h`: c + amount x core(c - blur) with a 3 x 3 kernel on pixels two apart: it lifts detail of
+about four pixels (two on the screen after the HAL's scaling), leaves the pixel-to-pixel pattern and anything
+under 1.5 codes alone, and limits a fringe to 5 codes. Amount 0.55 up to gain 2, 0.2 at gain 16. Saved pictures
+are untouched. Cost: 2.65 ms for a 2880 x 2156 frame on one core of the build machine (vectorised; the phone's
+compiler vectorises it too, checked in the arm64 object, and the arm64 build passes the test under qemu). On the
+phone that is an estimate of 13 to 20 ms of one fast core, split over the four copy threads about 4 to 6 ms per
+preview frame of a 33 ms period. Not measured on the phone: if the live view stutters or the phone gets warmer,
+set `lightsharp` to 0.
+
+### Round 2 switches
+
+Read at every camera open, like the others (`persist.vendor.a6l.hwisp.`; all five have an exact-name entry in
+`camera/sepolicy/system_ext/private/property_contexts`):
+
+| Property | Default | Values |
+|---|---|---|
+| `tone` | 0 | percent of the full strength; 100 to try. Needs kernel module m9, new `libcamera.so` and the new IPA module. |
+| `affast` | 0 | 1 watching, 2 and the search, 3 and the shorter settle. Needs new `libcamera.so` and the new IPA module. |
+| `look` | 0 | percent; 100 to try. Core and IPA module. |
+| `lightsharp` | 100 | percent; 0 = off. Core only. |
+| `aeclip` | -1 | tenths of `clipBoost`; -1 = the tuning file (main 1.0, front and wide 3.0). IPA module only. |
+
+Log lines (`logcat | grep A6L_`): `A6L_HWISP: round 2 switches: ...` at every open; `A6L_TONE: the kernel loads LUT
+changes into this stream ...`, `A6L_TONE frame N: LUT n with tone gain x EV ...`, `A6L_TONE: n LUTs loaded in this
+stream ...` (core) and `A6L_TONE frame N cut wanted ...` (IPA); `A6L_AF_FAST: switch ...` and `A6L_AF_FAST noise
+...`; `A6L_LOOK: switch ...`; `A6L_HWISP: preview sharpening N/64 ...`.
+
+Partial sets (read from the code, not tried): new `libcamera.so` with the installed IPA module: `tone`, `affast`
+and `look` (its saturation part) do nothing or half; the shared structures keep their size (the new statistics
+fields sit in former padding, the new parameter is appended and reads 0 = no wish). New IPA module with the old
+`libcamera.so`: the flags are never set, so tone and fast focus stay off. Kernel m8: `tone` logs "kernel without
+live LUT loads: no effect".
+
+Tests: `tests/run-round2.sh`, called by `run-tests.sh`: `test_tone.cpp` (119 checks), `sim_tone.cpp` (32),
+`sim_af.cpp` (64), `test_preview_sharp.cpp` (15), 25 more checks in `test_stats_lsc.cpp` (structure layout, tone
+flag, focus measure on the frames between) and the kernel's section G. Each is also built against weakened code
+(nine variants for the tone path, one each for the others) and must then fail on a named check.
+
 ## Switches of the three new hardware features
 
 All are read at every camera open (`configure()`), so `setprop` followed by closing and opening the camera is
