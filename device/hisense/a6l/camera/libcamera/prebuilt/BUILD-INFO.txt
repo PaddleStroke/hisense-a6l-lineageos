@@ -56,3 +56,11 @@ round-6 tree rebuilds the installed 13b57fcc byte-for-byte). Core 5d048ba2, cams
 HAL 72d50342fe527ba1eccd51ca04ef45fd30fcaaeaa7f2e143cbc46dc4f9a40569
 IPA 1ab9bff398e3c34ccb3a16c638a7ad0baed2a7be511137583195259be3151762 sign 4dbeda67188a2cdf5e5ef56b765a13cc5008af8600a302ec978b6e397142a722
 8 Oct 2026: lib64/hw/camera.libcamera.so -> 0a203bd4 (camera-twostream-20261008, patch 0104: covering source for mixed-aspect preview+video)
+15 Dec 2026 (rel8): camera-iq-20261213 = r14 + 0118..0125 (lens shading from stock meshes, stock noise profiles, white
+balance hold, exposure statistics on real luminances, kernel "ISP State" control, first-run switches). One set with the
+kernel module m8 (camss 0005-0008, 49428fd7) and the three <tuning>_stock.yaml tables (not in the repository):
+hwisp/README.md, "One set, built together". Same IPA key. libcamera-base.so and soft_ipa_proxy unchanged (the 13 Dec
+build's base exports the same 2356 symbols).
+Core c50077b9fac57f29512af851a1dc334fb3009ce5183ae937aa71ddcae7156bb0
+HAL 9b7df2f65bddb8c18f8f927e1578ec7d2b1ef79e4166705f895fbf2b7cd4ed49
+IPA e25529d2cce5dfc8c992e04802e05727bbb5201db4740697e876a2ca42839cb5 sign 29064a047f3ff3bb12bf3c957ec7dab82798b15cf2d0d628ca70285731065b82

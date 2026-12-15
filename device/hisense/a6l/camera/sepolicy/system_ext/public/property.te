@@ -1,0 +1,6 @@
+# Camera first-run switches (15 Dec 2026, rel8): the six hardware-ISP switches that turn one new correction off without a
+# new image (camera/libcamera/hwisp/README.md). They must be settable with `adb shell setprop` on a release build, and
+# coredomain (the shell) may never set a vendor property type (system/sepolicy/private/property.te neverallow), so the
+# type is SYSTEM-owned and public, like a6l_dualux_ctl_prop (eink/switcher). The camera HAL only reads them
+# (camera/sepolicy/vendor/hal_camera_a6l.te). Every other persist.vendor.a6l.hwisp.* name stays vendor_a6l_prop.
+system_public_prop(a6l_hwisp_switch_prop)

@@ -1,0 +1,8 @@
+# Camera first-run switches (see ../public/property.te). Exact names only: the persist.vendor.a6l. prefix of the vendor
+# policy keeps every other name.
+persist.vendor.a6l.hwisp.lsc        u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.lsc.live   u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.lsc.ae     u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.abf.live   u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.abf.stock  u:object_r:a6l_hwisp_switch_prop:s0 exact int
+persist.vendor.a6l.hwisp.awblocus   u:object_r:a6l_hwisp_switch_prop:s0 exact int

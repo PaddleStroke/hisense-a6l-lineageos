@@ -20,6 +20,11 @@ ifneq ($(filter eink/switcher/sepolicy/vendor,$(A6L_SEPOLICY_DIRS)),)
 SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += device/hisense/a6l/eink/switcher/sepolicy/system_ext/public
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += device/hisense/a6l/eink/switcher/sepolicy/system_ext/private
 endif
+# camera first-run switches (15 Dec 2026, rel8): a system-owned property type that `adb shell` may set on a release build
+ifneq ($(filter camera/sepolicy/vendor,$(A6L_SEPOLICY_DIRS)),)
+SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += device/hisense/a6l/camera/sepolicy/system_ext/public
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += device/hisense/a6l/camera/sepolicy/system_ext/private
+endif
 # Google apps (MindTheGapps board flags, if present)
 -include vendor/gapps/arm64/BoardConfigVendor.mk
 # selinux-release (29 Sep 2026; docs/selinux-release-20260929.md): enforcing-prep policy dir + tree check (opt-in A6L_SELINUX_PREP=1),

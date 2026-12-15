@@ -36,7 +36,7 @@ grep -q "^a6l_sleepmeter.ko .*ab_always=74,56,42" $V/etc/a6l/modules/misc.txt &&
 # rom r6 (30 Sep 2026; docs/rom-r6-build-20260929.md): pins accept the v67 OR the r5-kernel build of each merged module
 pin() { case " $2 " in *" $(hs $M/$1) "*) ok "$1 = $3 ($(hs $M/$1))";; *) no "$1 sha $(hs $M/$1) (want one of $2: $3)";; esac; }
 pin ipa2_lite.ko "910daa9f 28fe7dc3" "bh2k K4 ipa4 (v67|r5)"
-pin qcom-camss.ko "4d1dc227 43c5d6ca" "camera-rom1 a6l_wm=3 (v67|r5)"
+pin qcom-camss.ko "4d1dc227 43c5d6ca 49428fd7" "camera-rom1 a6l_wm=3 (v67|r5) or hardware ISP m8 (installed kernel, rel8)"
 pin q6adm.ko "$(sha256sum < /mnt/c/Users/Pierre/Desktop/A6L/firmware/extracted/audio5-20260925/modules/q6adm.ko | cut -c1-8) 0c20a33f" "audio5 endpoint_id_2 (v67|r5 rebuild)"
 grep -q 'MultiMedia2 Mixer LPI_MI2S_TX_3" value="1"' $V/etc/mixer_paths_a6l.xml && ok "mixer: MM2 capture route on" || no "mixer MM2 route"
 sed '/<module name="r_submix"/,$d' $V/etc/audio_policy_configuration.xml | grep -q 'AUDIO_CHANNEL_IN_STEREO' && no "primary module still offers stereo input" || ok "primary module inputs mono (r_submix untouched)"

@@ -1,0 +1,3 @@
+# Camera first-run switches (see ../public/property.te): `adb shell setprop persist.vendor.a6l.hwisp.lsc 0` and reading
+# it back. Read by the camera HAL at the next camera open.
+set_prop(shell, a6l_hwisp_switch_prop)

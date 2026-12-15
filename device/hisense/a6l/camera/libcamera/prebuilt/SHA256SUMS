@@ -1,11 +1,11 @@
-3e640ec2e379490ca01aa90ea8a506b1865ca2fb8b4cb2de20821c66ee079964  ./BUILD-INFO.txt
+759adb75c40d0f5b00003f342bef4a5cbef09785b5f88b49c59b5e792bddd5d6  ./BUILD-INFO.txt
 6656bb75cf2c00e384ac353d4b3d207d84a6d2bca7e28c36829506d5aa7c6648  ./etc/libcamera/camera_hal.yaml
 90d23958434a68065d8c5072c2e10f5840a51180f4c960137ec951d8fd6f45ac  ./ipa-public-key.pem
-e3744657d409a116a14db83607557c869236b429fd4b6d9e387e137d0acd47c4  ./lib64/hw/camera.libcamera.so
+9b7df2f65bddb8c18f8f927e1578ec7d2b1ef79e4166705f895fbf2b7cd4ed49  ./lib64/hw/camera.libcamera.so
 5c3ad25ae2b5b53dc304df694250290262ba28a3a0acfc3dd0a0228b2d62a9fe  ./lib64/libcamera-base.so
-c78bfe0ac50fdaeb3d38dee66b7711867d61c2437c1ac9612672cfd0bf2120a8  ./lib64/libcamera.so
-56e026e94532b49384edc6cc9b79a29fd70b9c5ecdb09568e64515219af57478  ./lib64/libcamera/ipa/ipa_soft_simple.so
-159caac9c02637faa23de7933949e17d206c93fff50168ab6baae5e710ede336  ./lib64/libcamera/ipa/ipa_soft_simple.so.sign
+c50077b9fac57f29512af851a1dc334fb3009ce5183ae937aa71ddcae7156bb0  ./lib64/libcamera.so
+e25529d2cce5dfc8c992e04802e05727bbb5201db4740697e876a2ca42839cb5  ./lib64/libcamera/ipa/ipa_soft_simple.so
+29064a047f3ff3bb12bf3c957ec7dab82798b15cf2d0d628ca70285731065b82  ./lib64/libcamera/ipa/ipa_soft_simple.so.sign
 9f805067e79622021181f66d7ff8a2060e785efa09aae573f40bf618300000bc  ./libexec/libcamera/soft_ipa_proxy
 d454119357e3781aff2aadf909cd55006a09307ce7e919c81f8dfb705952a1a5  ./share/libcamera/ipa/simple/hi846.yaml
 7730a73165f1a209b2bead37b9cb447fb3fa53180f6aa07fd769209246976b92  ./share/libcamera/ipa/simple/hi846_hwisp.yaml

@@ -23,6 +23,9 @@ allow hal_camera_default dmabuf_system_heap_device:chr_file r_file_perms;
 # parameters /sys/module/qcom_camss/parameters/{a6l_pix,a6l_isp_live_lut} (generic sysfs: covered by the sysfs rules above).
 # Denial seen in permissive (6 Oct trial): hal_camera_default read/open/getattr/map u:object_r:vendor_a6l_prop:s0.
 get_prop(hal_camera_default, vendor_a6l_prop)
+# rel8 (15 Dec 2026): the six first-run switches are a system-owned type so that the shell may set them on a release build
+# (camera/sepolicy/system_ext/public/property.te); the HAL reads them at each camera open.
+get_prop(hal_camera_default, a6l_hwisp_switch_prop)
 
 # ---- selinux-20261010 pass 5 (round 26b full-use avc; firmware/extracted/selinux-20261010/README.md) ----
 # Gralloc client: the HAL allocates/imports its output and internal buffers through the minigbm allocator HAL and the

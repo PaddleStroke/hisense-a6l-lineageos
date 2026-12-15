@@ -43,6 +43,14 @@ VMA=${A6L_INSTALLED_KERNEL_ROOT:-/home/a6l/idn-vma-20261014}
 # (kernel/mpm/build-kernel-mpm.sh), so the Image itself is an input, pinned by hash. Before: boot ed338859 ($VMA/boot.img).
 SLEEPW=${A6L_SLEEP_KERNEL_ROOT:-/home/a6l/sleep-wake-20261124}
 MPM_IMAGE=$SLEEPW/kernel-mpm/result/Image; MPM_IMAGE_SHA=662f91f11c84e40a90e669b362946be3cab51b1d190650671c2711c63c9162ba
+# camera round (15 Dec 2026, rel8): the hardware-ISP kernel module m8 (camss 0005-0008, built against the installed
+# kernel's objects; tools/stage-rom-v2-prebuilts.sh stages it in place of the installed qcom-camss.ko) and the stock
+# tuning tables (the device maker's data, not in the repository: camera/libcamera/hwisp/README.md). One set with the
+# library in camera/libcamera/prebuilt; a release without the whole set is refused.
+CAMSS_M8=$R/firmware/extracted/camera-iq-20261213/module/qcom-camss.ko
+CAMSS_M8_SHA=49428fd7afa38a7c5389f458cd83d7bd76321314cc42f3b7a9152ba222c76c93
+STOCK_TUNING=${A6L_STOCK_TUNING_SRC:-$R/firmware/extracted/camera-iq-20261211/tables}
+CAM_SET="lib64/libcamera.so lib64/hw/camera.libcamera.so lib64/libcamera/ipa/ipa_soft_simple.so lib64/libcamera/ipa/ipa_soft_simple.so.sign"
 BOOT_INST=$SLEEPW/boot-mpm4/boot.img; BOOT_INST_SHA=903db5a00a005d851f303c569efea168494ebf17c35995d0a1cc6839d6f44983
 DTBO_INST_SHA=6925112258af276ad2d16757df054bbc6e98148b5273f0a214e7d8ddd5044e7e
 SDHCI_SHA=f50042c38b486d57a6c54e19bb5a5aec87d277e60a24adc7e394d8f1776958c8
@@ -192,6 +200,13 @@ phase_check() {
   sha_is "$BOOT_INST" $BOOT_INST_SHA || die "boot image 903db5a0 missing ($BOOT_INST)"
   check_shipped_boot "$BOOT_INST" "boot image that ships"
   [ -f "$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256" ] || die "installed module manifest missing"
+  sha_is "$CAMSS_M8" $CAMSS_M8_SHA || die "camera kernel module m8 49428fd7 missing ($CAMSS_M8)"
+  grep -q "^$CAMSS_M8_SHA  qcom-camss.ko" "$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256" ||
+    die "the module manifest does not name the m8 qcom-camss.ko"
+  ( cd "$R/device/hisense/a6l/camera/libcamera/prebuilt" && grep -E '  \./(lib64|libexec)/' SHA256SUMS | tr -d '\r' | sha256sum -c --quiet - ) ||
+    die "camera/libcamera/prebuilt differs from its SHA256SUMS"
+  local st; for st in imx576_a6l s5k3t1 hi846; do [ -s "$STOCK_TUNING/${st}_stock.yaml" ] ||
+    die "stock tuning table ${st}_stock.yaml missing ($STOCK_TUNING; camera/libcamera/hwisp/tools/extract_stock_tuning.py)"; done
   ( cd "$MESA" && sha256sum -c --quiet SHA256SUMS ) || die "Mesa payload $MESA differs from its SHA256SUMS"
   grep -q '^    lineage.updater.uri=https://raw.githubusercontent.com/' "$R/device/hisense/a6l/rom/release/release.mk" ||
     die "rom/release/release.mk has no raw.githubusercontent.com updater URI"
@@ -241,6 +256,13 @@ phase_prep() {
     die "release Image.gz-dtb is not the sleep kernel + DTB (= the kernel blob of boot 903db5a0; before 4 Dec: acc24a2e of boot ed338859)"
   sha_is $RP/recovery-modules/sdhci-msm.ko $SDHCI_SHA || die "recovery sdhci-msm.ko is not the installed one"
   grep -q STAGE_RELEASE_PASS "/home/a6l/rom-v2/stage-release-$TAG.log" || die "release prebuilts not staged"
+  # camera round: the stock tuning tables go into the build tree outside device/ (libcamera-vendor.mk, A6L_STOCK_TUNING_DIR);
+  # the tree's camera library must be the repository's (the sync copies camera/ with its prebuilt folder)
+  mkdir -p "$L/vendor/hisense/a6l-stock-tuning" || die "cannot create vendor/hisense/a6l-stock-tuning in the tree"
+  local st; for st in imx576_a6l s5k3t1 hi846; do
+    tr -d '\r' < "$STOCK_TUNING/${st}_stock.yaml" > "$L/vendor/hisense/a6l-stock-tuning/${st}_stock.yaml" || die "stage ${st}_stock.yaml"; done
+  for st in $CAM_SET; do cmp -s "$R/device/hisense/a6l/camera/libcamera/prebuilt/$st" "$D/camera/libcamera/prebuilt/$st" ||
+    die "tree camera/libcamera/prebuilt/$st differs from the repository"; done
   diff -rq --exclude=prebuilt --exclude='*.orig' --exclude='*.rej' --exclude=__pycache__ "$R/device/hisense/a6l" "$D" > "$RD/device-tree-diff.txt" 2>&1 || true
   log "tree: $(grep -c . "$RD/device-tree-diff.txt") workspace/tree difference line(s) in $RD/device-tree-diff.txt"
   log "A6L_RELEASE_BUILD PREP PASS"
@@ -280,6 +302,14 @@ check_release_tf() {   # check_release_tf <target-files> <label>: what a non-A/B
   [ "$(unzip -p "$tf" RECOVERY/RAMDISK/lib/modules/sdhci-msm.ko | sha256sum | cut -c1-64)" = $SDHCI_SHA ] || die "$2 recovery sdhci-msm.ko is not the installed-kernel build"
   grep -qx 'VENDOR/etc/recovery.img' <<< "$names" || die "$2 target-files has no VENDOR/etc/recovery.img (full recovery for install-recovery.sh)"
   tf_no_debug_ramdisk "$names" "$2"
+  # camera round (15 Dec 2026): one set or no release (camera/libcamera/hwisp/README.md, "One set, built together")
+  [ "$(unzip -p "$tf" VENDOR/lib/modules/qcom-camss.ko | sha256sum | cut -c1-64)" = $CAMSS_M8_SHA ] || die "$2 qcom-camss.ko is not the m8 module"
+  local cf; for cf in $CAM_SET; do
+    [ "$(unzip -p "$tf" VENDOR/$cf | sha256sum | cut -c1-64)" = "$(sha256sum < "$R/device/hisense/a6l/camera/libcamera/prebuilt/$cf" | cut -c1-64)" ] ||
+      die "$2 vendor/$cf is not the repository's prebuilt"; done
+  for cf in imx576_a6l s5k3t1 hi846; do grep -qx "VENDOR/share/libcamera/ipa/simple/${cf}_stock.yaml" <<< "$names" ||
+    die "$2 target-files has no ${cf}_stock.yaml (camera without lens shading, stock noise profiles, white balance hold)"; done
+  log "$2 target-files: camera set = kernel module m8, the repository's library, HAL and signed IPA module, three stock tables"
   log "$2 target-files: user, non-A/B, no dynamic partitions, full recovery image, recovery eMMC module present"
   if [ $SWITCH = 1 ]; then check_recovery_switch_tf "$tf" "$2"; else
     ! grep -q 'recovery-switch\|a6l-recovery/' <<< "$names" || die "$2 target-files carries the recovery switch although A6L_RECOVERY_SWITCH=0"
