@@ -42,9 +42,15 @@ MODULE_PARM_DESC(a6l_isp_dbg, "A6L ISP: 1 = log the Bayer pipeline registers at 
  * was never tested on the phone (a6l_ispcap uploads the LUT before STREAMON); by default a LUT/gamma change made
  * while streaming is stored and applied at the next stream start.
  */
-static int a6l_isp_live_lut;
+/*
+ * Patch 0009 (11 Dec review, K3): a live reload goes into the bank the hardware does not read, in three short
+ * sections of the output lock (one table channel each), and the bank select follows the same guard as the ABF and
+ * mesh tables (200 ms and three completed frames since the last switch). It happens only when user space asks for
+ * it with the ISP Live LUT control (2, the default), always (1), or never (0 = the behaviour up to m8).
+ */
+static int a6l_isp_live_lut = 2;
 module_param(a6l_isp_live_lut, int, 0644);
-MODULE_PARM_DESC(a6l_isp_live_lut, "A6L ISP: 1 = reprogram the RGB LUT (DMI, bank switch) while streaming, 0 = defer to the next stream start (default)");
+MODULE_PARM_DESC(a6l_isp_live_lut, "A6L ISP: RGB LUT changes while streaming: 2 = load them (other bank, bank switch under the frame guard) when user space asks with the ISP Live LUT control (default), 1 = always, 0 = never (programmed at the next stream start)");
 
 static uint a6l_isp_black = 1024;
 module_param(a6l_isp_black, uint, 0644);
@@ -451,21 +457,26 @@ static void isp48_dmi_write_lut(struct vfe_device *vfe, u32 channel, const u16 *
 	writel(0, vfe->base + ISP48_DMI_ADDR);
 }
 
-/* Load the LUT into the bank that is not in use (bank 0 at stream start) and select it */
-static void isp48_write_gamma(struct vfe_device *vfe, struct vfe48_isp *isp, bool live)
+/* One channel (0 G, 1 B, 2 R) of the RGB LUT into "bank"; the clock override only for the duration of the load */
+static void isp48_gamma_load_channel(struct vfe_device *vfe, u32 bank, unsigned int channel, const u16 *t)
 {
-	u32 bank = live ? !isp->gamma_bank : 0;
-	const u16 *t = isp->gamma == 2 ? isp->lut : vfe48_gamma_srgb;
-
 	isp_set(vfe, ISP48_COLOR_CGC_OVERRIDE, ISP48_COLOR_CGC_GAMMA);
 	wmb();
-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH0_BANK0 + bank, t);
-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH1_BANK0 + bank, t);
-	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH2_BANK0 + bank, t);
+	isp48_dmi_write_lut(vfe, ISP48_DMI_RGBLUT_CH0_BANK0 + 2 * channel + bank, t);
 	wmb();
 	isp_clr(vfe, ISP48_COLOR_CGC_OVERRIDE, ISP48_COLOR_CGC_GAMMA);
-	isp_w(vfe, ISP48_RGB_LUT_CFG, bank ? 0x7 : 0x0);
-	isp->gamma_bank = bank;
+}
+
+/* Stream start: the stored LUT into bank 0, bank 0 selected (nothing reads the tables yet) */
+static void isp48_write_gamma(struct vfe_device *vfe, struct vfe48_isp *isp)
+{
+	const u16 *t = isp->gamma == 2 ? isp->lut : vfe48_gamma_srgb;
+	unsigned int c;
+
+	for (c = 0; c < 3; c++)
+		isp48_gamma_load_channel(vfe, 0, c, t);
+	isp_w(vfe, ISP48_RGB_LUT_CFG, 0x0);
+	isp->gamma_bank = 0;
 }
 
 static void isp48_dmi_write32(struct vfe_device *vfe, u32 channel, const u32 *w, unsigned int n)
@@ -592,6 +603,60 @@ static void isp48_bank_defer(struct vfe48_isp *isp, unsigned long last)
 	unsigned long poll = max(msecs_to_jiffies(ISP48_BANK_POLL_MS), 1UL);
 
 	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : poll);
+}
+
+/* Patch 0009: is a LUT written while streaming loaded into the running stream? */
+static bool isp48_lut_live(const struct vfe48_isp *isp)
+{
+	return a6l_isp_live_lut == 1 || (a6l_isp_live_lut == 2 && isp->lut_live_req);
+}
+
+/*
+ * Patch 0009 (review K3). A LUT or gamma mode change while streaming, called from isp48_bank_work() with the lock
+ * held. Returns true when a load into the other bank may start: the guard of the last bank select is over (the
+ * hardware no longer reads that bank) and a snapshot of the table is taken. The caller then loads the three
+ * channels, one per section of the lock, and selects the bank (isp48_gamma_select()). Gamma off needs no table.
+ */
+static bool isp48_gamma_begin(struct vfe_device *vfe, struct vfe48_isp *isp)
+{
+	if (!isp->gamma_dirty || !isp48_lut_live(isp))
+		return false;
+	if (!isp->gamma) {
+		isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_GAMMA);
+		isp->gamma_dirty = false;
+		isp->lut_gen_hw = isp->lut_gen;
+		isp->lut_seq_hw = isp48_frames(vfe);
+		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+		return false;
+	}
+	if (!isp48_bank_guard_ok(vfe, isp->gamma_bank_jiffies, isp->gamma_bank_seq)) {
+		isp48_bank_defer(isp, isp->gamma_bank_jiffies);
+		return false;
+	}
+	memcpy(isp->lut_load, isp->gamma == 2 ? isp->lut : vfe48_gamma_srgb, sizeof(isp->lut_load));
+	isp->lut_load_gen = isp->lut_gen;
+	isp->gamma_dirty = false;
+	return true;
+}
+
+/* The three channels of "bank" hold the snapshot: tell the hardware to use it from the next frame start */
+static void isp48_gamma_select(struct vfe_device *vfe, struct vfe48_isp *isp, u32 bank)
+{
+	isp_w(vfe, ISP48_RGB_LUT_CFG, bank ? 0x7 : 0x0);
+	if (isp->gamma)
+		isp_set(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_GAMMA);
+	isp->gamma_bank = bank;
+	isp->gamma_bank_jiffies = jiffies;
+	isp->gamma_bank_seq = isp48_frames(vfe);
+	isp->lut_gen_hw = isp->lut_load_gen;
+	isp->lut_seq_hw = isp->gamma_bank_seq;
+	vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+	if (a6l_isp_dbg >= 2)
+		dev_info_ratelimited(vfe->camss->dev, "A6L_ISP vfe%u LUT generation %u in bank %u at frame %u\n", vfe->id,
+				     isp->lut_gen_hw, bank, isp->lut_seq_hw);
+	/* another change arrived while this one was loaded: after the guard */
+	if (isp->gamma_dirty)
+		isp48_bank_defer(isp, isp->gamma_bank_jiffies);
 }
 
 /*
@@ -758,12 +823,22 @@ static void isp48_apply_nf(struct vfe_device *vfe, struct vfe48_isp *isp, u32 wh
 		isp48_write_bpc(vfe, isp);
 }
 
-/* A table change that had to wait for the guard time (process context) */
+/*
+ * A table change that had to wait for the guard time, and every RGB LUT change made while streaming (process
+ * context). Patch 0009: the LUT is 3 x 512 table words. Loading them in one section of the lock kept interrupts off
+ * for about 1,550 register writes; now each channel is its own section. Between the sections the stream may stop or
+ * restart (the load is given up: a stream start loads the stored LUT itself) and the control may be written again
+ * (the snapshot is loaded as it was taken, the new value follows after the guard). Only this work loads the LUT
+ * while streaming, so two loads never overlap.
+ */
 static void isp48_bank_work(struct work_struct *work)
 {
 	struct vfe48_isp *isp = container_of(to_delayed_work(work), struct vfe48_isp, bank_work);
 	struct vfe_device *vfe = container_of(isp, struct vfe_device, a6l_isp);
 	unsigned long flags;
+	bool gamma = false;
+	u32 stream = 0, bank = 0;
+	unsigned int c;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	if (isp->live && vfe->power_count > 0) {
@@ -772,8 +847,22 @@ static void isp48_bank_work(struct work_struct *work)
 
 		if (abf || lsc)
 			vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+		gamma = isp48_gamma_begin(vfe, isp);
+		stream = isp->stream_gen;
+		bank = !isp->gamma_bank;
 	}
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	for (c = 0; gamma && c < 3; c++) {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		gamma = isp->live && vfe->power_count > 0 && isp->stream_gen == stream;
+		if (gamma) {
+			isp48_gamma_load_channel(vfe, bank, c, isp->lut_load);
+			if (c == 2)
+				isp48_gamma_select(vfe, isp, bank);
+		}
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+	}
 }
 
 static void isp48_apply(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
@@ -789,9 +878,10 @@ static void isp48_apply(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what,
 		isp48_write_wb(vfe, isp);
 	if (what & ISP48_APPLY_CCM)
 		isp48_write_ccm(vfe, isp);
-	if (what & ISP48_APPLY_GAMMA) {
+	/* patch 0009: stream start only; while streaming the LUT goes through isp48_bank_work() */
+	if ((what & ISP48_APPLY_GAMMA) && !live) {
 		if (isp->gamma) {
-			isp48_write_gamma(vfe, isp, live);
+			isp48_write_gamma(vfe, isp);
 			isp_set(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_GAMMA);
 		} else {
 			isp_clr(vfe, ISP48_MODULE_COLOR_EN, ISP48_COLOR_EN_GAMMA);
@@ -817,6 +907,13 @@ void vfe48_isp_configure(struct vfe_device *vfe, struct vfe_line *line)
 	isp->nr_lut = 0;
 	isp->bpc_session = false;
 	isp->lsc_on = false;
+	/* patch 0009: a new stream: the stored LUT goes into bank 0 below; a load of the last stream is given up */
+	isp->stream_gen++;
+	isp->gamma_dirty = false;
+	isp->gamma_bank_jiffies = jiffies;
+	isp->gamma_bank_seq = 0;
+	isp->lut_gen_hw = isp->lut_gen;
+	isp->lut_seq_hw = 0;
 	isp48_write_demux(vfe, isp, pattern);
 	isp48_write_demosaic(vfe, isp);
 	isp48_write_ce(vfe);
@@ -933,6 +1030,11 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	bool live, deferred = false;
 	u32 what;
 
+	/*
+	 * Patch 0009 (review K2): the values are stored under the lock. The bank work and a stream start read them
+	 * under it, and neither may see half of a new table or a table of one write with the mode of another.
+	 */
+	spin_lock_irqsave(&vfe->output_lock, flags);
 	switch (ctrl->id) {
 	case A6L_CID_ISP_BLACK_LEVEL:
 		isp->black = ctrl->val;
@@ -956,11 +1058,21 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case A6L_CID_ISP_GAMMA:
 		isp->gamma = ctrl->val;
+		isp->lut_gen++;
 		what = ISP48_APPLY_GAMMA;
 		break;
 	case A6L_CID_ISP_GAMMA_LUT:
 		memcpy(isp->lut, ctrl->p_new.p_u16, sizeof(isp->lut));
-		what = isp->gamma == 2 ? ISP48_APPLY_GAMMA : 0;
+		what = 0;
+		if (isp->gamma == 2) {		/* else the hardware does not use this table */
+			isp->lut_gen++;
+			what = ISP48_APPLY_GAMMA;
+		}
+		break;
+	case A6L_CID_ISP_LUT_LIVE:
+		isp->lut_live_req = ctrl->val;
+		/* a LUT stored while this was off is loaded now */
+		what = isp->lut_gen != isp->lut_gen_hw ? ISP48_APPLY_GAMMA : 0;
 		break;
 	case V4L2_CID_DIGITAL_GAIN:
 		isp->dgain = ctrl->val;
@@ -975,27 +1087,30 @@ static int vfe48_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		what = ISP48_APPLY_BPC;
 		break;
 	case A6L_CID_ISP_LSC_MESH:
-		what = ISP48_APPLY_LSC;		/* stored below, under the lock: the bank work reads it */
+		isp48_lsc_store(isp, ctrl->p_new.p_u16);	/* the bank work reads it */
+		what = ISP48_APPLY_LSC;
 		break;
 	case A6L_CID_ISP_NOISE_PROFILE:
-		what = ISP48_APPLY_NR;		/* stored below, under the lock */
+		memcpy(isp->np, ctrl->p_new.p_u16, sizeof(isp->np));
+		isp->np_dirty = true;
+		what = ISP48_APPLY_NR;
 		break;
 	default:
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
 		return -EINVAL;
 	}
 
 	/* Not streaming: the value is used at the next stream start */
-	spin_lock_irqsave(&vfe->output_lock, flags);
 	live = isp->live && vfe->power_count > 0;
-	if (ctrl->id == A6L_CID_ISP_LSC_MESH)
-		isp48_lsc_store(isp, ctrl->p_new.p_u16);
-	if (ctrl->id == A6L_CID_ISP_NOISE_PROFILE) {
-		memcpy(isp->np, ctrl->p_new.p_u16, sizeof(isp->np));
-		isp->np_dirty = true;
-	}
-	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
-		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
-		deferred = true;
+	if (live && (what & ISP48_APPLY_GAMMA)) {
+		what &= ~ISP48_APPLY_GAMMA;
+		if (isp48_lut_live(isp)) {
+			/* patch 0009: loaded by the work, at once when the bank guard allows it */
+			isp->gamma_dirty = true;
+			mod_delayed_work(system_wq, &isp->bank_work, 0);
+		} else {
+			deferred = true;	/* stored; programmed at the next stream start */
+		}
 	}
 	if (live && what) {
 		isp48_apply(vfe, isp, what, true);
@@ -1022,6 +1137,18 @@ static int vfe48_isp_g_ctrl(struct v4l2_ctrl *ctrl)
 	unsigned long flags;
 	u32 state = 0;
 
+	/* patch 0009: which LUT the hardware uses (layout: the header) */
+	if (ctrl->id == A6L_CID_ISP_LUT_STATE) {
+		u32 *p = ctrl->p_new.p_u32;
+
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		p[0] = isp->lut_gen;
+		p[1] = isp->lut_gen_hw;
+		p[2] = isp->lut_seq_hw;
+		p[3] = isp->live && vfe->power_count > 0 ? isp48_frames(vfe) : 0;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return 0;
+	}
 	if (ctrl->id != A6L_CID_ISP_STATE)
 		return -EINVAL;
 
@@ -1034,6 +1161,8 @@ static int vfe48_isp_g_ctrl(struct v4l2_ctrl *ctrl)
 			state |= A6L_ISP_STATE_LSC_ON | (a6l_isp_lsc >= 2 ? A6L_ISP_STATE_LSC_LIVE : 0);
 		if (isp->abf_on)
 			state |= A6L_ISP_STATE_ABF_ON | (isp->np_lut ? A6L_ISP_STATE_ABF_PROFILE : 0);
+		if (isp48_lut_live(isp))
+			state |= A6L_ISP_STATE_LUT_LIVE;
 	}
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 	ctrl->val = state;
@@ -1075,6 +1204,15 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 		isp->ccm[i] = (i % 4) ? 0 : 128;
 	isp->gamma = 1;
 	isp->gamma_bank = 0;
+	isp->lut_live_req = 0;
+	isp->gamma_dirty = false;
+	isp->gamma_bank_jiffies = jiffies;
+	isp->gamma_bank_seq = 0;
+	isp->lut_gen = 0;
+	isp->lut_gen_hw = 0;
+	isp->lut_seq_hw = 0;
+	isp->lut_load_gen = 0;
+	isp->stream_gen = 0;
 	isp->dgain = 1024;
 	memcpy(isp->lut, vfe48_gamma_srgb, sizeof(isp->lut));
 	isp->live = false;
@@ -1099,7 +1237,7 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	isp->lsc_bank_seq = 0;
 	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
 
-	v4l2_ctrl_handler_init(hdl, 27);
+	v4l2_ctrl_handler_init(hdl, 29);
 
 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
 	cfg.name = "ISP Black Level";
@@ -1220,6 +1358,31 @@ int vfe48_isp_init_ctrls(struct vfe_device *vfe, struct v4l2_subdev *sd)
 	cfg.name = "ISP State";
 	cfg.max = A6L_ISP_STATE_ALL;
 	cfg.def = 0;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	/* Patch 0009: user space asks for LUT changes while streaming; and reads which LUT the hardware uses */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.type = V4L2_CTRL_TYPE_INTEGER;
+	cfg.id = A6L_CID_ISP_LUT_LIVE;
+	cfg.name = "ISP Live LUT";
+	cfg.min = 0;
+	cfg.max = 1;
+	cfg.step = 1;
+	cfg.def = 0;
+	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.ops = &vfe48_isp_ctrl_ops;
+	cfg.type = V4L2_CTRL_TYPE_U32;
+	cfg.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE;
+	cfg.id = A6L_CID_ISP_LUT_STATE;
+	cfg.name = "ISP LUT State";
+	cfg.min = 0;
+	cfg.max = 0xffffffff;
+	cfg.step = 1;
+	cfg.def = 0;
+	cfg.dims[0] = A6L_ISP_LUT_STATE_ENTRIES;
 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
 
 	if (hdl->error) {

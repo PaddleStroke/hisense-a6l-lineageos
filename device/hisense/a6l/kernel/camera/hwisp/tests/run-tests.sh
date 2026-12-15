@@ -24,3 +24,31 @@ if "$B/test_isp_old" > "$B/old.log"; then
     echo "FAILED: the test passes without the frame condition, so it does not test it"; exit 1
 fi
 echo "PASS: without the frame condition the same test fails: $(grep -c '^FAIL E' "$B/old.log") E checks ($(tail -1 "$B/old.log"))"
+
+# Patch 0009, the same proof for the live LUT reload (section G of the test).
+variant() {	# name, sed expression, pattern of the checks that must fail
+    mkdir "$B/$1"
+    cp "$H"/../src/*.h "$B/$1/"
+    sed "$2" "$H/../src/camss-vfe-4-8-isp.c" > "$B/$1/camss-vfe-4-8-isp.c"
+    if cmp -s "$H/../src/camss-vfe-4-8-isp.c" "$B/$1/camss-vfe-4-8-isp.c"; then
+        echo "FAILED: variant $1: the line to change was not found"; exit 1
+    fi
+    gcc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
+        -Wno-type-limits -Wno-unused-but-set-variable -I"$H/shim" -I"$B/$1" -o "$B/test_isp_$1" "$H/test_isp.c" -lm
+    if "$B/test_isp_$1" > "$B/$1.log"; then
+        echo "FAILED: the test passes with variant $1, so it does not test it"; exit 1
+    fi
+    n=$(grep -c "^FAIL $3" "$B/$1.log" || true)
+    [ "$n" -gt 0 ] && [ "$n" = "$(grep -c '^FAIL ' "$B/$1.log")" ] ||
+        { echo "FAILED: variant $1 fails other checks than expected"; cat "$B/$1.log"; exit 1; }
+    echo "PASS: $4: $n checks fail ($(grep '^FAIL ' "$B/$1.log" | sed 's/^FAIL \(G[0-9]*\).*/\1/' | sort -u | tr '\n' ' '))"
+}
+# K3: without the bank guard a LUT written right after a bank switch is loaded into the bank the hardware reads
+variant noguard 's/^\tif (!isp48_bank_guard_ok(vfe, isp->gamma_bank_jiffies, isp->gamma_bank_seq)) {$/\tif (0) {/' 'G[2349] ' \
+    "without the bank guard for the LUT"
+# a load that does not look at the stream between its sections writes into a stopped or restarted stream
+variant nostream 's/^\t\tgamma = isp->live \&\& vfe->power_count > 0 \&\& isp->stream_gen == stream;$/\t\tgamma = true;/' 'G[567] ' \
+    "without the stream check between the sections of a load"
+# the snapshot: loading from the control's table lets a write between two channels mix two tables
+variant nosnap 's/isp48_gamma_load_channel(vfe, bank, c, isp->lut_load);/isp48_gamma_load_channel(vfe, bank, c, isp->lut);/' 'G7 ' \
+    "without the snapshot of the table"

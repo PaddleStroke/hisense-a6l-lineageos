@@ -68,6 +68,18 @@ static inline bool schedule_delayed_work(struct delayed_work *d, unsigned long d
 	d->due = jiffies + delay;
 	return true;
 }
+/* patch 0009: run now (or after delay) even when already queued for later */
+struct workqueue_struct;
+#define system_wq ((struct workqueue_struct *)0)
+static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *d, unsigned long delay)
+{
+	bool was = d->pending;
+
+	(void)wq;
+	d->pending = true;
+	d->due = jiffies + delay;
+	return was;
+}
 static inline bool cancel_delayed_work_sync(struct delayed_work *d)
 {
 	bool was = d->pending;
@@ -76,9 +88,19 @@ static inline bool cancel_delayed_work_sync(struct delayed_work *d)
 	return was;
 }
 
+/*
+ * The lock: a depth counter, so that a test can see what is written inside one locked section, and a hook the test
+ * may set to act between two sections (what another thread or an interrupt could do there).
+ */
 typedef int spinlock_t;
-#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
-#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+extern int kshim_lock_depth;
+extern void (*kshim_unlock_hook)(void);
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; kshim_lock_depth++; } while (0)
+#define spin_unlock_irqrestore(l, f) do { \
+	(void)(l); (void)(f); \
+	if (--kshim_lock_depth == 0 && kshim_unlock_hook) \
+		kshim_unlock_hook(); \
+} while (0)
 
 struct device { int unused; };
 #define dev_info(dev, ...) do { (void)(dev); if (kshim_log) { fprintf(kshim_log, "# "); fprintf(kshim_log, __VA_ARGS__); } } while (0)
@@ -93,7 +115,7 @@ struct device { int unused; };
 #define V4L2_CID_BLUE_BALANCE (V4L2_CID_USER_BASE + 15)
 #define V4L2_CID_DIGITAL_GAIN (0x009f0900 + 5)
 enum { V4L2_CTRL_TYPE_INTEGER = 1, V4L2_CTRL_TYPE_MENU = 3, V4L2_CTRL_TYPE_BITMASK = 8, V4L2_CTRL_TYPE_U8 = 0x100,
-       V4L2_CTRL_TYPE_U16 = 0x101 };
+       V4L2_CTRL_TYPE_U16 = 0x101, V4L2_CTRL_TYPE_U32 = 0x102 };
 #define V4L2_CTRL_FLAG_READ_ONLY 0x0004
 #define V4L2_CTRL_FLAG_VOLATILE 0x0080
 struct v4l2_ctrl;

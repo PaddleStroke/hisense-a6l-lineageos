@@ -23,6 +23,22 @@ static unsigned int dmi_count[0x40];
 static unsigned int dmi_pos, dmi_chan;
 static unsigned int reg_updates, failures, checks;
 
+/* patch 0009: the lock of the shim; table words written inside one locked section; what a test does between two */
+int kshim_lock_depth;
+static unsigned int hold_dmi, hold_dmi_max;
+static void (*between_sections)(void);
+static void unlock_hook(void)
+{
+	void (*f)(void) = between_sections;
+
+	hold_dmi = 0;
+	if (f) {
+		between_sections = NULL;	/* once; the hook may take the lock itself */
+		f();
+	}
+}
+void (*kshim_unlock_hook)(void) = unlock_hook;
+
 void kshim_write(u32 val, void *addr)
 {
 	u32 reg = (u32)((char *)addr - (char *)kshim_regs);
@@ -32,6 +48,8 @@ void kshim_write(u32 val, void *addr)
 			dmi_mem[dmi_chan][dmi_pos++] = val;
 			dmi_count[dmi_chan] = dmi_pos;
 		}
+		if (kshim_lock_depth > 0 && ++hold_dmi > hold_dmi_max)
+			hold_dmi_max = hold_dmi;
 		return;
 	}
 	if (reg == 0xc24) {
@@ -907,7 +925,7 @@ static void test_state(void)
 	c = find_ctrl(A6L_CID_ISP_STATE);
 	CHECK("F1 state control exists", c != NULL, 1);
 	CHECK("F1 read only and volatile", c ? c->flags : 0, V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE);
-	CHECK("F1 capability bit", find_ctrl(A6L_CID_ISP_CAPS)->val, 0xf);
+	CHECK("F1 capability bits", find_ctrl(A6L_CID_ISP_CAPS)->val, 0x1f);
 	CHECK("F1 a write is refused", set_ctrl(A6L_CID_ISP_STATE, 1), -EINVAL);
 	CHECK("F1 no stream: only 'allowed'", get_state(), A6L_ISP_STATE_LSC_ALLOWED);
 	set_mesh(mesh);
@@ -1006,6 +1024,304 @@ static int nplut_cli(void)
 	return 0;
 }
 
+/*
+ * Item G (patch 0009, review K3 and K2): the RGB LUT while streaming. Table word i of a LUT t is
+ * ((t[i + 1] - t[i]) << 14) + t[i], with 16384 after the last entry (gamma44_get_hi_lo_gamma_bits). The test LUTs are
+ * t[i] = k * i: word 1 = (k << 14) + k, word 511 = ((16384 - 511 k) << 14) + 511 k.
+ *   k = 32: word 1 = 0x80020, word 511 = (32 << 14) + 16352 = 0x83fe0
+ *   k = 24: word 1 = 0x60018, word 511 = (4120 << 14) + 12264 = 0x4062fe8
+ *   k = 16: word 1 = 0x40010, word 511 = (8208 -> limited to 8191) << 14 + 8176 = 0x7ffdff0
+ *   k = 28: word 1 = 0x7001c
+ * RGB LUT table channels: bank 0 = 0x1a (G), 0x1c (B), 0x1e (R); bank 1 = 0x1b, 0x1d, 0x1f. Bank select 0x798:
+ * 0 = bank 0, 7 = bank 1.
+ * What the single-threaded shim cannot show: that the lock really excludes the interrupt handler and a second
+ * writer (K2). It shows what is written inside one locked section and what happens when something acts between
+ * two sections (between_sections).
+ */
+static u16 test_lut[A6L_ISP_LUT_ENTRIES];
+
+static int set_lut(unsigned int k)
+{
+	struct v4l2_ctrl *c = find_ctrl(A6L_CID_ISP_GAMMA_LUT);
+	unsigned int i;
+
+	if (!c || c->elems != A6L_ISP_LUT_ENTRIES)
+		return -EINVAL;
+	for (i = 0; i < A6L_ISP_LUT_ENTRIES; i++)
+		test_lut[i] = (u16)(k * i);
+	memcpy(c->p_new.p_u16, test_lut, sizeof(test_lut));
+	return vfe48_isp_s_ctrl(c);
+}
+
+static u32 lut_state(unsigned int i)
+{
+	struct v4l2_ctrl *c = find_ctrl(A6L_CID_ISP_LUT_STATE);
+
+	if (!c || i >= A6L_ISP_LUT_STATE_ENTRIES || vfe48_isp_g_ctrl(c))
+		return 0xdeadbeef;
+	return c->p_new.p_u32[i];
+}
+
+static void g_stop_stream(void)
+{
+	vfe48_isp_disable(&vfe);
+}
+
+static void g_write_lut_16(void)
+{
+	set_lut(16);
+}
+
+static void g_restart_stream(void)
+{
+	vfe48_isp_disable(&vfe);
+	vfe48_isp_configure(&vfe, &line);
+}
+
+static void test_lut_live(void)
+{
+	struct v4l2_ctrl *c;
+	unsigned int i, same;
+
+	test_fps = 0;
+
+	/* G1. the controls; a library that does not ask (r14 .. 0125) keeps what it had: nothing while streaming */
+	fresh(2880, 2156);
+	CHECK("G1 capability bit", find_ctrl(A6L_CID_ISP_CAPS)->val & A6L_ISP_CAP_LUT_LIVE, 0x10);
+	c = find_ctrl(A6L_CID_ISP_LUT_STATE);
+	CHECK("G1 LUT state control: u32[4]", c ? c->elems : 0, 4);
+	CHECK("G1 read only and volatile", c ? c->flags : 0, V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE);
+	CHECK("G1 live request control exists, default 0", find_ctrl(A6L_CID_ISP_LUT_LIVE) ?
+	      find_ctrl(A6L_CID_ISP_LUT_LIVE)->val : -1, 0);
+	CHECK("G1 module parameter default", a6l_isp_live_lut, 2);
+	CHECK("G1 custom gamma", set_ctrl(A6L_CID_ISP_GAMMA, 2), 0);
+	CHECK("G1 LUT k = 32 before the stream", set_lut(32), 0);
+	CHECK("G1 nothing written before the stream", dmi_count[0x1a], 0);
+	CHECK("G1 generation 2 stored (mode, table)", lut_state(0), 2);
+	CHECK("G1 hardware generation still 0", lut_state(1), 0);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G1 stream start: bank 0 G", dmi_mem[0x1a][1], 0x80020);
+	CHECK("G1 stream start: bank 0 B", dmi_mem[0x1c][511], 0x83fe0);
+	CHECK("G1 stream start: bank 0 R, 512 words", dmi_count[0x1e], 512);
+	CHECK("G1 bank 0 selected", reg(ISP48_RGB_LUT_CFG), 0);
+	CHECK("G1 hardware generation = stored", lut_state(1), 2);
+	CHECK("G1 at frame 0", lut_state(2), 0);
+	CHECK("G1 state: not live", get_state() & A6L_ISP_STATE_LUT_LIVE, 0);
+	frames(30);
+	advance_ms(1000);
+	CHECK("G1 frames now", lut_state(3), 30);
+	CHECK("G1 LUT k = 24 while streaming, not asked for", set_lut(24), 0);
+	frames(30);
+	advance_ms(1000);
+	CHECK("G1 no bank 1 load", dmi_count[0x1b] + dmi_count[0x1d] + dmi_count[0x1f], 0);
+	CHECK("G1 bank 0 not rewritten", dmi_mem[0x1a][1], 0x80020);
+	CHECK("G1 bank 0 still selected", reg(ISP48_RGB_LUT_CFG), 0);
+	CHECK("G1 stored generation 3", lut_state(0), 3);
+	CHECK("G1 hardware generation still 2: user space sees the LUT is not in use", lut_state(1), 2);
+	vfe48_isp_disable(&vfe);
+	CHECK("G1 no stream: frames now 0", lut_state(3), 0);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G1 next stream start: bank 0 has k = 24", dmi_mem[0x1a][1], 0x60018);
+	CHECK("G1 hardware generation 3", lut_state(1), 3);
+	vfe48_isp_disable(&vfe);
+
+	/* G2. asked for: other bank, bank select, state; all table words inside the lock, one channel per section */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_GAMMA, 2);
+	set_lut(32);
+	CHECK("G2 ask for live LUT", set_ctrl(A6L_CID_ISP_LUT_LIVE, 1), 0);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G2 state: live", get_state() & A6L_ISP_STATE_LUT_LIVE, A6L_ISP_STATE_LUT_LIVE);
+	advance_ms(40);
+	frames(1);
+	hold_dmi_max = 0;
+	reg_updates = 0;
+	CHECK("G2 LUT k = 24, 40 ms and one frame into the stream", set_lut(24), 0);
+	advance_ms(120);
+	frames(3);
+	advance_ms(20);
+	CHECK("G2 180 ms, four frames: the guard of the stream start still holds", dmi_count[0x1b], 0);
+	CHECK("G2 looking again", vfe.a6l_isp.bank_work.pending, 1);
+	advance_ms(80);
+	CHECK("G2 after 200 ms and three frames: bank 1 G", dmi_mem[0x1b][1], 0x60018);
+	CHECK("G2 bank 1 B", dmi_mem[0x1d][511], 0x4062fe8);
+	CHECK("G2 bank 1 R", dmi_mem[0x1f][1], 0x60018);
+	CHECK("G2 512 words each", dmi_count[0x1b] + dmi_count[0x1d] + dmi_count[0x1f], 1536);
+	CHECK("G2 bank 0 untouched", dmi_mem[0x1a][1], 0x80020);
+	CHECK("G2 bank 1 selected", reg(ISP48_RGB_LUT_CFG), 7);
+	CHECK("G2 LUT still enabled", reg(ISP48_MODULE_COLOR_EN) & ISP48_COLOR_EN_GAMMA, ISP48_COLOR_EN_GAMMA);
+	CHECK("G2 clock override released", reg(ISP48_COLOR_CGC_OVERRIDE) & ISP48_COLOR_CGC_GAMMA, 0);
+	CHECK("G2 one register update", reg_updates, 1);
+	CHECK("G2 at most one channel (512 words) per section of the lock", hold_dmi_max, 512);
+	CHECK("G2 hardware generation 3", lut_state(1), 3);
+	CHECK("G2 switched at frame 4", lut_state(2), 4);
+	CHECK("G2 nothing left to do", vfe.a6l_isp.bank_work.pending, 0);
+
+	/* G3 (K3). a second LUT inside the guard of that switch must not touch bank 0, which the hardware reads */
+	advance_ms(40);
+	frames(1);
+	CHECK("G3 LUT k = 16, 40 ms and one frame after the switch", set_lut(16), 0);
+	advance_ms(8);
+	CHECK("G3 bank 0 not rewritten", dmi_mem[0x1a][1], 0x80020);
+	CHECK("G3 bank 1 still selected", reg(ISP48_RGB_LUT_CFG), 7);
+	CHECK("G3 hardware generation still 3", lut_state(1), 3);
+	CHECK("G3 waiting", vfe.a6l_isp.bank_work.pending, 1);
+	advance_ms(400);
+	frames(1);
+	advance_ms(60);
+	CHECK("G3 448 ms but only two frames: still not", dmi_mem[0x1a][1], 0x80020);
+	frames(1);
+	advance_ms(60);
+	CHECK("G3 third frame: bank 0 has k = 16", dmi_mem[0x1a][1], 0x40010);
+	CHECK("G3 last word, difference limited", dmi_mem[0x1e][511], 0x7ffdff0);
+	CHECK("G3 bank 0 selected", reg(ISP48_RGB_LUT_CFG), 0);
+	CHECK("G3 bank 1 keeps k = 24", dmi_mem[0x1b][1], 0x60018);
+	CHECK("G3 hardware generation 4", lut_state(1), 4);
+	CHECK("G3 switched at frame 7", lut_state(2), 7);
+
+	/* G4. several writes while waiting: one load, of the last table */
+	frames(1);
+	set_lut(24);
+	advance_ms(40);
+	set_lut(28);
+	advance_ms(40);
+	set_lut(32);
+	memset(dmi_count, 0, sizeof(dmi_count));
+	frames(2);
+	advance_ms(200);
+	CHECK("G4 one load into bank 1", dmi_count[0x1b] + dmi_count[0x1d] + dmi_count[0x1f], 1536);
+	CHECK("G4 the last table (k = 32)", dmi_mem[0x1b][1], 0x80020);
+	CHECK("G4 hardware generation 7", lut_state(1), 7);
+	CHECK("G4 nothing left to do", vfe.a6l_isp.bank_work.pending, 0);
+
+	/* G5. the stream stops between two channels of a load: no further table word, no bank select */
+	frames(3);
+	advance_ms(300);
+	memset(dmi_count, 0, sizeof(dmi_count));
+	set_lut(24);
+	/* the work's first section takes the snapshot; the hook runs when it gives the lock back: stop the stream there */
+	vfe.a6l_isp.bank_work.pending = false;
+	between_sections = g_stop_stream;
+	isp48_bank_work(&vfe.a6l_isp.bank_work.work);
+	CHECK("G5 stopped after the first section: no table word", dmi_count[0x1a] + dmi_count[0x1c] + dmi_count[0x1e], 0);
+	CHECK("G5 bank select unchanged", reg(ISP48_RGB_LUT_CFG), 7);
+	CHECK("G5 hardware generation unchanged", lut_state(1), 7);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G5 next stream: bank 0 has k = 24", dmi_mem[0x1a][1], 0x60018);
+	CHECK("G5 bank 0 selected", reg(ISP48_RGB_LUT_CFG), 0);
+	CHECK("G5 hardware generation 8 at frame 0", lut_state(1) * 1000 + lut_state(2), 8000);
+
+	/* G6. the stream restarts between two channels: the old load must not continue into the new stream */
+	frames(3);
+	advance_ms(300);
+	set_lut(32);
+	vfe.a6l_isp.bank_work.pending = false;
+	memset(dmi_count, 0, sizeof(dmi_count));
+	between_sections = g_restart_stream;
+	isp48_bank_work(&vfe.a6l_isp.bank_work.work);
+	CHECK("G6 no bank 1 word after the restart", dmi_count[0x1b] + dmi_count[0x1d] + dmi_count[0x1f], 0);
+	CHECK("G6 the new stream started with k = 32 in bank 0", dmi_mem[0x1a][1], 0x80020);
+	CHECK("G6 bank 0 selected", reg(ISP48_RGB_LUT_CFG), 0);
+	CHECK("G6 hardware generation 9 at frame 0", lut_state(1) * 1000 + lut_state(2), 9000);
+
+	/* G7. the control is written between two channels: the three channels hold one and the same table */
+	frames(3);
+	advance_ms(300);
+	set_lut(24);
+	vfe.a6l_isp.bank_work.pending = false;
+	between_sections = g_write_lut_16;
+	isp48_bank_work(&vfe.a6l_isp.bank_work.work);
+	same = 0;
+	for (i = 0; i < 512; i++)
+		same += dmi_mem[0x1b][i] == dmi_mem[0x1d][i] && dmi_mem[0x1d][i] == dmi_mem[0x1f][i];
+	CHECK("G7 G, B and R tables equal", same, 512);
+	CHECK("G7 they hold the table of the snapshot (k = 24)", dmi_mem[0x1f][511], 0x4062fe8);
+	CHECK("G7 hardware generation 10, not 11", lut_state(1), 10);
+	CHECK("G7 stored generation 11", lut_state(0), 11);
+	CHECK("G7 the later table is waiting", vfe.a6l_isp.bank_work.pending, 1);
+	frames(3);
+	advance_ms(300);
+	CHECK("G7 and follows after the guard, into bank 0", dmi_mem[0x1c][1], 0x40010);
+	CHECK("G7 hardware generation 11", lut_state(1), 11);
+
+	/* G8. gamma off and on while streaming; the request withdrawn */
+	frames(3);
+	advance_ms(300);
+	set_ctrl(A6L_CID_ISP_GAMMA, 0);
+	advance_ms(8);
+	CHECK("G8 gamma 0: LUT block off", reg(ISP48_MODULE_COLOR_EN) & ISP48_COLOR_EN_GAMMA, 0);
+	CHECK("G8 hardware generation 12", lut_state(1), 12);
+	set_ctrl(A6L_CID_ISP_GAMMA, 2);
+	frames(3);
+	advance_ms(300);
+	CHECK("G8 gamma 2: on again", reg(ISP48_MODULE_COLOR_EN) & ISP48_COLOR_EN_GAMMA, ISP48_COLOR_EN_GAMMA);
+	CHECK("G8 hardware generation 13", lut_state(1), 13);
+	CHECK("G8 withdraw the request", set_ctrl(A6L_CID_ISP_LUT_LIVE, 0), 0);
+	CHECK("G8 state: not live", get_state() & A6L_ISP_STATE_LUT_LIVE, 0);
+	memset(dmi_count, 0, sizeof(dmi_count));
+	set_lut(28);
+	frames(3);
+	advance_ms(300);
+	CHECK("G8 no load", dmi_count[0x1a] + dmi_count[0x1b], 0);
+	CHECK("G8 ask again: the stored table is loaded", set_ctrl(A6L_CID_ISP_LUT_LIVE, 1), 0);
+	frames(3);
+	advance_ms(300);
+	CHECK("G8 k = 28 in use", lut_state(1) == lut_state(0) && dmi_count[0x1a] + dmi_count[0x1b] == 512, 1);
+	vfe48_isp_disable(&vfe);
+	advance_ms(300);
+	CHECK("G8 stop: nothing pending", vfe.a6l_isp.bank_work.pending, 0);
+
+	/* G9. the module parameter: 0 = never, also when asked; 1 = always, also when not asked */
+	a6l_isp_live_lut = 0;
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_GAMMA, 2);
+	set_lut(32);
+	set_ctrl(A6L_CID_ISP_LUT_LIVE, 1);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G9 parameter 0: state not live", get_state() & A6L_ISP_STATE_LUT_LIVE, 0);
+	frames(10);
+	advance_ms(500);
+	set_lut(24);
+	frames(10);
+	advance_ms(500);
+	CHECK("G9 parameter 0: no load", dmi_count[0x1b], 0);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_live_lut = 1;
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_GAMMA, 2);
+	set_lut(32);
+	vfe48_isp_configure(&vfe, &line);
+	CHECK("G9 parameter 1: state live", get_state() & A6L_ISP_STATE_LUT_LIVE, A6L_ISP_STATE_LUT_LIVE);
+	frames(10);
+	advance_ms(500);
+	set_lut(24);
+	advance_ms(8);
+	CHECK("G9 parameter 1: loaded without being asked", dmi_mem[0x1b][1], 0x60018);
+	/* and guarded all the same (this is the case the review called K3) */
+	frames(1);
+	set_lut(16);
+	advance_ms(100);
+	CHECK("G9 parameter 1: the second write waits for the guard", dmi_mem[0x1a][1], 0x80020);
+	vfe48_isp_disable(&vfe);
+	a6l_isp_live_lut = 2;
+
+	/* G10. the sRGB table (gamma mode 1): a stored LUT is not in use and does not count as a change */
+	fresh(2880, 2156);
+	set_ctrl(A6L_CID_ISP_LUT_LIVE, 1);
+	vfe48_isp_configure(&vfe, &line);
+	frames(10);
+	advance_ms(500);
+	set_lut(24);
+	advance_ms(8);
+	CHECK("G10 mode 1: no load for a LUT write", dmi_count[0x1b], 0);
+	CHECK("G10 generations equal", lut_state(0) == lut_state(1), 1);
+	set_ctrl(A6L_CID_ISP_GAMMA, 2);
+	advance_ms(8);
+	CHECK("G10 mode 2: the stored LUT goes into bank 1", dmi_mem[0x1b][1], 0x60018);
+	vfe48_isp_disable(&vfe);
+	test_fps = 30;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "nplut"))
@@ -1020,6 +1336,7 @@ int main(int argc, char **argv)
 	test_noise_profile();
 	test_bank_guard_frames();
 	test_state();
+	test_lut_live();
 #ifdef A6L_TEST_EXTRA
 	A6L_TEST_EXTRA();
 #endif

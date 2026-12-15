@@ -42,6 +42,19 @@ folders, `firmware/extracted/hw-isp-20261006` and WSL `/home/a6l/hwisp-r6-202610
   the first completion counted may belong to the frame before the switch took effect; the comment in the source
   goes through the cases). While only frames are missing the pending load is retried every 50 ms. The frame count
   restarts with each stream.
+- `patches/0009` (15 Dec, "m9", from review defect K3 and the second picture-quality round): the gamma LUT can be
+  loaded while the stream runs. Before, a LUT written while streaming was only stored (it took effect at the next
+  stream start); the old parameter `a6l_isp_live_lut=1` loaded it into the bank in use, 3 x 512 table words
+  under one lock with interrupts off, with nothing to say which frames had which LUT (K3). Now user space asks per
+  stream with the new control "ISP Live LUT" (base + 10; the parameter `a6l_isp_live_lut` is 0 never, 1 always,
+  2 = when asked, the default); a written LUT then goes into the bank that is not in use, one channel per lock
+  section (stream and generation checked again before each), followed by one bank switch, and not before the
+  bank guard of 0008 (200 ms and 3 completed frames since the last switch) allows it; a 50 ms delayed work
+  retries. The read-only control "ISP LUT State" (base + 11, four words) reports the generation stored, the
+  generation the hardware was told to use, the frame counter at that bank switch and the frame counter now, so
+  user space knows that frames up to that counter had the old LUT and frames from counter + 3 on the new one.
+  Capability bit 0x10 and state bit 0x40 announce it. All control stores now happen under the output lock (K2).
+  Without the request nothing changes against m8. `src/` is m8 + 0009.
 - `tests/`: host tests, no kernel tree needed: `bash tests/run-tests.sh`. The driver file is compiled unchanged
   against `tests/shim/` and its register and table writes are compared with values worked by hand (216 checks:
   ABF session sequences, rolloff grid for three frame sizes, the register and table stream for a known mesh, bank
@@ -49,8 +62,11 @@ folders, `firmware/extracted/hw-isp-20261006` and WSL `/home/a6l/hwisp-r6-202610
   table and noise-preserve words of two known profiles, a rising and a falling weight, the limits, the wait for
   the bank guard, withdrawal of the profile and the switch; for 0008 a second change at 5 fps and a mesh change at
   1 fps that must wait for the frames, frames that stop, many frames in little time, a new stream, and the state
-  bits in each situation). `run-tests.sh` then builds the driver once more with the frame condition taken out and
-  requires the same test to fail (12 checks do).
+  bits in each situation; for 0009 section G: no load without the request, the load into the other bank and its
+  one switch, the wait for the guard, a second LUT while the first waits, stream stop and restart, the state
+  words at each step; 317 checks in all). `run-tests.sh` then builds the driver once more with the frame condition
+  taken out and requires the same test to fail (12 checks do), and for 0009 three more variants (no guard before
+  the load, no stream check, the table being written loaded instead of its snapshot) that must fail in section G.
 - `SHA256SUMS`: hashes of everything here.
 
 Which binary is installed: the `qcom-camss.ko` shipped in release rel4 is m4 (it exports exactly the eight `a6l_isp*`
@@ -58,7 +74,9 @@ parameters of that source; checked on 11 Dec 2026 by strings, not by a rebuild).
 installed kernel's build tree (WSL `/home/a6l/camera-iq-20261211/out/qcom-camss.ko`, 0 warnings with W=1, same
 version magic, no unresolved symbol), m7 the same way (`.../out-de/qcom-camss.ko`), m8 on 13 Dec
 (`/home/a6l/camera-iq-20261213/out/qcom-camss.ko`; the recipe was first checked by rebuilding m7: equal to the
-11 Dec module except the 20 bytes of the build id, which depend on the source folder's path). None has run on a
+11 Dec module except the 20 bytes of the build id, which depend on the source folder's path). m9 on 15 Dec in a scratch folder (0 warnings with W=1, same version magic; against m8 two more
+undefined symbols, `mod_delayed_work_on` and `system_wq`, both resolved by the kernel build tree's symbol list).
+None has run on a
 phone. An m8 module needs libcamera with patch 0125 for lens shading, and the old libcamera (r14) needs
 `persist.vendor.a6l.hwisp.abffix=0` with any module from 0005 on: see "Installing" in
 `../../../camera/libcamera/hwisp/README.md`.
