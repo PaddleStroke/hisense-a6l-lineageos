@@ -43,6 +43,19 @@ if git -C "$S" show 405cdc7:device/hisense/a6l/eink/src/a6l_epdd.c > s1-old-epdd
     [ -n "$d0" ] && [ "$d0" = "$d1" ] && [ "$d0" != "$(printf '' | sha256sum)" ] && ok "epdd-dry-dump-before-after (--dry frame dump bit-identical)" || ko "epdd-dry-dump-before-after"
 else echo "SKIP epdd-stream-before-after (no git history with commit 405cdc7 here; the golden digests above stand in for it)"; fi
 $CC -O2 -Wall -Wextra -o t_integer "$S/tests/test_plane_integer.c" "$S/src/eink_logic.c" && ./t_integer > t_integer.log 2>&1 && ok plane-integer-equivalence || { ko plane-integer-equivalence; cat t_integer.log; }
+# review 11 Dec 2026 (docs/review-20261211/eink.md 5.2 step A): the arm64 NEON kernels of eink_logic.c give the scalar
+# code's bytes (every colour, every alpha/luma/background blend, fixed pictures in both orientations, odd sizes and
+# strides). The native run has no NEON on x86: it checks the scalar code and the new entry points against their models.
+# The NEON code itself runs in the second test, built for aarch64 and run under qemu-user; that test is SKIPPED, not
+# passed, when the cross compiler (A64CC) or qemu-aarch64 (QEMU_A64) is missing. Both runs must print the same digest.
+$CC -O2 -Wall -Wextra -o t_simd "$S/tests/test_simd.c" "$S/src/eink_logic.c" && ./t_simd > t_simd.log 2>&1 && grep -q "A6L_SIMD_TEST PASS" t_simd.log && ok "simd-reference-native ($(grep -o 'checks=[0-9]*' t_simd.log) $(grep -o 'neon_built=[01]' t_simd.log))" || { ko simd-reference-native; grep -m5 FAIL t_simd.log; }
+A64CC=${A64CC:-aarch64-linux-gnu-gcc}; QEMU_A64=${QEMU_A64:-qemu-aarch64}
+if command -v "$A64CC" >/dev/null 2>&1 && command -v "$QEMU_A64" >/dev/null 2>&1; then
+    $A64CC -O2 -Wall -Wextra -static -o t_simd_a64 "$S/tests/test_simd.c" "$S/src/eink_logic.c" && timeout 900 "$QEMU_A64" ./t_simd_a64 > t_simd_a64.log 2>&1 && grep -q "A6L_SIMD_TEST PASS .*neon_built=1 " t_simd_a64.log \
+        && [ "$(grep -o 'digest=[0-9a-f]*' t_simd_a64.log)" = "$(grep -o 'digest=[0-9a-f]*' t_simd.log)" ] \
+        && ok "simd-neon-equals-scalar-qemu-aarch64 ($(grep -o 'checks=[0-9]*' t_simd_a64.log), NEON horizontal pass in $(grep -o 'neon_horizontal_geometries=[0-9/]*' t_simd_a64.log | cut -d= -f2) resize geometries, same digest as the native run)" \
+        || { ko simd-neon-equals-scalar-qemu-aarch64; grep -m5 FAIL t_simd_a64.log; tail -1 t_simd_a64.log; }
+else echo "SKIP simd-neon-equals-scalar-qemu-aarch64 (needs $A64CC and $QEMU_A64: the NEON code was NOT executed in this run)"; fi
 $CC -O1 -Wall -Wextra -Wno-misleading-indentation $DRM -o t_appearance "$S/tests/test_mirror_appearance.c" "$S/src/eink_logic.c" -ldrm && ./t_appearance > t_appearance.log 2>&1 && ok mirror-appearance-frame-gate || { ko mirror-appearance-frame-gate; cat t_appearance.log; }
 # eink-round4: only LCD layout changes discard a capture (content flips of other planes / the e-ink lessee plane do not)
 $CC -O1 -Wall -Wextra -Wno-unused-function $DRM -o t_capguard "$S/tests/test_capture_guard.c" && ./t_capguard > t_capguard.log 2>&1 && grep -q "A6L_CAPTURE_GUARD_TEST PASS" t_capguard.log && ok capture-guard-layout || { ko capture-guard-layout; grep FAIL t_capguard.log; }

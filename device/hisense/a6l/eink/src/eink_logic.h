@@ -212,6 +212,10 @@ struct area_axis { int first, n, off; };
 struct area_resizer {
     int gw, gh, dw, dh;			/* cached geometry */
     struct area_axis *hx, *vy; uint16_t *hw, *vw; uint32_t *acc, *row; size_t acc_n;
+    /* section 10 (NEON horizontal pass): the first nh_blocks blocks of 8 outputs read 16 source bytes at nh_base[b] and
+     * pick tap k of output j with the byte index nh_idx[(b * taps + k) * 8 + j], weight nh_w[same]. Built with the
+     * geometry on arm64, unused (NULL, 0) elsewhere. */
+    int nh_blocks; int *nh_base; uint8_t *nh_idx; uint16_t *nh_w;
 };
 /* src gw x gh grey -> dst (ow x oh, already filled with the letterbox colour) at ox,oy with size dw x dh, through lut.
  * Returns 0, -1 on allocation failure / bad geometry. */
@@ -276,3 +280,22 @@ int pcache_usable_instead_of_stitch(double age_s, int same_geometry);	/* eink-ro
  * e-ink while the plane's last consistent copy is at most this old - a slightly stale but whole picture instead of
  * bands of different frames. Beyond it (the plane changed during every copy for 3 s) the stitch is used, with a WARN. */
 #define PCACHE_STITCH_MAX_AGE_S 3.0
+
+/* ---------------- 10. arm64 NEON kernels (review 11 Dec 2026, docs/review-20261211/eink.md 5.2 step A) ---------------- */
+/* plane_compose() (the 1:1 integer path, 8888 formats), area_resize() and luma_convert() / lut_apply() have NEON
+ * versions on arm64. The scalar code is kept: it is the reference the NEON output is compared with, byte for byte
+ * (tests/test_simd.c, run natively and under qemu-aarch64), and the fallback (other CPUs, -DEINK_NO_NEON, anything the
+ * kernels do not cover: RGB565, scaled or rotated planes, resize factors of about 1.85 and above, row tails).
+ * No rounding differs: the NEON code computes the same integers (luma (77 r + 150 g + 29 b) >> 8 in 16 bits, blends with
+ * an exact division by 255, resize sums in 32 bits). eink_simd_set(0) selects the scalar code at run time
+ * (a6l_eink_mirror --neon 0, rc: persist.vendor.eink.neon). */
+int eink_simd_available(void);	/* 1 = this build contains the NEON kernels */
+void eink_simd_set(int on);	/* default: on when available */
+int eink_simd_enabled(void);
+
+/* ---------------- 11. 8888 rows -> luma (fenced capture, 5.2 step B) ---------------- */
+/* src: h rows of w 4-byte pixels, src_stride bytes apart (R,G,B,x in memory; bgr = B,G,R,x); dst: h rows of w bytes,
+ * dst_stride apart. Same luma as plane_compose(). lut != NULL: dst = lut[luma] (the tone curve), else the luma. */
+void luma_convert(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, int w, int h, int bgr,
+                  const uint8_t *lut);
+void lut_apply(uint8_t *dst, const uint8_t *src, size_t n, const uint8_t lut[256]);	/* dst[i] = lut[src[i]]; dst may be src */

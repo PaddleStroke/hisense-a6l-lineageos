@@ -54,6 +54,9 @@
  *        update, timed to end at its reply, and sent at the reply; 0 = capture only after the reply)
  *        [--keep-crtc-front-off] (eink-round3: do NOT send "power off" when the LCD CRTC goes off; by default the e-ink
  *        CRTC follows the LCD CRTC so it is never enabled across a system suspend)
+ *        [--neon 0|1] (review 11 Dec 2026, 5.2 step A; default 1: luma/compose, area resize and tone table use the
+ *        arm64 NEON kernels of eink_logic.c section 10, whose output is the scalar code's byte for byte; 0 = the scalar
+ *        code. rc: persist.vendor.eink.neon, read when the service starts)
  *   live properties (dualux, 25 Sep): persist.sys.a6l.eink.refresh (auto|quality|partial|fast|fastest, overrides .reading),
  *        persist.sys.a6l.eink.clear_every, vendor.eink.clear_req (any change = ghost refresh; written by a6l_dualux),
  *        persist.sys.a6l.eink.contrast (0..100, black/white point stretch before the e-ink quantisation),
@@ -1185,6 +1188,7 @@ int main(int argc, char **argv) {
         else if (OPT("--idle-max-ms")) idle_max_ms = atoi(v); else if (OPT("--idle-knee")) idle_knee = atoi(v);	/* eink-round9 */
         else if (OPT("--copy-guard-kib")) guard_chunk = atoi(v) > 0 ? (size_t)atoi(v) * 1024 : 0;	/* round5: 0 = default (see pcopy_chunk) */
         else if (OPT("--pipeline")) pipeline = atoi(v) != 0;
+        else if (OPT("--neon")) eink_simd_set(atoi(v) != 0);	/* review 11 Dec 2026, 5.2 step A */
         else if (OPT("--guard-max")) {	/* eink-round4: N discards / MS since the first one, then the newest capture is accepted */
             int nd, ms;
             if (sscanf(v, "%d,%d", &nd, &ms) == 2 && nd >= 0 && nd <= 100 && ms >= 0 && ms <= 10000) { guard_max_discards = nd; guard_max_ms = ms; }
@@ -1223,7 +1227,7 @@ int main(int argc, char **argv) {
         pcopy_chunk(guard_chunk, 0) / 1024, guard_chunk ? "" : " (--copy-guard-kib 0 is no longer honoured: default)", guard_max_discards, guard_max_ms);
     int active = 0, paused = 0, frame = 0, fails = 0; double next_cap = now(), next_props = now();
     idle_bo_init(&ibo, interval_ms, idle_knee, idle_max_ms); double next_probe = now(), touch_seen = 0; int bo_logged = 0;	/* eink-round9 */
-    LOG("start: source=%s interval=%d mode=%s reading=%d clear-every=%d active=%s fit=%s%s", source, interval_ms, mode_name(mode), reading, pcfg.clear_every, pcfg.active_mode, fit == FIT_STRETCH ? "stretch" : fit == FIT_CROP ? "crop" : "letterbox", dry ? " DRY" : "");
+    LOG("start: source=%s interval=%d mode=%s reading=%d clear-every=%d active=%s fit=%s neon=%d%s", source, interval_ms, mode_name(mode), reading, pcfg.clear_every, pcfg.active_mode, fit == FIT_STRETCH ? "stretch" : fit == FIT_CROP ? "crop" : "letterbox", eink_simd_enabled(), dry ? " DRY" : "");
     LOG("tone: black clip %d, white clip %d, gamma %.2f; release settle %d ms (max %d ms)", tone_black, tone_white, tone_gamma / 100.0, pcfg.release_quiet_ms, pcfg.release_max_ms);
     while (!stop && (!frames_max || frame < frames_max)) {
         double t = now();
