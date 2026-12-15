@@ -64,3 +64,12 @@ build's base exports the same 2356 symbols).
 Core c50077b9fac57f29512af851a1dc334fb3009ce5183ae937aa71ddcae7156bb0
 HAL 9b7df2f65bddb8c18f8f927e1578ec7d2b1ef79e4166705f895fbf2b7cd4ed49
 IPA e25529d2cce5dfc8c992e04802e05727bbb5201db4740697e876a2ca42839cb5 sign 29064a047f3ff3bb12bf3c957ec7dab82798b15cf2d0d628ca70285731065b82
+15 Dec 2026 (rel9): camera-iq-20261215 = the rel8 set + 0126 (core) and 0127 (IPA): tone curve that follows the scene,
+exposure rule for clipped highlights and backlit scenes, focus measure on every frame, look switch, preview sharpening
+(hwisp/README.md, "second picture-quality round"; all off by default except the preview sharpening). One set with the
+kernel module m9 (camss 0005-0009, 9f870ecc) and the three <tuning>_stock.yaml tables. Rebuilt from the rel8 core
+tree + 0126 and the r13 IPA tree + 0127; core and IPA module byte-identical to the round 2 work's own build. Same IPA
+key. HAL, libcamera-base.so and soft_ipa_proxy unchanged.
+Core cc6fb6cfbe14ff9fee05ac1d33b08f31fcc9918387ef0260e04a229735e2b418
+HAL 9b7df2f65bddb8c18f8f927e1578ec7d2b1ef79e4166705f895fbf2b7cd4ed49
+IPA fe56b040bbe5b58287e5605a5a0495c75deb9f1d2ad654bc1ba6a2a5354aa069 sign 57a58200005f3a55f5c8c5ce0ee52dcbd8c402ab8b0adebb05055e7d92b8f8b5

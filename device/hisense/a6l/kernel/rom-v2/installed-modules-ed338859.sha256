@@ -7,6 +7,8 @@
 # 15 Dec 2026 (rel8): qcom-camss.ko is no longer the installed m4 build (09eabba7...) but the hardware-ISP m8 build
 # (camss 0005-0008, kernel/camera/hwisp; built against the same objects, firmware/extracted/camera-iq-20261213/module/,
 # copy of WSL /home/a6l/camera-iq-20261213/out). It ships only together with the 13 Dec libcamera set.
+# 15 Dec 2026 (rel9): m9 (camss 0005-0009: tone LUT loaded into a running stream on request; firmware/extracted/
+# camera-iq-20261215/module/, copy of WSL /home/a6l/camera-iq-20261215/out). It ships only together with the 15 Dec libcamera set.
 # Format: sha256sum -c, paths relative to vendor/lib/modules. The ramdisk module is listed as a comment only:
 # ramdisk sdhci-msm.ko f50042c38b486d57... (boot ed338859, /home/a6l/idn-vma-20261014/modules/sdhci-msm.ko).
 # Used by tools/stage-rom-v2-prebuilts.sh (A6L_KERNEL=installed): every staged module must match, except the ones
@@ -76,7 +78,7 @@ a8826429fa9ef4dfa662fe41b2df87bd82d126592a8f8658574debc623d64cae  q6routing.ko
 d91f73d98d0549a20b3cb1abfaa707bcb7675b5eefd07e9ae15987b65969e675  q6voice-common.ko
 00861640cb4da2c9943fcd98271372ffd8106d309cc977980a2cf033c7e3e424  q6voice-dai.ko
 90db44d73ed25c08c67c4755a4548e943b90d787e6810e767f2d3942b70ed0df  q6voice.ko
-49428fd7afa38a7c5389f458cd83d7bd76321314cc42f3b7a9152ba222c76c93  qcom-camss.ko
+9f870eccbcf2e87081c5960806c2d94343918f7e28e853f0f614a1d0b37d91fb  qcom-camss.ko
 fe4470d60ffb06119c1139ea8706c219f72c0b041480e625a155ffc1438e6ce9  qcom-spmi-adc5.ko
 671ec64c79f3e7dda657ebe6a83bcc12ac0925eaa65513dc476f9781d67ac25c  qcom-spmi-rradc.ko
 e6a09bae5518f30b2e54231a4ec3087b88bdff7b3d9233d0896e6f3d24be85ab  qcom-vadc-common.ko

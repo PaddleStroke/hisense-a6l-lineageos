@@ -115,7 +115,7 @@ case "$A6L_KERNEL" in
       INST_MAN=$R/device/hisense/a6l/kernel/rom-v2/installed-modules-ed338859.sha256
       INST_MODS=${A6L_INSTALLED_MODULES:-/home/a6l/idn-vma-20261014/modules}   # vendor 0ed8fc4d set (vma-final-module-audit.json)
       INST_TOUCH=$X/touch-charger-20261016/module/edt-ft5x06.ko                 # vendor 4ddfbd57 replaced only this one
-      INST_CAMSS=$X/camera-iq-20261213/module/qcom-camss.ko                     # 15 Dec 2026 (rel8): hardware ISP m8 replaces the installed m4 build
+      INST_CAMSS=$X/camera-iq-20261215/module/qcom-camss.ko                     # 15 Dec 2026 (rel9): hardware ISP m9 (rel8: m8, camera-iq-20261213) replaces the installed m4 build
       rm -f $P/lib/modules/*.ko
       grep -v '^#' $INST_MAN | while read -r sum n; do
         src=$INST_MODS/$n; [ "$n" = edt-ft5x06.ko ] && src=$INST_TOUCH
