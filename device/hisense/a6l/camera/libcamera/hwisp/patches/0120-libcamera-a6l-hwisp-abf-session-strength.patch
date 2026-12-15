@@ -1,0 +1,182 @@
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -48,6 +48,15 @@
+ /* camss 0004 (round 6): VFE noise filters, 0 = off, 1..255 strength */
+ constexpr uint32_t kCidIspNoise = kCidIspBase + 4;
+ constexpr uint32_t kCidIspBpc = kCidIspBase + 5;
++/* camss 0005 (A6L 0120): read-only bit mask of what the kernel driver does; absent on modules up to m4 */
++constexpr uint32_t kCidIspCaps = kCidIspBase + 6;
++constexpr uint32_t kCapAbfStrength = 0x1;	/* noise control = wanted strength, table and blend follow it live */
++/*
++ * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
++ * session now starts from this fixed strength (the module's own boot default) instead of what the previous session
++ * of any camera left there (0 after a bright session = no ABF for the whole next session).
++ */
++constexpr int kAbfSessionStrength = 96;
+ 
+ /*
+  * VFE noise filter strength from the analogue gain: off up to 1.4x, then 64 per doubling
+@@ -451,9 +460,14 @@
+ 	q = {};
+ 	q.id = kCidIspNoise;
+ 	hasNr_ = ioctl(fd_, VIDIOC_QUERYCTRL, &q) == 0;
++	/* A6L 0120 */
++	struct v4l2_control caps = {};
++	caps.id = kCidIspCaps;
++	caps_ = ioctl(fd_, VIDIOC_G_CTRL, &caps) == 0 ? static_cast<uint32_t>(caps.value) : 0;
+ 	LOG(Debayer, Info) << "A6L_HWISP: controls on " << entityName
+ 			   << (hasLut_ ? " (custom gamma LUT)" : " (sRGB LUT only, kernel without 0002)")
+-			   << (hasNr_ ? " (VFE noise filters)" : " (no VFE noise filters, kernel without 0004)");
++			   << (hasNr_ ? " (VFE noise filters)" : " (no VFE noise filters, kernel without 0004)")
++			   << ", kernel capabilities 0x" << std::hex << caps_ << std::dec;
+ }
+ 
+ bool A6lVfeIspControls::applyNoise(int nr, int bpc)
+@@ -888,13 +902,28 @@
+ 	noiseQ4_ = -1;
+ 	lastNoiseLog_ = -1;
+ 	nrTarget_ = -1;
+-	nrSession_ = -1;
+-	if (controls_->valid() && controls_->hasNoiseFilters() && !controls_->readNoise(nrSession_))
+-		nrSession_ = -1;
++	/*
++	 * A6L 0120 (11 Dec review K1/L1). Kernel with camss 0005: the noise control is the wanted strength, nothing is
++	 * latched, so no workaround; this camera's last strength is written now so that the first frames do not use
++	 * another camera's. Older kernel: the table is latched at STREAMON from the control, so write a fixed session
++	 * strength before it (configure() runs before STREAMON) instead of reading what the last session left.
++	 */
++	abfTrue_ = controls_->valid() && (controls_->caps() & kCapAbfStrength);
++	if (controls_->valid() && controls_->hasNoiseFilters()) {
++		if (abfTrue_) {
++			if (ownNr_ >= 0)
++				controls_->applyNoise(ownNr_, nrScale_ > 0 ? std::max(ownNr_, 64) : 0);
++		} else if (abfFix_) {
++			controls_->applyNoise(kAbfSessionStrength, nrScale_ > 0 ? 64 : 0);
++		}
++	}
++	beginNoiseSession();
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
+ 			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
+-			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF session "
+-			   << nrSession_ << (abfFix_ ? " (strength fix on)" : " (strength fix off)");
++			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF "
++			   << (abfTrue_ ? "follows the control (kernel 0005)"
++					: "session " + std::to_string(nrSession_) +
++						  (abfFix_ ? " (0120 fixed start, 0112 strength fix)" : " (strength fix off)"));
+ 	threads_ = 4;
+ 	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
+ 		threads_ = std::clamp(atoi(env), 1, 8);
+@@ -1367,8 +1396,10 @@
+ 		 * the filter, 0 made it maximal. Write nrSession_^2 / target instead (blend 80 nrSession_ / target);
+ 		 * stop() restores the true target for the next stream start.
+ 		 */
+-		if (abfFix_ && nrSession_ > 0)
++		if (!abfTrue_ && abfFix_ && nrSession_ > 0)
+ 			nr = std::clamp<int>(std::lround(static_cast<double>(nrSession_) * nrSession_ / std::max(nr, 16)), 1, 255);
++		if (abfTrue_)
++			ownNr_ = nr;	/* A6L 0120 */
+ 		const bool changed = nr != controlsNr_ || bpc != controlsBpc_;
+ 		if (!changed) {
+ 		} else if (controls_->applyNoise(std::min(nr, 255), std::min(bpc, 255))) {
+@@ -1389,6 +1420,30 @@
+ 	inputBufferReady.emit(input);
+ }
+ 
++/*
++ * A6L 0120: the per-session noise filter state, from configure() and again from start(): a restart without
++ * configure() (HAL flush) used to leave nrSession_ at -1, which switched the 0112 fix off for that session (L1).
++ */
++void DebayerHwIsp::beginNoiseSession()
++{
++	nrSession_ = -1;
++	controlsNr_ = -1;
++	controlsBpc_ = -1;
++	nrFailures_ = 0;
++	if (!controls_ || !controls_->valid() || !controls_->hasNoiseFilters() || abfTrue_)
++		return;
++	if (!controls_->readNoise(nrSession_))
++		nrSession_ = -1;
++}
++
++int DebayerHwIsp::start()
++{
++	if (controls_)
++		controls_->invalidateNoise();
++	beginNoiseSession();
++	return 0;
++}
++
+ void DebayerHwIsp::stop()
+ {
+ 	LOG(Debayer, Info) << "A6L_HWISP: stop after " << frames_ << " frames";
+@@ -1399,12 +1454,17 @@
+ 				   << " where the r11 model used another state; lag mean "
+ 				   << lagSumNs_ / statsFrames_ / 100000 / 10.0 << " ms, max "
+ 				   << lagMaxNs_ / 100000 / 10.0 << " ms";
+-	/* A6L 0112: leave the true ABF strength for the LUT the kernel latches at the next stream start */
+-	if (abfFix_ && nrSession_ > 0 && nrTarget_ >= 0 && controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
+-		const int bpc = controlsBpc_ >= 0 ? controlsBpc_ : (nrScale_ > 0 ? std::max(nrTarget_, 64) : 0);
+-		if (controls_->applyNoise(std::min(nrTarget_, 255), std::min(bpc, 255))) {
+-			controlsNr_ = nrTarget_;
+-			LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << nrTarget_ << " for the next stream start";
++	/*
++	 * A6L 0120: older kernels latch the ABF table at the next stream start, which may come without a configure()
++	 * (the HAL restarts after a flush): leave the fixed session strength, not this session's last target (0112 left
++	 * the target: 0 after bright light meant no ABF at all in the next session).
++	 */
++	if (!abfTrue_ && abfFix_ && controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
++		const int bpc = controlsBpc_ >= 0 ? controlsBpc_ : (nrScale_ > 0 ? 64 : 0);
++		if (controls_->applyNoise(kAbfSessionStrength, std::min(bpc, 255))) {
++			controlsNr_ = kAbfSessionStrength;
++			LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << kAbfSessionStrength
++					   << " for the next stream start";
+ 		}
+ 	}
+ 	nrSession_ = -1;
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -53,6 +53,10 @@
+ 	 * values says nothing about the hardware after another camera streamed: force a full write at the next apply.
+ 	 */
+ 	void invalidate() { first_ = true; nr_ = -1; bpc_ = -1; }
++	/* A6L 0120: only the noise filter cache (a stream restart without configure()) */
++	void invalidateNoise() { nr_ = -1; bpc_ = -1; }
++	/* A6L 0120: capability bits of the kernel driver (camss 0005), 0 on older modules */
++	uint32_t caps() const { return caps_; }
+ 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
+ 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
+ 	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
+@@ -64,6 +68,7 @@
+ 	int fd_ = -1;
+ 	bool hasLut_ = false;
+ 	bool hasNr_ = false;
++	uint32_t caps_ = 0;
+ 	int nr_ = -1;
+ 	int bpc_ = -1;
+ 	bool first_ = true;
+@@ -88,6 +93,7 @@
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
+ 	void setAfWindow(const Rectangle &window) override { stats_->setAfWindow(window); }	/* A6L camera-iq 0109 */
+ 	void setA6lFrameQuality(unsigned int level) override { frameQuality_ = level; }	/* A6L camera-iq 0116 */
++	int start() override;	/* A6L 0120 */
+ 	void stop() override;
+ 	/* A6L camera-iq 0115: this camera's tuning file (its LUT before its first parameters in this process) */
+ 	void setA6lTuning(const std::string &tuningFile);
+@@ -97,6 +103,7 @@
+ private:
+ 	Size patternSize(PixelFormat inputFormat) override;
+ 	void applyParams(const DebayerParams &params);
++	void beginNoiseSession();	/* A6L 0120 */
+ 
+ 	struct HwState {
+ 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
+@@ -157,6 +164,9 @@
+ 	int noiseQ4_ = -1;		/* fine-band luma noise estimate (EMA over frames), 1/16 code */
+ 	int nrSession_ = -1;		/* ABF control value latched by the kernel at this stream start */
+ 	int nrTarget_ = -1;		/* ABF strength wanted for the current gain */
++	/* A6L 0120 */
++	bool abfTrue_ = false;		/* kernel with camss 0005: the control is the wanted strength, no workaround */
++	int ownNr_ = -1;		/* this camera's last strength, written before its next STREAMON (0005 kernels) */
+ 	int lastNoiseLog_ = -1;
+ 	std::vector<uint8_t> chromaPass_;	/* first chroma pass output when the second pass runs */
+ 	unsigned int nrFailures_ = 0;

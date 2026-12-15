@@ -1,0 +1,343 @@
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-abf.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-abf.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-abf.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp-abf.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * A6L VFE 4.8 adaptive Bayer filter (abf48): the arithmetic of the noise profile control (patch 0007). Integer, no
++ * kernel services, so that tests/test_isp.c runs the same code on the build host.
++ *
++ * Checked against the Qualcomm camera stack for this VFE (mm-camera2 media-controller/modules/isp2):
++ *   hw/abf/abf48/abf48.c
++ *     564-565  bb = 13: the table holds 2^13 / (noise std x edge softness)
++ *     691-697  per intensity bin: clamp, x edge softness, Round(2^13 / product), a product of 0 gives 2^13
++ *     512-540  noise_std_lut_gen(): 64 entries, base = min(value, 511) in [8:0], |next - this| (at most 511) in
++ *              [17:9]                                                                      -> isp48_np_lut()
++ *     700-711  noise-preserve anchors: anchor_lo at most 1023, anchor_hi = anchor_lo + 1 when equal, gap at most 1023
++ *     712-719  lo_grgb = Round(256 x filter_strength_lo[0]), lo_rb = ... lo[1], the same for hi, at most 256
++ *     720-760  slope and shift: the largest shift i = 10..0 for which ((hi - lo) << i) / gap is at most 256 (at
++ *              least -256 when hi < lo), slope = Round(((hi - lo) << i) / gap)                -> isp48_np_preserve()
++ *   hw/abf/abf48/abf48_reg.h
++ *     143-163  ISP_ABF34_NoisePrsvCfg: word 0 anchor_lo [9:0], anchor_gap [25:16]; words 1 (GrGb) and 2 (RB):
++ *              lo [8:0], slope [21:12], shift [27:24]
++ *     65-68    table base and delta limits 511
++ *
++ * The control carries what stock's abf48 has after it interpolated two tuning regions for the current gain (user
++ * space does that part): 65 products "noise std x edge softness" in Q5 and the noise-preserve numbers.
++ */
++#ifndef QC_MSM_CAMSS_VFE_4_8_ISP_ABF_H
++#define QC_MSM_CAMSS_VFE_4_8_ISP_ABF_H
++
++#include "camss-vfe-4-8-isp.h"		/* A6L_ISP_NP_* */
++
++#define ISP48_NP_Q		32	/* the products are Q5 */
++#define ISP48_NP_ONE		8192	/* abf48.c:565 */
++#define ISP48_NP_BASE_MAX	511	/* abf48.h:66 */
++#define ISP48_NP_PRSV_MAX	256	/* abf48.h:40 */
++
++static inline u32 isp48_np_div_round(u32 a, u32 b)
++{
++	return (a + b / 2) / b;
++}
++
++/* The 64 table words of a profile */
++static inline void isp48_np_lut(const u16 *np, u32 *lut)
++{
++	u32 v[A6L_ISP_NP_STD_ENTRIES];
++	unsigned int i;
++
++	for (i = 0; i < A6L_ISP_NP_STD_ENTRIES; i++) {
++		u32 p = np[A6L_ISP_NP_STD + i];
++		u32 x = p ? isp48_np_div_round(ISP48_NP_ONE * ISP48_NP_Q, p) : ISP48_NP_ONE;
++
++		v[i] = x > ISP48_NP_BASE_MAX ? ISP48_NP_BASE_MAX : x;
++	}
++	for (i = 0; i < A6L_ISP_NP_STD_ENTRIES - 1; i++) {
++		u32 d = v[i + 1] > v[i] ? v[i + 1] - v[i] : v[i] - v[i + 1];
++
++		lut[i] = v[i] | (d << 9);	/* d is at most 511 because both values are */
++	}
++}
++
++/* One noise-preserve word (GrGb or RB) from the weights below (lo) and above (hi) the anchors, 9uQ8 */
++static inline u32 isp48_np_preserve_word(u32 lo, u32 hi, u32 gap)
++{
++	u32 diff, slope = 0;
++	int i;
++
++	if (lo > ISP48_NP_PRSV_MAX)
++		lo = ISP48_NP_PRSV_MAX;
++	if (hi > ISP48_NP_PRSV_MAX)
++		hi = ISP48_NP_PRSV_MAX;
++	diff = hi >= lo ? hi - lo : lo - hi;
++	for (i = 10; i >= 0; i--) {
++		if ((diff << i) / gap <= 256) {
++			slope = isp48_np_div_round(diff << i, gap);
++			break;
++		}
++	}
++	if (i < 0)
++		i = 0;
++	if (hi < lo)
++		slope = (0U - slope) & 0x3ff;	/* the 10-bit field holds the negative slope */
++	return lo | (slope << 12) | ((u32)i << 24);
++}
++
++/* The three noise-preserve words (0x640, 0x644, 0x648) of a profile */
++static inline void isp48_np_preserve(const u16 *np, u32 *words)
++{
++	u32 lo = np[A6L_ISP_NP_ANCHOR_LO], hi = np[A6L_ISP_NP_ANCHOR_HI], gap;
++
++	if (lo > 1023)
++		lo = 1023;
++	if (hi <= lo)
++		hi = lo + 1;
++	gap = hi - lo;
++	if (gap > 1023)
++		gap = 1023;
++	words[0] = lo | (gap << 16);
++	words[1] = isp48_np_preserve_word(np[A6L_ISP_NP_LO_GRGB], np[A6L_ISP_NP_HI_GRGB], gap);
++	words[2] = isp48_np_preserve_word(np[A6L_ISP_NP_LO_RB], np[A6L_ISP_NP_HI_RB], gap);
++}
++
++#endif /* QC_MSM_CAMSS_VFE_4_8_ISP_ABF_H */
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+@@ -31,6 +31,7 @@
+ #include "camss-vfe-4-8-isp.h"
+ #include "camss-vfe-4-8-isp-gamma.h"
+ #include "camss-vfe-4-8-isp-lsc.h"
++#include "camss-vfe-4-8-isp-abf.h"
+ 
+ static int a6l_isp_dbg = 1;
+ module_param(a6l_isp_dbg, int, 0644);
+@@ -82,6 +83,15 @@
+ module_param(a6l_isp_abf_live, int, 0644);
+ MODULE_PARM_DESC(a6l_isp_abf_live, "A6L ISP: 1 = the ABF noise table follows the strength control while streaming (other bank, then bank switch; default), 0 = one table per stream built for a6l_isp_nr_def");
+ 
++/*
++ * Patch 0007: the ABF noise table and noise-preserve weights come from the ISP Noise Profile control (user space
++ * sends the stock tuning's profile for the current gain) instead of the reference profile scaled by the strength.
++ * 0 ignores the profile control (the behaviour of patch 0005). Takes effect at the next control write or stream.
++ */
++static int a6l_isp_np = 1;
++module_param(a6l_isp_np, int, 0644);
++MODULE_PARM_DESC(a6l_isp_np, "A6L ISP: 1 = the ABF uses the noise profile control when user space has set one (default), 0 = always the reference profile scaled by the strength");
++
+ static uint a6l_isp_bpc_def = 64;
+ module_param(a6l_isp_bpc_def, uint, 0444);
+ MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255, 64 = the 1x reference thresholds) until userspace sets it");
+@@ -211,6 +221,7 @@
+ #define ISP48_DMI_ROLLOFF_GB_B_BANK1	0x13
+ #define ISP48_ABF_STRENGTH_REF		80	/* filter_strength 0.3125 (9uQ8) of the reference chromatix */
+ #define ISP48_ABF_PRESERVE_OFF		256	/* 9uQ8 1.0: all the noise is left in, i.e. nothing is filtered */
++#define ISP48_ABF_PRSV_ANCHOR_REF	(160 | (64 << 16))	/* anchors 160 and 224 of the reference chromatix */
+ /*
+  * A table bank may be rewritten only when the hardware no longer reads it. The bank bit takes effect at the frame
+  * start after the REG_UPDATE, so a second switch inside the same frame would rewrite the bank still in use (review
+@@ -496,11 +507,29 @@
+ 	return clamp_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * nr_lut, nr), 16, ISP48_ABF_PRESERVE_OFF);
+ }
+ 
+-/* slope 0, shift 10: the same weight below and above the anchors */
++static bool isp48_np_active(const struct vfe48_isp *isp)
++{
++	return a6l_isp_np && isp->np[A6L_ISP_NP_VALID];
++}
++
++/*
++ * The noise-preserve words that belong to the loaded table. From a profile: the profile's own (patch 0007).
++ * Otherwise slope 0, shift 10: the same weight below and above the reference anchors. Strength 0 switches the
++ * filtering off in both cases.
++ */
+ static void isp48_abf_strength(struct vfe_device *vfe, const struct vfe48_isp *isp)
+ {
+ 	u32 s = isp48_abf_preserve(isp->nr, isp->nr_lut);
+ 
++	if (isp->np_lut && isp->nr) {
++		isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, isp->np_prsv[0]);
++		isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, isp->np_prsv[1]);
++		isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, isp->np_prsv[2]);
++		return;
++	}
++	if (isp->np_lut)
++		s = ISP48_ABF_PRESERVE_OFF;
++	isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, ISP48_ABF_PRSV_ANCHOR_REF);
+ 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, (10 << 24) | s);
+ 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, (10 << 24) | s);
+ }
+@@ -509,7 +538,15 @@
+ {
+ 	u32 lut[A6L_ISP_ABF_LUT_ENTRIES];
+ 
+-	isp48_abf_lut(lut, isp->nr_lut);
++	if (isp48_np_active(isp)) {
++		isp48_np_lut(isp->np, lut);
++		isp48_np_preserve(isp->np, isp->np_prsv);
++		isp->np_lut = true;
++	} else {
++		isp48_abf_lut(lut, isp->nr_lut);
++		isp->np_lut = false;
++	}
++	isp->np_dirty = false;
+ 	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
+ 	wmb();
+ 	isp48_dmi_write32(vfe, ISP48_DMI_ABF_STD_BANK0 + bank, lut, ARRAY_SIZE(lut));
+@@ -617,8 +654,7 @@
+ 	isp_w(vfe, ISP48_ABF_RNR_SHIFT, sh);
+ 	isp_w(vfe, ISP48_ABF_BPC_CFG0, 8 | (8 << 8) | (256 << 16));	/* fmax 8, fmin 8, bpc offset 64 x 4 */
+ 	isp_w(vfe, ISP48_ABF_BPC_CFG1, 4 | (4 << 4) | (min_t(u32, isp->black, 4095) << 8));
+-	isp_w(vfe, ISP48_ABF_NOISE_PRSV_ANCHOR, 160 | (64 << 16));
+-	isp48_abf_strength(vfe, isp);
++	isp48_abf_strength(vfe, isp);		/* with the noise-preserve anchors */
+ 	isp->abf_cfg = ISP48_ABF_CFG_REF;
+ 	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg);	/* bank 0 */
+ }
+@@ -662,13 +698,21 @@
+  */
+ static bool isp48_abf_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
+ {
+-	if (!isp->abf_on || !a6l_isp_abf_live || !isp->nr || isp->nr == isp->nr_lut)
++	if (!isp->abf_on || !a6l_isp_abf_live)
+ 		return false;
++	if (isp48_np_active(isp)) {
++		/* patch 0007: a new profile, or the loaded table is not from a profile */
++		if (isp->np_lut && !isp->np_dirty)
++			return false;
++	} else if (!isp->nr || (isp->nr == isp->nr_lut && !isp->np_lut)) {
++		return false;
++	}
+ 	if (!isp48_bank_guard_ok(isp->abf_bank_jiffies)) {
+ 		isp48_bank_defer(isp, isp->abf_bank_jiffies);
+ 		return false;
+ 	}
+-	isp->nr_lut = isp->nr;
++	if (isp->nr)
++		isp->nr_lut = isp->nr;
+ 	isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
+ 	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
+ 	isp48_abf_strength(vfe, isp);
+@@ -794,7 +838,7 @@
+ 
+ 	if (a6l_isp_dbg)
+ 		dev_info(vfe->camss->dev,
+-			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
++			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u%s preserve %u lsc %s %ux%u blocks, subgrid %ux%u x %u, cfg %08x\n",
+ 			 vfe->id, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height,
+ 			 pattern, readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN),
+ 			 readl_relaxed(vfe->base + ISP48_MODULE_COLOR_EN), readl_relaxed(vfe->base + 0x04c),
+@@ -802,7 +846,7 @@
+ 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG0),
+ 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG1),
+ 			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->abf_on ? isp->nr : 0,
+-			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut,
++			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut, isp->np_lut ? " (profile)" : "",
+ 			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff,
+ 			 isp->lsc_on ? "on" : isp->lsc_unity ? "off (no mesh)" : "off",
+ 			 isp->lsc_on ? isp->lsc_grid.nx : 0, isp->lsc_on ? isp->lsc_grid.ny : 0,
+@@ -907,6 +951,9 @@
+ 	case A6L_CID_ISP_LSC_MESH:
+ 		what = ISP48_APPLY_LSC;		/* stored below, under the lock: the bank work reads it */
+ 		break;
++	case A6L_CID_ISP_NOISE_PROFILE:
++		what = ISP48_APPLY_NR;		/* stored below, under the lock */
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -916,6 +963,10 @@
+ 	live = isp->live && vfe->power_count > 0;
+ 	if (ctrl->id == A6L_CID_ISP_LSC_MESH)
+ 		isp48_lsc_store(isp, ctrl->p_new.p_u16);
++	if (ctrl->id == A6L_CID_ISP_NOISE_PROFILE) {
++		memcpy(isp->np, ctrl->p_new.p_u16, sizeof(isp->np));
++		isp->np_dirty = true;
++	}
+ 	if (live && (what & ISP48_APPLY_GAMMA) && !a6l_isp_live_lut) {
+ 		what &= ~ISP48_APPLY_GAMMA;	/* stored; programmed at the next stream start */
+ 		deferred = true;
+@@ -978,6 +1029,9 @@
+ 	isp->bpc_session = false;
+ 	isp->abf_bank = 0;
+ 	isp->abf_bank_jiffies = jiffies;
++	memset(isp->np, 0, sizeof(isp->np));
++	isp->np_dirty = false;
++	isp->np_lut = false;
+ 	for (i = 0; i < ARRAY_SIZE(isp->lsc_mesh); i++)
+ 		isp->lsc_mesh[i] = ISP48_LSC_UNITY;
+ 	isp->lsc_unity = true;
+@@ -987,7 +1041,7 @@
+ 	isp->lsc_bank_jiffies = jiffies;
+ 	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
+ 
+-	v4l2_ctrl_handler_init(hdl, 25);
++	v4l2_ctrl_handler_init(hdl, 26);
+ 
+ 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
+ 	cfg.name = "ISP Black Level";
+@@ -1071,6 +1125,19 @@
+ 	cfg.dims[0] = A6L_ISP_LSC_MESH_ENTRIES;
+ 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+ 
++	/* Patch 0007: ABF noise profile (layout: A6L_ISP_NP_* in the header); all 0 = none */
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.ops = &vfe48_isp_ctrl_ops;
++	cfg.id = A6L_CID_ISP_NOISE_PROFILE;
++	cfg.name = "ISP Noise Profile";
++	cfg.type = V4L2_CTRL_TYPE_U16;
++	cfg.min = 0;
++	cfg.max = 65535;
++	cfg.step = 1;
++	cfg.def = 0;
++	cfg.dims[0] = A6L_ISP_NP_ENTRIES;
++	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++
+ 	/*
+ 	 * Patch 0005: what this driver version does, for userspace (libcamera DebayerHwIsp) to adapt: with
+ 	 * A6L_ISP_CAP_ABF_STRENGTH the noise control is the wanted strength at any time (no carry-over, no inverted
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+@@ -30,10 +30,28 @@
+ #define A6L_CID_ISP_CAPS		(A6L_CID_ISP_BASE + 6)
+ #define A6L_ISP_CAP_ABF_STRENGTH	0x1	/* ISP Noise Filter = wanted strength, table and blend follow it live */
+ #define A6L_ISP_CAP_LSC			0x2	/* ISP Lens Shading Mesh is implemented */
+-#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC)
++#define A6L_ISP_CAP_NOISE_PROFILE	0x4	/* ISP Noise Profile is implemented */
++#define A6L_ISP_CAPS			(A6L_ISP_CAP_ABF_STRENGTH | A6L_ISP_CAP_LSC | A6L_ISP_CAP_NOISE_PROFILE)
+ /* patch 0006: u16[4 x 221] = R, Gr, Gb, B meshes of 17 x 13 gains, Q12 (4096 = 1.0 .. 32767) */
+ #define A6L_CID_ISP_LSC_MESH		(A6L_CID_ISP_BASE + 7)
+ #define A6L_ISP_LSC_MESH_ENTRIES	884
++/*
++ * Patch 0007: ABF noise profile, u16[72]: what stock's abf48 holds after interpolating its tuning for the current
++ * gain. [0..64] noise std x edge softness per intensity bin, Q5; then the noise-preserve weights (9uQ8, 256 = keep
++ * all the noise) below (lo) and above (hi) the anchors, the two anchors, and a valid flag (0 = no profile: the
++ * table is built from the ISP Noise Filter strength and the reference profile, as before).
++ */
++#define A6L_CID_ISP_NOISE_PROFILE	(A6L_CID_ISP_BASE + 8)
++#define A6L_ISP_NP_STD			0
++#define A6L_ISP_NP_STD_ENTRIES		65
++#define A6L_ISP_NP_LO_GRGB		65
++#define A6L_ISP_NP_LO_RB		66
++#define A6L_ISP_NP_HI_GRGB		67
++#define A6L_ISP_NP_HI_RB		68
++#define A6L_ISP_NP_ANCHOR_LO		69
++#define A6L_ISP_NP_ANCHOR_HI		70
++#define A6L_ISP_NP_VALID		71
++#define A6L_ISP_NP_ENTRIES		72
+ 
+ #define A6L_ISP_LUT_ENTRIES		512
+ #define A6L_ISP_ABF_LUT_ENTRIES		64
+@@ -68,6 +86,11 @@
+ 	u32 abf_cfg;		/* ABF_CFG (0x5E8) as programmed, without the bank bit */
+ 	/* Patch 0005 */
+ 	unsigned long abf_bank_jiffies;	/* when the ABF bank was last loaded (guard time before the next switch) */
++	/* Patch 0007 */
++	u16 np[A6L_ISP_NP_ENTRIES];	/* noise profile control */
++	bool np_dirty;			/* profile changed since the table was loaded */
++	bool np_lut;			/* the loaded table was built from a profile */
++	u32 np_prsv[3];			/* noise-preserve words of the profile the loaded table was built from */
+ 	struct delayed_work bank_work;
+ 
+ 	/* patch 0006: lens shading (mesh rolloff) */

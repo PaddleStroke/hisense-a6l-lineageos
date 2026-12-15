@@ -23,6 +23,19 @@ PRODUCT_COPY_FILES += \
     $(LIBCAMERA_A6L_DIR)/prebuilt/share/libcamera/ipa/simple/hi846_hwisp.yaml:$(TARGET_COPY_OUT_VENDOR)/share/libcamera/ipa/simple/hi846_hwisp.yaml \
     device/hisense/a6l/camera/camera_hal.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/camera_hal.yaml
 
+# Camera work of 11 Dec (libcamera 0122-0124): the stock tuning tables (lens shading meshes, ABF noise profiles, white
+# balance reference points) that hwisp/tools/extract_stock_tuning.py writes as <tuning>_stock.yaml. They are the
+# device maker's data and are not in this repository: the release prep has to put them into the build tree at
+# $(A6L_STOCK_TUNING_DIR) (default vendor/hisense/a6l-stock-tuning, relative to the top of the build tree). A table
+# that is not there is left out with a warning and the build goes on: libcamera then runs that camera without lens
+# shading correction, stock noise profiles and white balance hold, as before these patches.
+A6L_STOCK_TUNING_DIR ?= vendor/hisense/a6l-stock-tuning
+A6L_STOCK_TUNING_FOUND := $(foreach t,imx576_a6l s5k3t1 hi846,$(wildcard $(A6L_STOCK_TUNING_DIR)/$(t)_stock.yaml))
+PRODUCT_COPY_FILES += $(foreach f,$(A6L_STOCK_TUNING_FOUND),$(f):$(TARGET_COPY_OUT_VENDOR)/share/libcamera/ipa/simple/$(notdir $(f)))
+ifneq ($(words $(A6L_STOCK_TUNING_FOUND)),3)
+$(warning A6L camera: $(words $(A6L_STOCK_TUNING_FOUND)) of 3 stock tuning tables found in $(A6L_STOCK_TUNING_DIR): a camera without its table gets no lens shading correction, stock noise profiles or white balance hold (device/hisense/a6l/camera/libcamera/hwisp/README.md))
+endif
+
 # hw_get_module("camera") -> /vendor/lib64/hw/camera.libcamera.so
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera

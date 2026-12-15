@@ -1,0 +1,324 @@
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.c
+@@ -19,8 +19,10 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/io.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/moduleparam.h>
++#include <linux/workqueue.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-subdev.h>
+ 
+@@ -69,6 +71,16 @@
+ module_param(a6l_isp_nr_def, uint, 0444);
+ MODULE_PARM_DESC(a6l_isp_nr_def, "A6L ISP: initial ABF strength control (0..255, 96 ~ the noise profile of 2.8x gain) until userspace sets it");
+ 
++/*
++ * Patch 0005 (11 Dec review, K1): the ABF noise table used to be built once per stream from whatever strength the
++ * previous camera session left in the control, and the blend register went the wrong way. Now the table follows the
++ * control while streaming: it is loaded into the bank the hardware does not read and the bank bit is switched, as
++ * abf48 does on stock. 0 keeps one table per stream, built for a6l_isp_nr_def (never for a value left behind).
++ */
++static int a6l_isp_abf_live = 1;
++module_param(a6l_isp_abf_live, int, 0644);
++MODULE_PARM_DESC(a6l_isp_abf_live, "A6L ISP: 1 = the ABF noise table follows the strength control while streaming (other bank, then bank switch; default), 0 = one table per stream built for a6l_isp_nr_def");
++
+ static uint a6l_isp_bpc_def = 64;
+ module_param(a6l_isp_bpc_def, uint, 0444);
+ MODULE_PARM_DESC(a6l_isp_bpc_def, "A6L ISP: initial BPC strength control (0..255, 64 = the 1x reference thresholds) until userspace sets it");
+@@ -176,6 +188,13 @@
+ #define ISP48_DMI_ABF_STD_BANK0		0x0c
+ #define ISP48_LENS_CGC_ABF		BIT(7)
+ #define ISP48_ABF_STRENGTH_REF		80	/* filter_strength 0.3125 (9uQ8) of the reference chromatix */
++#define ISP48_ABF_PRESERVE_OFF		256	/* 9uQ8 1.0: all the noise is left in, i.e. nothing is filtered */
++/*
++ * A table bank may be rewritten only when the hardware no longer reads it. The bank bit takes effect at the frame
++ * start after the REG_UPDATE, so a second switch inside the same frame would rewrite the bank still in use (review
++ * K3). Two frames at the lowest frame rate libcamera uses (15 fps) are 134 ms.
++ */
++#define ISP48_BANK_GUARD_MS		200
+ #define ISP48_ABF_NR_REF		192	/* control value of the reference 8x-gain noise profile */
+ 
+ /*
+@@ -441,10 +460,23 @@
+ 	}
+ }
+ 
+-/* Blend strength (0x644/0x648 lo, slope 0, shift 10): the reference 0.3125 at the session's LUT strength */
++/*
++ * 0x644/0x648 [8:0] are abf48's noise-PRESERVE weights (ISP_ABF34_NoisePrsvCfg lo_grgb / lo_rb, 9uQ8 =
++ * 256 x chromatix filter_strength_lo, "how much noise is left in the result"): a SMALLER value filters more.
++ * Table built for the current strength: the reference 0.3125. Table built for another strength (a switch is pending,
++ * or a6l_isp_abf_live=0): scaled so that a higher strength still filters more. Strength 0: nothing is filtered.
++ */
++static u32 isp48_abf_preserve(unsigned int nr, unsigned int nr_lut)
++{
++	if (!nr || !nr_lut)
++		return ISP48_ABF_PRESERVE_OFF;
++	return clamp_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * nr_lut, nr), 16, ISP48_ABF_PRESERVE_OFF);
++}
++
++/* slope 0, shift 10: the same weight below and above the anchors */
+ static void isp48_abf_strength(struct vfe_device *vfe, const struct vfe48_isp *isp)
+ {
+-	u32 s = isp->nr_session ? min_t(u32, DIV_ROUND_CLOSEST(ISP48_ABF_STRENGTH_REF * isp->nr, isp->nr_session), 256) : 0;
++	u32 s = isp48_abf_preserve(isp->nr, isp->nr_lut);
+ 
+ 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_GRGB, (10 << 24) | s);
+ 	isp_w(vfe, ISP48_ABF_NOISE_PRSV_RB, (10 << 24) | s);
+@@ -454,13 +486,27 @@
+ {
+ 	u32 lut[A6L_ISP_ABF_LUT_ENTRIES];
+ 
+-	isp48_abf_lut(lut, isp->nr_session);
++	isp48_abf_lut(lut, isp->nr_lut);
+ 	isp_set(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
+ 	wmb();
+ 	isp48_dmi_write32(vfe, ISP48_DMI_ABF_STD_BANK0 + bank, lut, ARRAY_SIZE(lut));
+ 	wmb();
+ 	isp_clr(vfe, ISP48_LENS_CGC_OVERRIDE, ISP48_LENS_CGC_ABF);
+ 	isp->abf_bank = bank;
++	isp->abf_bank_jiffies = jiffies;
++}
++
++static bool isp48_bank_guard_ok(unsigned long last)
++{
++	return time_after_eq(jiffies, last + msecs_to_jiffies(ISP48_BANK_GUARD_MS));
++}
++
++/* Runs isp48_bank_work() when the guard time of a bank switched at "last" is over */
++static void isp48_bank_defer(struct vfe48_isp *isp, unsigned long last)
++{
++	unsigned long due = last + msecs_to_jiffies(ISP48_BANK_GUARD_MS) + 1;
++
++	schedule_delayed_work(&isp->bank_work, time_after(due, jiffies) ? due - jiffies : 1);
+ }
+ 
+ /* Full ABF programming at stream start (bank 0), w x h = CAMIF frame (radial centre) */
+@@ -528,23 +574,52 @@
+ 	isp_w(vfe, ISP48_BPC_CFG6, 64 | (32 << 8) | (off << 16));	/* Fmax 1.0 (Q6), Fmin 32 */
+ }
+ 
++/*
++ * Patch 0005: bring the ABF noise table to the current strength. Stream start: bank 0. Streaming: the other bank,
++ * then the bank bit, at most once per guard time; a change that comes earlier is done by isp48_bank_work().
++ * Returns true when registers were written.
++ */
++static bool isp48_abf_follow(struct vfe_device *vfe, struct vfe48_isp *isp)
++{
++	if (!isp->abf_on || !a6l_isp_abf_live || !isp->nr || isp->nr == isp->nr_lut)
++		return false;
++	if (!isp48_bank_guard_ok(isp->abf_bank_jiffies)) {
++		isp48_bank_defer(isp, isp->abf_bank_jiffies);
++		return false;
++	}
++	isp->nr_lut = isp->nr;
++	isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
++	isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
++	isp48_abf_strength(vfe, isp);
++	return true;
++}
++
+ static void isp48_apply_nf(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
+ {
+-	if (isp->nr_session && (what & ISP48_APPLY_NR)) {
+-		if (live && a6l_isp_live_lut && isp->nr && isp->nr != isp->nr_session) {
+-			/* new noise LUT into the inactive bank, then select it (abf48 bank toggle) */
+-			isp->nr_session = isp->nr;
+-			isp48_abf_load_lut(vfe, isp, !isp->abf_bank);
+-			isp_w(vfe, ISP48_ABF_CFG, isp->abf_cfg | (isp->abf_bank ? ISP48_ABF_CFG_BANK : 0));
+-		}
++	if (isp->abf_on && (what & ISP48_APPLY_NR)) {
++		if (live)
++			isp48_abf_follow(vfe, isp);
+ 		isp48_abf_strength(vfe, isp);
+ 	}
+-	if (isp->nr_session && (what & ISP48_APPLY_BLS))
++	if (isp->abf_on && (what & ISP48_APPLY_BLS))
+ 		isp_w(vfe, ISP48_ABF_BPC_CFG1, 4 | (4 << 4) | (min_t(u32, isp->black, 4095) << 8));
+ 	if (isp->bpc_session && (what & (ISP48_APPLY_BPC | ISP48_APPLY_WB | ISP48_APPLY_BLS)))
+ 		isp48_write_bpc(vfe, isp);
+ }
+ 
++/* A table change that had to wait for the guard time (process context) */
++static void isp48_bank_work(struct work_struct *work)
++{
++	struct vfe48_isp *isp = container_of(to_delayed_work(work), struct vfe48_isp, bank_work);
++	struct vfe_device *vfe = container_of(isp, struct vfe_device, a6l_isp);
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	if (isp->live && vfe->power_count > 0 && isp48_abf_follow(vfe, isp))
++		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
++}
++
+ static void isp48_apply(struct vfe_device *vfe, struct vfe48_isp *isp, u32 what, bool live)
+ {
+ 	isp48_apply_nf(vfe, isp, what, live);
+@@ -580,7 +655,8 @@
+ 		return;
+ 
+ 	isp->pattern = pattern;
+-	isp->nr_session = 0;
++	isp->abf_on = false;
++	isp->nr_lut = 0;
+ 	isp->bpc_session = false;
+ 	isp48_write_demux(vfe, isp, pattern);
+ 	isp48_write_demosaic(vfe, isp);
+@@ -591,9 +667,14 @@
+ 	lens &= ~(ISP48_LENS_EN_CHROMA_UPSAMPLE | ISP48_LENS_EN_ABF | ISP48_LENS_EN_BPC);
+ 	lens |= ISP48_LENS_EN_DEMUX | ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC;
+ 
+-	/* Round 6: noise filters with the strengths current at stream start */
+-	if ((a6l_isp_nf & 1) && isp->nr) {
+-		isp->nr_session = isp->nr;
++	/*
++	 * Round 6: noise filters. Patch 0005: the ABF is on in every stream (a strength of 0 at stream start no longer
++	 * leaves the whole session without it); with strength 0 its preserve weight is 1.0, and the table is built for
++	 * the default strength until the control says otherwise.
++	 */
++	if (a6l_isp_nf & 1) {
++		isp->abf_on = true;
++		isp->nr_lut = a6l_isp_abf_live && isp->nr ? isp->nr : clamp_t(uint, a6l_isp_nr_def, 1, 255);
+ 		isp48_write_abf(vfe, isp, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height);
+ 		lens |= ISP48_LENS_EN_ABF;
+ 	}
+@@ -615,14 +696,16 @@
+ 
+ 	if (a6l_isp_dbg)
+ 		dev_info(vfe->camss->dev,
+-			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u\n",
++			 "A6L_ISP vfe%u bayer %ux%u pattern %u lens %08x color %08x zoom %08x core %08x bls %08x wb %08x/%08x lut %08x nr %u bpc %u abf table %u preserve %u\n",
+ 			 vfe->id, line->fmt[MSM_VFE_PAD_SINK].width, line->fmt[MSM_VFE_PAD_SINK].height,
+ 			 pattern, readl_relaxed(vfe->base + ISP48_MODULE_LENS_EN),
+ 			 readl_relaxed(vfe->base + ISP48_MODULE_COLOR_EN), readl_relaxed(vfe->base + 0x04c),
+ 			 readl_relaxed(vfe->base + 0x050), readl_relaxed(vfe->base + ISP48_BLS_CFG),
+ 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG0),
+ 			 readl_relaxed(vfe->base + ISP48_DEMO_WB_L_CFG1),
+-			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->nr_session, isp->bpc_session ? isp->bpc : 0);
++			 readl_relaxed(vfe->base + ISP48_RGB_LUT_CFG), isp->abf_on ? isp->nr : 0,
++			 isp->bpc_session ? isp->bpc : 0, isp->nr_lut,
++			 readl_relaxed(vfe->base + ISP48_ABF_NOISE_PRSV_GRGB) & 0x1ff);
+ }
+ 
+ /* Called from vfe_set_module_cfg(vfe, 0) (output_lock held) */
+@@ -632,7 +715,8 @@
+ 	if (a6l_isp_dbg >= 2 && vfe->a6l_isp.bpc_session)
+ 		dev_info(vfe->camss->dev, "A6L_ISP vfe%u BPC corrected (last frame): hot %u cold %u\n", vfe->id,
+ 			 readl_relaxed(vfe->base + ISP48_BPC_STATS) & 0xffff, readl_relaxed(vfe->base + ISP48_BPC_STATS) >> 16);
+-	vfe->a6l_isp.nr_session = 0;
++	vfe->a6l_isp.abf_on = false;
++	vfe->a6l_isp.nr_lut = 0;
+ 	vfe->a6l_isp.bpc_session = false;
+ 	isp_clr(vfe, ISP48_MODULE_LENS_EN, ISP48_LENS_EN_BLS | ISP48_LENS_EN_DEMOSAIC | ISP48_LENS_EN_ABF |
+ 		ISP48_LENS_EN_BPC);
+@@ -652,6 +736,10 @@
+ 	unsigned long flags;
+ 	bool was;
+ 
++	/* 0005: no table change may run after the clocks are off (the work itself checks "live" under the lock) */
++	if (!on && vfe->a6l_isp.hdl_ready)
++		cancel_delayed_work_sync(&vfe->a6l_isp.bank_work);
++
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 	was = vfe->a6l_isp.live;
+ 	vfe->a6l_isp.live = false;
+@@ -776,11 +864,14 @@
+ 	isp->live = false;
+ 	isp->nr = min_t(uint, a6l_isp_nr_def, 255);
+ 	isp->bpc = min_t(uint, a6l_isp_bpc_def, 255);
+-	isp->nr_session = 0;
++	isp->abf_on = false;
++	isp->nr_lut = 0;
+ 	isp->bpc_session = false;
+ 	isp->abf_bank = 0;
++	isp->abf_bank_jiffies = jiffies;
++	INIT_DELAYED_WORK(&isp->bank_work, isp48_bank_work);
+ 
+-	v4l2_ctrl_handler_init(hdl, 20);
++	v4l2_ctrl_handler_init(hdl, 24);
+ 
+ 	cfg.id = A6L_CID_ISP_BLACK_LEVEL;
+ 	cfg.name = "ISP Black Level";
+@@ -832,7 +923,7 @@
+ 	/* DEMUX digital gain, Q10 (1024 = 1.0, max 31.99) */
+ 	v4l2_ctrl_new_std(hdl, &vfe48_isp_ctrl_ops, V4L2_CID_DIGITAL_GAIN, 1024, 32767, 1, 1024);
+ 
+-	/* Round 6: noise filter strengths (0 = off); the LUT strength is fixed per stream, the blend follows live */
++	/* Round 6: noise filter strengths (0 = off). Patch 0005: the ABF table and blend follow the control live */
+ 	memset(&cfg, 0, sizeof(cfg));
+ 	cfg.ops = &vfe48_isp_ctrl_ops;
+ 	cfg.type = V4L2_CTRL_TYPE_INTEGER;
+@@ -848,6 +939,21 @@
+ 	cfg.def = isp->bpc;
+ 	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
+ 
++	/*
++	 * Patch 0005: what this driver version does, for userspace (libcamera DebayerHwIsp) to adapt: with
++	 * A6L_ISP_CAP_ABF_STRENGTH the noise control is the wanted strength at any time (no carry-over, no inverted
++	 * blend), so the 0112 workaround must not be applied.
++	 */
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.ops = &vfe48_isp_ctrl_ops;
++	cfg.type = V4L2_CTRL_TYPE_BITMASK;
++	cfg.flags = V4L2_CTRL_FLAG_READ_ONLY;
++	cfg.id = A6L_CID_ISP_CAPS;
++	cfg.name = "ISP Capabilities";
++	cfg.max = A6L_ISP_CAPS;
++	cfg.def = A6L_ISP_CAPS;
++	v4l2_ctrl_new_custom(hdl, &cfg, NULL);
++
+ 	if (hdl->error) {
+ 		ret = hdl->error;
+ 		v4l2_ctrl_handler_free(hdl);
+@@ -863,6 +969,7 @@
+ {
+ 	if (!vfe->a6l_isp.hdl_ready)
+ 		return;
++	cancel_delayed_work_sync(&vfe->a6l_isp.bank_work);
+ 	v4l2_ctrl_handler_free(&vfe->a6l_isp.hdl);
+ 	vfe->a6l_isp.hdl_ready = false;
+ }
+diff -ruN a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-8-isp.h
+@@ -8,6 +8,7 @@
+ #define __CAMSS_VFE_4_8_ISP_H__
+ 
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ #include <media/v4l2-ctrls.h>
+ 
+ struct vfe_device;
+@@ -25,6 +26,11 @@
+ #define A6L_CID_ISP_NOISE		(A6L_CID_ISP_BASE + 4)	/* ABF (adaptive Bayer filter, abf48) */
+ #define A6L_CID_ISP_BPC			(A6L_CID_ISP_BASE + 5)	/* BPC/BCC (bad pixel / cluster correction, bpc48) */
+ 
++/* Patch 0005: read-only bit mask of what the driver does (absent on older modules) */
++#define A6L_CID_ISP_CAPS		(A6L_CID_ISP_BASE + 6)
++#define A6L_ISP_CAP_ABF_STRENGTH	0x1	/* ISP Noise Filter = wanted strength, table and blend follow it live */
++#define A6L_ISP_CAPS			A6L_ISP_CAP_ABF_STRENGTH
++
+ #define A6L_ISP_LUT_ENTRIES		512
+ #define A6L_ISP_ABF_LUT_ENTRIES		64
+ 
+@@ -43,10 +49,14 @@
+ 	/* Round 6 */
+ 	u8 nr;			/* ABF strength control (0 = off) */
+ 	u8 bpc;			/* BPC strength control (0 = off) */
+-	u8 nr_session;		/* ABF strength the noise LUT of this stream was built for (0 = ABF off) */
++	bool abf_on;		/* ABF enabled for this stream */
++	u8 nr_lut;		/* ABF strength the loaded noise LUT was built for */
+ 	bool bpc_session;	/* BPC enabled for this stream */
+ 	u8 abf_bank;		/* ABF noise LUT bank currently selected */
+ 	u32 abf_cfg;		/* ABF_CFG (0x5E8) as programmed, without the bank bit */
++	/* Patch 0005 */
++	unsigned long abf_bank_jiffies;	/* when the ABF bank was last loaded (guard time before the next switch) */
++	struct delayed_work bank_work;	/* a table change that had to wait for the guard time */
+ };
+ 
+ bool vfe48_isp_bayer_pattern(u32 code, u8 *pattern);

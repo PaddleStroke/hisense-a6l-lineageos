@@ -48,6 +48,24 @@ constexpr uint32_t kCidIspCcm0 = kCidIspBase + 0x10;
 /* camss 0004 (round 6): VFE noise filters, 0 = off, 1..255 strength */
 constexpr uint32_t kCidIspNoise = kCidIspBase + 4;
 constexpr uint32_t kCidIspBpc = kCidIspBase + 5;
+/* camss 0005 (A6L 0120): read-only bit mask of what the kernel driver does; absent on modules up to m4 */
+constexpr uint32_t kCidIspCaps = kCidIspBase + 6;
+constexpr uint32_t kCapAbfStrength = 0x1;	/* noise control = wanted strength, table and blend follow it live */
+/* camss 0006 (A6L 0122): lens shading mesh, u16[884] = R, Gr, Gb, B x 17 x 13, Q12 */
+constexpr uint32_t kCapLsc = 0x2;
+constexpr uint32_t kCapNoiseProfile = 0x4;		/* A6L 0123 (camss 0007) */
+constexpr uint32_t kCidIspNoiseProfile = kCidIspBase + 8;
+constexpr float kAbfSessionGain = 2.8f;		/* profile of a session's first frames when no gain is known yet */
+constexpr uint32_t kCidIspLsc = kCidIspBase + 7;
+/* camss 0008 (A6L 0125): read-only bit mask of what the driver does right now (bits: a6l_lsc.h kState*) */
+constexpr uint32_t kCapState = 0x8;
+constexpr uint32_t kCidIspState = kCidIspBase + 9;
+/*
+ * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
+ * session now starts from this fixed strength (the module's own boot default) instead of what the previous session
+ * of any camera left there (0 after a bright session = no ABF for the whole next session).
+ */
+constexpr int kAbfSessionStrength = 96;
 
 /*
  * VFE noise filter strength from the analogue gain: off up to 1.4x, then 64 per doubling
@@ -451,9 +469,14 @@ A6lVfeIspControls::A6lVfeIspControls(const std::string &entityName)
 	q = {};
 	q.id = kCidIspNoise;
 	hasNr_ = ioctl(fd_, VIDIOC_QUERYCTRL, &q) == 0;
+	/* A6L 0120 */
+	struct v4l2_control caps = {};
+	caps.id = kCidIspCaps;
+	caps_ = ioctl(fd_, VIDIOC_G_CTRL, &caps) == 0 ? static_cast<uint32_t>(caps.value) : 0;
 	LOG(Debayer, Info) << "A6L_HWISP: controls on " << entityName
 			   << (hasLut_ ? " (custom gamma LUT)" : " (sRGB LUT only, kernel without 0002)")
-			   << (hasNr_ ? " (VFE noise filters)" : " (no VFE noise filters, kernel without 0004)");
+			   << (hasNr_ ? " (VFE noise filters)" : " (no VFE noise filters, kernel without 0004)")
+			   << ", kernel capabilities 0x" << std::hex << caps_ << std::dec;
 }
 
 bool A6lVfeIspControls::applyNoise(int nr, int bpc)
@@ -478,6 +501,75 @@ bool A6lVfeIspControls::applyNoise(int nr, int bpc)
 	}
 	nr_ = nr;
 	bpc_ = bpc;
+	return true;
+}
+
+/* A6L 0122 */
+bool A6lVfeIspControls::hasLsc() const
+{
+	return fd_ >= 0 && (caps_ & kCapLsc);
+}
+
+bool A6lVfeIspControls::applyLsc(const a6l_lsc::Control &mesh)
+{
+	if (!hasLsc())
+		return false;
+
+	a6l_lsc::Control copy = mesh;
+	struct v4l2_ext_control c = {};
+	c.id = kCidIspLsc;
+	c.size = sizeof(copy);
+	c.p_u16 = copy.data();
+	struct v4l2_ext_controls cs = {};
+	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
+	cs.count = 1;
+	cs.controls = &c;
+	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
+		LOG(Debayer, Error) << "A6L_HWISP: lens shading mesh control failed: " << strerror(errno);
+		return false;
+	}
+	return true;
+}
+
+/* A6L 0125 */
+bool A6lVfeIspControls::readIspState(uint32_t &state) const
+{
+	if (fd_ < 0 || !(caps_ & kCapState))
+		return false;
+	struct v4l2_control c = {};
+	c.id = kCidIspState;
+	if (ioctl(fd_, VIDIOC_G_CTRL, &c) < 0) {
+		LOG(Debayer, Warning) << "A6L_HWISP: reading the ISP state control failed: " << strerror(errno);
+		return false;
+	}
+	state = static_cast<uint32_t>(c.value);
+	return true;
+}
+
+/* A6L 0123 */
+bool A6lVfeIspControls::hasNoiseProfile() const
+{
+	return fd_ >= 0 && hasNr_ && (caps_ & kCapNoiseProfile);
+}
+
+bool A6lVfeIspControls::applyNoiseProfile(const a6l_abf::Control &profile)
+{
+	if (!hasNoiseProfile())
+		return false;
+
+	a6l_abf::Control copy = profile;
+	struct v4l2_ext_control c = {};
+	c.id = kCidIspNoiseProfile;
+	c.size = sizeof(copy);
+	c.p_u16 = copy.data();
+	struct v4l2_ext_controls cs = {};
+	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
+	cs.count = 1;
+	cs.controls = &c;
+	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
+		LOG(Debayer, Error) << "A6L_HWISP: noise profile control failed: " << strerror(errno);
+		return false;
+	}
 	return true;
 }
 
@@ -621,10 +713,138 @@ DebayerHwIsp::DebayerHwIsp(std::unique_ptr<SwStatsCpu> stats, const CameraManage
 
 DebayerHwIsp::~DebayerHwIsp() = default;
 
+/*
+ * A6L 0123: the "abf" section of <tuning>_stock.yaml: the six regions of the stock ABF tuning, as parallel lists
+ * (noise_std is 6 x 65 values). Used only when stock itself selected the region by the sensor gain.
+ */
+static a6l_abf::Tables a6lReadStockAbf(const ValueNode &root, std::string &why)
+{
+	a6l_abf::Tables t;
+
+	if (!root.contains("abf")) {
+		why = "no abf section";
+		return t;
+	}
+	const ValueNode &abf = root["abf"];
+	if (abf["enable"].get<int>().value_or(0) == 0 || abf["control_gain"].get<int>().value_or(0) == 0) {
+		why = "stock ABF off or controlled by the lux index";
+		return t;
+	}
+	auto list = [&](const char *name, size_t n) {
+		auto v = abf[name].get<std::vector<double>>();
+		if (!v || v->size() != n)
+			v.reset();
+		return v;
+	};
+	const auto gs = list("gain_start", a6l_abf::kSets), ge = list("gain_end", a6l_abf::kSets);
+	const auto es = list("edge_softness", a6l_abf::kSets);
+	const auto lo0 = list("strength_lo_0", a6l_abf::kSets), lo1 = list("strength_lo_1", a6l_abf::kSets);
+	const auto hi0 = list("strength_hi_0", a6l_abf::kSets), hi1 = list("strength_hi_1", a6l_abf::kSets);
+	const auto al = list("anchor_lo", a6l_abf::kSets), ah = list("anchor_hi", a6l_abf::kSets);
+	const auto ns = list("noise_std", a6l_abf::kSets * a6l_abf::kBins);
+	if (!gs || !ge || !es || !lo0 || !lo1 || !hi0 || !hi1 || !al || !ah || !ns) {
+		why = "abf lists missing or of the wrong length";
+		return t;
+	}
+	for (unsigned int i = 0; i < a6l_abf::kSets; i++) {
+		a6l_abf::Set &s = t.sets[i];
+		s.gainStart = static_cast<float>((*gs)[i]);
+		s.gainEnd = static_cast<float>((*ge)[i]);
+		s.edgeSoftness = static_cast<float>((*es)[i]);
+		s.strengthLo[0] = static_cast<float>((*lo0)[i]);
+		s.strengthLo[1] = static_cast<float>((*lo1)[i]);
+		s.strengthHi[0] = static_cast<float>((*hi0)[i]);
+		s.strengthHi[1] = static_cast<float>((*hi1)[i]);
+		s.anchorLo = static_cast<float>((*al)[i]);
+		s.anchorHi = static_cast<float>((*ah)[i]);
+		for (unsigned int k = 0; k < a6l_abf::kBins; k++)
+			s.noiseStd[k] = static_cast<float>((*ns)[i * a6l_abf::kBins + k]);
+	}
+	if (!a6l_abf::plausible(t)) {
+		why = "abf values out of range";
+		return t;
+	}
+	t.valid = true;
+	return t;
+}
+
+/*
+ * A6L 0122: the stock tuning tables of this camera, <tuning>_stock.yaml beside <tuning>_hwisp.yaml (generated by
+ * hwisp/tools/extract_stock_tuning.py; not part of the build). Without the file there is no lens shading correction.
+ */
+void DebayerHwIsp::loadA6lStockTables(const std::string &tuningFile)
+{
+	static const char *const channels[4] = { "r", "gr", "gb", "b" };
+
+	lscTables_ = a6l_lsc::Tables();
+	abfTables_ = a6l_abf::Tables();
+	std::string path = tuningFile;
+	const std::string suffix = "_hwisp.yaml";
+	if (path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0)
+		path.replace(path.size() - suffix.size(), suffix.size(), "_stock.yaml");
+	else
+		path.clear();
+	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_STOCK"); env && env[0])
+		path = env;
+	File file(path);
+	if (path.empty() || !file.open(File::OpenModeFlag::ReadOnly)) {
+		LOG(Debayer, Info) << "A6L_HWISP: 0122 no stock tuning tables ('" << path << "'): no lens shading correction";
+		return;
+	}
+	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
+	if (data) {
+		std::string why;
+		abfTables_ = a6lReadStockAbf(*data, why);
+		LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF noise profiles "
+				   << (abfTables_.valid ? "read (6 gain regions from " +
+								  std::to_string(abfTables_.sets[0].gainStart) + " to " +
+								  std::to_string(abfTables_.sets[a6l_abf::kSets - 2].gainEnd) + ")"
+							: "not used: " + why);
+	}
+	if (!data || !data->contains("lsc") || !(*data)["lsc"].contains("meshes")) {
+		LOG(Debayer, Warning) << "A6L_HWISP: 0122 '" << path << "' has no lsc meshes";
+		return;
+	}
+	const ValueNode &lsc = (*data)["lsc"];
+	if (lsc["width"].get<unsigned int>().value_or(0) != a6l_lsc::kWidth ||
+	    lsc["height"].get<unsigned int>().value_or(0) != a6l_lsc::kHeight) {
+		LOG(Debayer, Warning) << "A6L_HWISP: 0122 '" << path << "': mesh is not 17 x 13";
+		return;
+	}
+	auto read = [&](const char *name, a6l_lsc::Mesh &mesh) {
+		if (!lsc["meshes"].contains(name))
+			return false;
+		for (unsigned int c = 0; c < 4; c++) {
+			const auto v = lsc["meshes"][name][channels[c]].get<std::vector<double>>();
+			if (!v || v->size() != a6l_lsc::kPoints)
+				return false;
+			for (unsigned int i = 0; i < a6l_lsc::kPoints; i++) {
+				if (!((*v)[i] >= 0.5 && (*v)[i] <= 16.0))
+					return false;
+				mesh[c * a6l_lsc::kPoints + i] = static_cast<float>((*v)[i]);
+			}
+		}
+		return true;
+	};
+	lscTables_.valid = lsc["enable"].get<int>().value_or(1) != 0 && read("normal_tl84", lscTables_.normal);
+	lscTables_.hasLowLight = lscTables_.valid && read("lowlight_tl84", lscTables_.lowLight);
+	/* stock low-light points apply only when stock itself went by the sensor gain */
+	lscStockGain_ = lsc["lowlight"]["control_enable"].get<int>().value_or(0) != 0 &&
+			lsc["lowlight"]["control_gain"].get<int>().value_or(0) != 0;
+	lscStockStart_ = lsc["lowlight"]["gain_start"].get<float>().value_or(0.0f);
+	lscStockEnd_ = lsc["lowlight"]["gain_end"].get<float>().value_or(0.0f);
+	LOG(Debayer, Info) << "A6L_HWISP: 0122 stock tables " << path << ": lens shading mesh "
+			   << (lscTables_.valid ? "normal" : "missing") << (lscTables_.hasLowLight ? " + low light" : "")
+			   << ", stock low-light control " << (lscStockGain_ ? "sensor gain" : "lux index (not available here)");
+}
+
 void DebayerHwIsp::setA6lTuning(const std::string &tuningFile)
 {
+	loadA6lStockTables(tuningFile);
+
 	/* A6L camera-iq 0115: the Adjust tone of the tuning file, with the IPA's defaults and clamps (adjust.cpp) */
 	tone_ = a6l_tone::TuningTone();
+	aeQuantile_ = 0.0f;
 	File file(tuningFile);
 	if (tuningFile.empty() || !file.open(File::OpenModeFlag::ReadOnly)) {
 		LOG(Debayer, Warning) << "A6L_HWISP: 0115 tuning '" << tuningFile
@@ -638,6 +858,11 @@ void DebayerHwIsp::setA6lTuning(const std::string &tuningFile)
 		return;
 	}
 	for (const ValueNode &algo : (*data)["algorithms"].asList()) {
+		/* A6L 0125: the quantile of the exposure control's highlight limit (the statistics keep its samples) */
+		if (algo.contains("Agc")) {
+			const double q = algo["Agc"]["highlightQuantile"].get<double>().value_or(0.0);
+			aeQuantile_ = q > 0.0 && q < 1.0 ? static_cast<float>(q) : 0.0f;
+		}
 		if (!algo.contains("Adjust"))
 			continue;
 		const ValueNode &adj = algo["Adjust"];
@@ -888,13 +1113,39 @@ int DebayerHwIsp::configure(const StreamConfiguration &inputCfg,
 	noiseQ4_ = -1;
 	lastNoiseLog_ = -1;
 	nrTarget_ = -1;
-	nrSession_ = -1;
-	if (controls_->valid() && controls_->hasNoiseFilters() && !controls_->readNoise(nrSession_))
-		nrSession_ = -1;
+	/*
+	 * A6L 0120 (11 Dec review K1/L1). Kernel with camss 0005: the noise control is the wanted strength, nothing is
+	 * latched, so no workaround; this camera's last strength is written now so that the first frames do not use
+	 * another camera's. Older kernel: the table is latched at STREAMON from the control, so write a fixed session
+	 * strength before it (configure() runs before STREAMON) instead of reading what the last session left.
+	 */
+	abfTrue_ = controls_->valid() && (controls_->caps() & kCapAbfStrength);
+	/*
+	 * A6L 0125: persist.vendor.a6l.hwisp.abf.live=0 (first runs, no root needed): the kernel's noise table is never
+	 * changed while streaming. One strength for the whole stream (the fixed session strength, written before
+	 * STREAMON), no stock profile; the bad pixel correction still follows the gain (it has no table).
+	 */
+	abfLive_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABF_LIVE", "persist.vendor.a6l.hwisp.abf.live", 1) != 0;
+	if (controls_->valid() && controls_->hasNoiseFilters()) {
+		if (abfTrue_) {
+			if (!abfLive_)
+				controls_->applyNoise(nrScale_ > 0 ? kAbfSessionStrength : 0, nrScale_ > 0 ? 64 : 0);
+			else if (ownNr_ >= 0)
+				controls_->applyNoise(ownNr_, nrScale_ > 0 ? std::max(ownNr_, 64) : 0);
+		} else if (abfFix_) {
+			controls_->applyNoise(kAbfSessionStrength, nrScale_ > 0 ? 64 : 0);
+		}
+	}
+	beginNoiseSession();
+	configureAbfProfile();
+	configureLsc();
 	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
 			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
-			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF session "
-			   << nrSession_ << (abfFix_ ? " (strength fix on)" : " (strength fix off)");
+			   << ", luma NR " << lnrScale_ << "%, chroma pass 2 " << cnrScale_ << "%, ABF "
+			   << (abfTrue_ && !abfLive_ ? "fixed strength per stream (abf.live 0)"
+			       : abfTrue_ ? "follows the control (kernel 0005)"
+					: "session " + std::to_string(nrSession_) +
+						  (abfFix_ ? " (0120 fixed start, 0112 strength fix)" : " (strength fix off)"));
 	threads_ = 4;
 	if (const char *env = getenv("LIBCAMERA_A6L_HWISP_THREADS"); env && env[0])
 		threads_ = std::clamp(atoi(env), 1, 8);
@@ -1139,6 +1390,9 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 	stats_->setA6lFlags(timedUsed ? static_cast<uint8_t>(SwIspStats::kA6lStateTimed |
 							      (uncertain ? SwIspStats::kA6lStateUncertain : 0))
 				      : 0);
+	/* A6L 0125: first frame of a stream: is the lens shading correction really applied? */
+	if (lscStateDue_)
+		confirmLsc();
 	if (st->valid) {
 		std::array<float, 256> lin;
 		unsigned int j = 0;
@@ -1160,6 +1414,15 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 				      1.0f / std::max(st->gains.b(), 1e-3f) });
 		stats_->setYuvInverse(lin, inv, invGains, st->black8);
 	}
+	/*
+	 * A6L 0122: the lens shading correction brightens the frame mean; the exposure targets of the tuning files
+	 * were set without it (their "missing-LSC" factor), so the mean brightness is reported divided by that mean
+	 * gain. A6L 0125: by the statistics themselves, which leave the top of the luminance histogram where it is
+	 * (0122 divided every sample through the inverse gains: a clipped pixel read 1 / gain of white and the
+	 * exposure control's highlight limit and clip detection could not trigger). 1 when the kernel does not
+	 * report the correction on.
+	 */
+	stats_->setA6lLscGain(lscStatsGain_, aeQuantile_);
 	stats_->processFrame(frame, 0, const_cast<MappedFrameBuffer &>(in));
 
 	/*
@@ -1359,7 +1622,16 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 	if (controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
 		int nr = a6lNoiseStrength(params.analogueGain, nrScale_);
 		nr = (nr + 8) & ~15;	/* 16-step quantisation: no register traffic for small gain changes */
+		/*
+		 * A6L 0123: with a stock profile in the kernel the strength control only says "on": the amount comes
+		 * from the profile of the gain, at every gain (stock's main camera filters from gain 1.0 on).
+		 */
+		if (abfProfileOn_ && nrScale_ > 0)
+			nr = std::max(nr, 16);
 		const int bpc = nrScale_ > 0 ? std::max(nr, 64) : 0;
+		/* A6L 0125: abf.live 0: the strength of the stream start, so the kernel never loads another table */
+		if (abfTrue_ && !abfLive_)
+			nr = nrScale_ > 0 ? kAbfSessionStrength : 0;
 		nrTarget_ = nr;
 		/*
 		 * A6L 0112: kernel 0004 latches the ABF noise LUT at stream start (nrSession_) and then only sets the blend
@@ -1367,8 +1639,10 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 		 * the filter, 0 made it maximal. Write nrSession_^2 / target instead (blend 80 nrSession_ / target);
 		 * stop() restores the true target for the next stream start.
 		 */
-		if (abfFix_ && nrSession_ > 0)
+		if (!abfTrue_ && abfFix_ && nrSession_ > 0)
 			nr = std::clamp<int>(std::lround(static_cast<double>(nrSession_) * nrSession_ / std::max(nr, 16)), 1, 255);
+		if (abfTrue_)
+			ownNr_ = nr;	/* A6L 0120 */
 		const bool changed = nr != controlsNr_ || bpc != controlsBpc_;
 		if (!changed) {
 		} else if (controls_->applyNoise(std::min(nr, 255), std::min(bpc, 255))) {
@@ -1384,9 +1658,220 @@ void DebayerHwIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outp
 		}
 	}
 
+	updateAbfProfile(params.analogueGain);
+	updateLsc(params.analogueGain);
+
 	bench_.finishFrame();
 	outputBufferReady.emit(output);
 	inputBufferReady.emit(input);
+}
+
+/*
+ * A6L 0122: lens shading. Switches: persist.vendor.a6l.hwisp.lsc (percent of the correction, 0 = off, default 100),
+ * .lsc.llstart / .lsc.llend (sensor gain x 100 between which the low-light mesh takes over; start 0 = never;
+ * defaults 800 / 1200, or stock's own points where stock went by gain), .lsc.ae (1 = keep the exposure of the
+ * centre as it was without the correction), .lsc.live (1 = follow the gain with the low-light mesh while streaming;
+ * 0 = the mesh of the stream start only). Called from configure(): the mesh must be in the control before STREAMON.
+ * A6L 0125: whether the kernel applies it is read from its state control (camss 0008), before the stream (is the
+ * kernel switch on?) and at the first frame (confirmLsc(): is the block on in this stream?). A kernel without that
+ * control gets the all-1.0 mesh: its switch cannot be known, and statistics are never divided for a correction
+ * that may not be there.
+ */
+/*
+ * A6L 0123: the stock tuning's ABF noise profile for the sensor gain, in place of the reference profile scaled by
+ * the strength. Needs camss 0007 (capability bit), the stock tables and persist.vendor.a6l.hwisp.abf.stock != 0
+ * (default 1). The kernel keeps the control between sessions and cameras, so it is written at every configure():
+ * the profile of this camera's last gain (2.8 before the first frame ever), or all 0 to withdraw another
+ * camera's when this one has none.
+ */
+void DebayerHwIsp::configureAbfProfile()
+{
+	abfStock_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABF_STOCK", "persist.vendor.a6l.hwisp.abf.stock", 1) != 0;
+	abfProfileOn_ = false;
+	abfProfileFailures_ = 0;
+	if (!controls_ || !controls_->valid() || !controls_->hasNoiseProfile()) {
+		LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles off (kernel without the noise profile control)";
+		return;
+	}
+	const bool want = abfStock_ && abfLive_ && abfTables_.valid && nrScale_ > 0;
+	if (!abfStepValid_)
+		abfStep_ = a6l_abf::gainStep(kAbfSessionGain);
+	const a6l_abf::Control profile =
+		a6l_abf::control(want ? abfTables_ : a6l_abf::Tables(), a6l_abf::stepGain(abfStep_), nrScale_);
+	if (!controls_->applyNoiseProfile(profile)) {
+		abfProfileFailures_ = 3;
+		return;
+	}
+	abfProfileOn_ = want;
+	abfStepValid_ = want;
+	LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles " << (want ? "on" : "off") << " (switch " << abfStock_
+			   << ", live " << abfLive_
+			   << ", tables " << (abfTables_.valid ? "read" : "none") << ", scale " << nrScale_ << "%"
+			   << (want ? ", session start gain " + std::to_string(a6l_abf::stepGain(abfStep_)) : std::string())
+			   << ")";
+}
+
+void DebayerHwIsp::updateAbfProfile(float gain)
+{
+	if (!abfProfileOn_ || abfProfileFailures_ >= 3)
+		return;
+	const int step = a6l_abf::gainStep(std::isfinite(gain) ? gain : 1.0f);
+	if (step == abfStep_)
+		return;
+	const a6l_abf::Control profile = a6l_abf::control(abfTables_, a6l_abf::stepGain(step), nrScale_);
+	if (!controls_->applyNoiseProfile(profile)) {
+		if (++abfProfileFailures_ >= 3)
+			LOG(Debayer, Error) << "A6L_HWISP: noise profile control failed 3 times, stopped writing it";
+		return;
+	}
+	abfProfileFailures_ = 0;
+	abfStep_ = step;
+	const a6l_abf::Region r = a6l_abf::region(abfTables_, a6l_abf::stepGain(step));
+	if (frames_ <= 8 || frames_ % 30 == 0)
+		LOG(Debayer, Info) << "A6L_HWISP: 0123 ABF profile for gain " << a6l_abf::stepGain(step) << " (stock region "
+				   << r.index + 1 << " + " << r.ratio << " of the next, keep-noise weight "
+				   << profile[a6l_abf::kNpLoGrGb] << "/256)";
+}
+
+void DebayerHwIsp::configureLsc()
+{
+	lscStrength_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LSC", "persist.vendor.a6l.hwisp.lsc", 100), 0, 100);
+	int start = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LLSTART", "persist.vendor.a6l.hwisp.lsc.llstart", -1);
+	int end = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LLEND", "persist.vendor.a6l.hwisp.lsc.llend", -1);
+	if (start < 0)
+		start = lscStockGain_ ? static_cast<int>(std::lround(lscStockStart_ * 100.0f)) : 800;
+	if (end < 0)
+		end = lscStockGain_ ? static_cast<int>(std::lround(lscStockEnd_ * 100.0f)) : std::max(1200, start * 3 / 2);
+	lscLlStart_ = start / 100.0f;
+	lscLlEnd_ = std::max(end, start + 1) / 100.0f;
+	lscAe_ = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_AE", "persist.vendor.a6l.hwisp.lsc.ae", 1) != 0;
+	lscLiveKnob_ = a6lKnob("LIBCAMERA_A6L_HWISP_LSC_LIVE", "persist.vendor.a6l.hwisp.lsc.live", 1) != 0;
+
+	/* nothing is taken as applied before the kernel says so (confirmLsc()) */
+	lscWanted_ = false;
+	lscStateDue_ = false;
+	lscStateTries_ = 0;
+	lscMeshGain_ = 1.0f;
+	lscLive_ = false;
+	lscOn_ = false;
+	lscStatsGain_ = 1.0f;
+	lscFailures_ = 0;
+	if (!controls_ || !controls_->hasLsc()) {
+		LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading: kernel without camss 0006, off";
+		return;
+	}
+	uint32_t state = 0;
+	const bool known = controls_->readIspState(state);
+	/* always written: the controls are shared, the last camera's mesh must not stay */
+	const bool want = a6l_lsc::sendMesh(lscTables_.valid, lscStrength_, known, state);
+	a6l_lsc::Control mesh;
+	a6l_lsc::controlMesh(want ? lscTables_ : a6l_lsc::Tables(), lscLevel_, lscStrength_, mesh);
+	if (!controls_->applyLsc(mesh)) {
+		lscFailures_ = 3;
+		return;
+	}
+	lscSent_ = lscLevel_;
+	lscWanted_ = want && !a6l_lsc::isUnity(mesh);
+	if (lscWanted_) {
+		lscMeshGain_ = a6l_lsc::frameGain(lscTables_, mesh);
+		lscStateDue_ = true;
+	}
+	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading "
+			   << (lscWanted_ ? "mesh sent (applied or not: see the first frame)"
+			       : !lscTables_.valid ? "off (no stock tables)"
+			       : lscStrength_ <= 0 ? "off (switch persist.vendor.a6l.hwisp.lsc 0)"
+			       : !known ? "off (kernel without the state control of camss 0008: cannot know what it applies)"
+			       : !(state & a6l_lsc::kStateLscAllowed) ? "off (kernel switch a6l_isp_lsc 0)"
+			       : "off (the mesh is all 1.0)")
+			   << ", strength " << lscStrength_ << "%, normal-mesh weight " << lscLevel_ << "/" << a6l_lsc::kLevels
+			   << ", low light from gain " << lscLlStart_ << " to " << lscLlEnd_
+			   << (lscTables_.hasLowLight ? "" : " (no low-light mesh)")
+			   << ", frame-mean gain " << lscMeshGain_;
+}
+
+/*
+ * A6L 0125: at the first frame of a stream (the stream runs, so the kernel has decided): the exposure statistics
+ * are divided by the mesh's frame-mean gain only when the kernel reports the block on in this stream. A read that
+ * fails, or a state that does not show the stream yet, is tried again on the next two frames; until then, and after
+ * that, the correction counts as not applied.
+ */
+void DebayerHwIsp::confirmLsc()
+{
+	lscStateDue_ = false;
+	uint32_t state = 0;
+	const bool known = lscWanted_ && controls_ && controls_->readIspState(state);
+	const a6l_lsc::Applied a = a6l_lsc::applied(lscWanted_, known, state, lscAe_, lscLiveKnob_, lscMeshGain_);
+	lscOn_ = a.on;
+	lscLive_ = a.live;
+	lscStatsGain_ = a.statsGain;
+	if (lscWanted_ && !(known && (state & a6l_lsc::kStateStreaming)) && ++lscStateTries_ < 3) {
+		lscStateDue_ = true;
+		return;
+	}
+	LOG(Debayer, Info) << "A6L_HWISP: 0125 lens shading in this stream: "
+			   << (lscOn_ ? "on" : lscWanted_ ? "NOT applied by the kernel" : "off") << " (kernel state "
+			   << (known ? "0x" : "unknown, read as 0x") << std::hex << state << std::dec << ")"
+			   << (lscOn_ ? (lscLive_ ? ", follows the gain" : ", the mesh of the stream start") : "")
+			   << ", exposure statistics / " << lscStatsGain_;
+}
+
+/* A6L 0122: per frame, after the noise filters: follow the gain with the normal / low-light weight */
+void DebayerHwIsp::updateLsc(float gain)
+{
+	if (!lscTables_.hasLowLight)
+		return;
+	/* A6L 0125: a gain that is not a number is treated as updateAbfProfile() treats it */
+	if (!std::isfinite(gain))
+		gain = 1.0f;
+	const int level = lscLlStart_ > 0.0f ? a6l_lsc::normalLevel(gain, lscLlStart_, lscLlEnd_) : a6l_lsc::kLevels;
+	/* the next configure() starts from it (A6L 0125: also while this stream runs without the correction) */
+	lscLevel_ = level;
+	if (!lscOn_ || !lscLive_ || lscFailures_ >= 3 || level == lscSent_)
+		return;
+	a6l_lsc::Control mesh;
+	a6l_lsc::controlMesh(lscTables_, level, lscStrength_, mesh);
+	if (!controls_->applyLsc(mesh)) {
+		if (++lscFailures_ >= 3)
+			LOG(Debayer, Error) << "A6L_HWISP: lens shading control failed 3 times, stopped writing it";
+		return;
+	}
+	lscFailures_ = 0;
+	lscSent_ = level;
+	lscMeshGain_ = a6l_lsc::frameGain(lscTables_, mesh);
+	if (lscAe_)
+		lscStatsGain_ = std::max(lscMeshGain_, 1.0f);
+	LOG(Debayer, Info) << "A6L_HWISP: 0122 lens shading normal-mesh weight " << level << "/" << a6l_lsc::kLevels
+			   << " (gain " << gain << "), exposure statistics / " << lscStatsGain_;
+}
+
+/*
+ * A6L 0120: the per-session noise filter state, from configure() and again from start(): a restart without
+ * configure() (HAL flush) used to leave nrSession_ at -1, which switched the 0112 fix off for that session (L1).
+ */
+void DebayerHwIsp::beginNoiseSession()
+{
+	nrSession_ = -1;
+	controlsNr_ = -1;
+	controlsBpc_ = -1;
+	nrFailures_ = 0;
+	if (!controls_ || !controls_->valid() || !controls_->hasNoiseFilters() || abfTrue_)
+		return;
+	if (!controls_->readNoise(nrSession_))
+		nrSession_ = -1;
+}
+
+int DebayerHwIsp::start()
+{
+	if (controls_)
+		controls_->invalidateNoise();
+	beginNoiseSession();
+	/* A6L 0125: a new stream: what the kernel applies is read again at its first frame */
+	lscOn_ = false;
+	lscLive_ = false;
+	lscStatsGain_ = 1.0f;
+	lscStateTries_ = 0;
+	lscStateDue_ = lscWanted_;
+	return 0;
 }
 
 void DebayerHwIsp::stop()
@@ -1399,12 +1884,17 @@ void DebayerHwIsp::stop()
 				   << " where the r11 model used another state; lag mean "
 				   << lagSumNs_ / statsFrames_ / 100000 / 10.0 << " ms, max "
 				   << lagMaxNs_ / 100000 / 10.0 << " ms";
-	/* A6L 0112: leave the true ABF strength for the LUT the kernel latches at the next stream start */
-	if (abfFix_ && nrSession_ > 0 && nrTarget_ >= 0 && controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
-		const int bpc = controlsBpc_ >= 0 ? controlsBpc_ : (nrScale_ > 0 ? std::max(nrTarget_, 64) : 0);
-		if (controls_->applyNoise(std::min(nrTarget_, 255), std::min(bpc, 255))) {
-			controlsNr_ = nrTarget_;
-			LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << nrTarget_ << " for the next stream start";
+	/*
+	 * A6L 0120: older kernels latch the ABF table at the next stream start, which may come without a configure()
+	 * (the HAL restarts after a flush): leave the fixed session strength, not this session's last target (0112 left
+	 * the target: 0 after bright light meant no ABF at all in the next session).
+	 */
+	if (!abfTrue_ && abfFix_ && controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
+		const int bpc = controlsBpc_ >= 0 ? controlsBpc_ : (nrScale_ > 0 ? 64 : 0);
+		if (controls_->applyNoise(kAbfSessionStrength, std::min(bpc, 255))) {
+			controlsNr_ = kAbfSessionStrength;
+			LOG(Debayer, Info) << "A6L_HWISP: VFE noise filter " << kAbfSessionStrength
+					   << " for the next stream start";
 		}
 	}
 	nrSession_ = -1;

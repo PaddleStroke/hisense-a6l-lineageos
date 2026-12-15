@@ -1,0 +1,436 @@
+--- a/src/libcamera/software_isp/a6l_abf.h
++++ b/src/libcamera/software_isp/a6l_abf.h
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L 0123: the stock tuning's noise profiles for the VFE adaptive Bayer filter (abf48), brought to the current
++ * sensor gain the way the stock camera stack does it, and packed for the kernel's "ISP Noise Profile" control
++ * (camss-vfe-4-8-isp.h, A6L_ISP_NP_*). Arithmetic only (no libcamera types): tests/test_abf.cpp runs it on the
++ * build host.
++ *
++ * Checked against the Qualcomm camera stack (mm-camera2 media-controller/modules/isp2):
++ *   hw/abf/abf48/abf48.c
++ *     1524-1548  region choice: the first region i whose trigger end is above the reference; inside
++ *                [start, end) the ratio (ref - start) / (end - start), below start 0; the last region always 0.
++ *                The reference is the sensor gain when the tuning's control method is 1, else the lux index.
++ *     291-310, 406, 485  values = region i x (1 - ratio) + region i + 1 x ratio (LINEAR_INTERPOLATION with
++ *                1 - ratio, common/isp_defs.h:123), for the noise table, edge softness, filter strengths, anchors
++ *     691-697    table value = 2^13 / (noise std x edge softness)  (the kernel does the division)
++ *     700-719    anchors rounded, weights Round(256 x strength), at most 256; index 0 goes to the Gr/Gb register
++ *                field and index 1 to the R/B field
++ *
++ * The tuning's six regions are kept as stock has them. Stock's lux index is not available in this port: tunings
++ * whose control method is the lux index are not used (Tables::valid stays false; none of the A6L cameras).
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <stdint.h>
++
++namespace a6l_abf {
++
++constexpr unsigned int kSets = 6;	/* MAX_LIGHT_TYPES_FOR_SPATIAL_ABF */
++constexpr unsigned int kBins = 65;	/* ABFV34_NOISE_STD_LENGTH */
++
++/* kernel control layout */
++constexpr unsigned int kNpLoGrGb = 65;
++constexpr unsigned int kNpLoRb = 66;
++constexpr unsigned int kNpHiGrGb = 67;
++constexpr unsigned int kNpHiRb = 68;
++constexpr unsigned int kNpAnchorLo = 69;
++constexpr unsigned int kNpAnchorHi = 70;
++constexpr unsigned int kNpValid = 71;
++constexpr unsigned int kNpEntries = 72;
++using Control = std::array<uint16_t, kNpEntries>;
++
++struct Set {
++	float gainStart = 0.0f;
++	float gainEnd = 0.0f;
++	float edgeSoftness = 0.0f;
++	float strengthLo[2] = { 0.0f, 0.0f };
++	float strengthHi[2] = { 0.0f, 0.0f };
++	float anchorLo = 0.0f;
++	float anchorHi = 0.0f;
++	std::array<float, kBins> noiseStd{};
++};
++
++struct Tables {
++	bool valid = false;
++	std::array<Set, kSets> sets;
++};
++
++struct Region {
++	unsigned int index = 0;
++	float ratio = 0.0f;	/* weight of set index + 1 */
++};
++
++inline Region region(const Tables &t, float gain)
++{
++	Region r;
++
++	for (unsigned int i = 0; i < kSets; i++) {
++		r.index = i;
++		r.ratio = 0.0f;
++		if (i == kSets - 1)
++			break;
++		const float start = t.sets[i].gainStart;
++		const float end = t.sets[i].gainEnd;
++		if (gain >= start && gain < end && end > start)
++			r.ratio = (gain - start) / (end - start);
++		if (gain < end)
++			break;
++	}
++	return r;
++}
++
++inline uint16_t q(float v, float scale, float max)
++{
++	if (!(v > 0.0f))
++		return 0;
++	return static_cast<uint16_t>(std::lround(std::min(v * scale, max)));
++}
++
++/*
++ * The control for a sensor gain. scalePercent multiplies the noise std (100 = the stock tuning; more filters more),
++ * the same meaning as the strength scale of the reference profile.
++ */
++inline Control control(const Tables &t, float gain, int scalePercent)
++{
++	Control c{};
++
++	if (!t.valid)
++		return c;	/* all 0: no profile */
++
++	const Region r = region(t, gain);
++	const Set &a = t.sets[r.index];
++	const Set &b = t.sets[std::min(r.index + 1, kSets - 1)];
++	const float w = r.ratio;
++	auto mix = [w](float x, float y) { return x + w * (y - x); };
++
++	const float softness = mix(a.edgeSoftness, b.edgeSoftness);
++	const float scale = std::max(scalePercent, 0) / 100.0f;
++	for (unsigned int i = 0; i < kBins; i++) {
++		const float std = std::min(mix(a.noiseStd[i], b.noiseStd[i]), 65535.0f);
++		c[i] = q(std * scale * softness, 32.0f, 65535.0f);
++	}
++	c[kNpLoGrGb] = q(mix(a.strengthLo[0], b.strengthLo[0]), 256.0f, 256.0f);
++	c[kNpLoRb] = q(mix(a.strengthLo[1], b.strengthLo[1]), 256.0f, 256.0f);
++	c[kNpHiGrGb] = q(mix(a.strengthHi[0], b.strengthHi[0]), 256.0f, 256.0f);
++	c[kNpHiRb] = q(mix(a.strengthHi[1], b.strengthHi[1]), 256.0f, 256.0f);
++	c[kNpAnchorLo] = q(mix(a.anchorLo, b.anchorLo), 1.0f, 1023.0f);
++	c[kNpAnchorHi] = q(mix(a.anchorHi, b.anchorHi), 1.0f, 65535.0f);
++	c[kNpValid] = 1;
++	return c;
++}
++
++/*
++ * Gain steps for the control: 1/8 stop. The kernel reloads the table bank for every new profile, so the profile
++ * is recomputed only when the gain has moved to another step.
++ */
++inline int gainStep(float gain)
++{
++	if (!(gain > 1.0f))
++		return 0;
++	return static_cast<int>(std::lround(8.0f * std::log2(std::min(gain, 4096.0f))));
++}
++
++inline float stepGain(int step)
++{
++	return std::pow(2.0f, step / 8.0f);
++}
++
++/* Plausibility of tables read from a file */
++inline bool plausible(const Tables &t)
++{
++	for (unsigned int i = 0; i < kSets; i++) {
++		const Set &s = t.sets[i];
++		if (!(s.gainStart >= 0.5f && s.gainEnd >= s.gainStart && s.gainEnd <= 4096.0f))
++			return false;
++		if (i > 0 && !(s.gainStart >= t.sets[i - 1].gainEnd))
++			return false;
++		if (!(s.edgeSoftness >= 0.0f && s.edgeSoftness <= 16.0f))
++			return false;
++		for (unsigned int k = 0; k < 2; k++)
++			if (!(s.strengthLo[k] >= 0.0f && s.strengthLo[k] <= 1.0f && s.strengthHi[k] >= 0.0f &&
++			      s.strengthHi[k] <= 1.0f))
++				return false;
++		if (!(s.anchorLo >= 0.0f && s.anchorHi >= s.anchorLo && s.anchorHi <= 1023.0f))
++			return false;
++		for (unsigned int k = 0; k < kBins; k++)
++			if (!(s.noiseStd[k] >= 0.0f && s.noiseStd[k] <= 65535.0f))
++				return false;
++	}
++	return true;
++}
++
++} /* namespace a6l_abf */
+--- a/src/libcamera/software_isp/debayer_hwisp.cpp
++++ b/src/libcamera/software_isp/debayer_hwisp.cpp
+@@ -53,6 +53,9 @@
+ constexpr uint32_t kCapAbfStrength = 0x1;	/* noise control = wanted strength, table and blend follow it live */
+ /* camss 0006 (A6L 0122): lens shading mesh, u16[884] = R, Gr, Gb, B x 17 x 13, Q12 */
+ constexpr uint32_t kCapLsc = 0x2;
++constexpr uint32_t kCapNoiseProfile = 0x4;		/* A6L 0123 (camss 0007) */
++constexpr uint32_t kCidIspNoiseProfile = kCidIspBase + 8;
++constexpr float kAbfSessionGain = 2.8f;		/* profile of a session's first frames when no gain is known yet */
+ constexpr uint32_t kCidIspLsc = kCidIspBase + 7;
+ /*
+  * A6L 0120: kernels without kCapAbfStrength latch the ABF noise table at stream start from the control. Every
+@@ -525,6 +528,33 @@
+ 	return true;
+ }
+ 
++/* A6L 0123 */
++bool A6lVfeIspControls::hasNoiseProfile() const
++{
++	return fd_ >= 0 && hasNr_ && (caps_ & kCapNoiseProfile);
++}
++
++bool A6lVfeIspControls::applyNoiseProfile(const a6l_abf::Control &profile)
++{
++	if (!hasNoiseProfile())
++		return false;
++
++	a6l_abf::Control copy = profile;
++	struct v4l2_ext_control c = {};
++	c.id = kCidIspNoiseProfile;
++	c.size = sizeof(copy);
++	c.p_u16 = copy.data();
++	struct v4l2_ext_controls cs = {};
++	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
++	cs.count = 1;
++	cs.controls = &c;
++	if (ioctl(fd_, VIDIOC_S_EXT_CTRLS, &cs) < 0) {
++		LOG(Debayer, Error) << "A6L_HWISP: noise profile control failed: " << strerror(errno);
++		return false;
++	}
++	return true;
++}
++
+ bool A6lVfeIspControls::readLut(std::array<uint16_t, 512> &lut, int &mode) const
+ {
+ 	if (fd_ < 0 || !hasLut_)
+@@ -666,6 +696,61 @@
+ DebayerHwIsp::~DebayerHwIsp() = default;
+ 
+ /*
++ * A6L 0123: the "abf" section of <tuning>_stock.yaml: the six regions of the stock ABF tuning, as parallel lists
++ * (noise_std is 6 x 65 values). Used only when stock itself selected the region by the sensor gain.
++ */
++static a6l_abf::Tables a6lReadStockAbf(const ValueNode &root, std::string &why)
++{
++	a6l_abf::Tables t;
++
++	if (!root.contains("abf")) {
++		why = "no abf section";
++		return t;
++	}
++	const ValueNode &abf = root["abf"];
++	if (abf["enable"].get<int>().value_or(0) == 0 || abf["control_gain"].get<int>().value_or(0) == 0) {
++		why = "stock ABF off or controlled by the lux index";
++		return t;
++	}
++	auto list = [&](const char *name, size_t n) {
++		auto v = abf[name].get<std::vector<double>>();
++		if (!v || v->size() != n)
++			v.reset();
++		return v;
++	};
++	const auto gs = list("gain_start", a6l_abf::kSets), ge = list("gain_end", a6l_abf::kSets);
++	const auto es = list("edge_softness", a6l_abf::kSets);
++	const auto lo0 = list("strength_lo_0", a6l_abf::kSets), lo1 = list("strength_lo_1", a6l_abf::kSets);
++	const auto hi0 = list("strength_hi_0", a6l_abf::kSets), hi1 = list("strength_hi_1", a6l_abf::kSets);
++	const auto al = list("anchor_lo", a6l_abf::kSets), ah = list("anchor_hi", a6l_abf::kSets);
++	const auto ns = list("noise_std", a6l_abf::kSets * a6l_abf::kBins);
++	if (!gs || !ge || !es || !lo0 || !lo1 || !hi0 || !hi1 || !al || !ah || !ns) {
++		why = "abf lists missing or of the wrong length";
++		return t;
++	}
++	for (unsigned int i = 0; i < a6l_abf::kSets; i++) {
++		a6l_abf::Set &s = t.sets[i];
++		s.gainStart = static_cast<float>((*gs)[i]);
++		s.gainEnd = static_cast<float>((*ge)[i]);
++		s.edgeSoftness = static_cast<float>((*es)[i]);
++		s.strengthLo[0] = static_cast<float>((*lo0)[i]);
++		s.strengthLo[1] = static_cast<float>((*lo1)[i]);
++		s.strengthHi[0] = static_cast<float>((*hi0)[i]);
++		s.strengthHi[1] = static_cast<float>((*hi1)[i]);
++		s.anchorLo = static_cast<float>((*al)[i]);
++		s.anchorHi = static_cast<float>((*ah)[i]);
++		for (unsigned int k = 0; k < a6l_abf::kBins; k++)
++			s.noiseStd[k] = static_cast<float>((*ns)[i * a6l_abf::kBins + k]);
++	}
++	if (!a6l_abf::plausible(t)) {
++		why = "abf values out of range";
++		return t;
++	}
++	t.valid = true;
++	return t;
++}
++
++/*
+  * A6L 0122: the stock tuning tables of this camera, <tuning>_stock.yaml beside <tuning>_hwisp.yaml (generated by
+  * hwisp/tools/extract_stock_tuning.py; not part of the build). Without the file there is no lens shading correction.
+  */
+@@ -674,6 +759,7 @@
+ 	static const char *const channels[4] = { "r", "gr", "gb", "b" };
+ 
+ 	lscTables_ = a6l_lsc::Tables();
++	abfTables_ = a6l_abf::Tables();
+ 	std::string path = tuningFile;
+ 	const std::string suffix = "_hwisp.yaml";
+ 	if (path.size() > suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0)
+@@ -688,6 +774,15 @@
+ 		return;
+ 	}
+ 	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++	if (data) {
++		std::string why;
++		abfTables_ = a6lReadStockAbf(*data, why);
++		LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF noise profiles "
++				   << (abfTables_.valid ? "read (6 gain regions from " +
++								  std::to_string(abfTables_.sets[0].gainStart) + " to " +
++								  std::to_string(abfTables_.sets[a6l_abf::kSets - 2].gainEnd) + ")"
++							: "not used: " + why);
++	}
+ 	if (!data || !data->contains("lsc") || !(*data)["lsc"].contains("meshes")) {
+ 		LOG(Debayer, Warning) << "A6L_HWISP: 0122 '" << path << "' has no lsc meshes";
+ 		return;
+@@ -1010,6 +1105,7 @@
+ 		}
+ 	}
+ 	beginNoiseSession();
++	configureAbfProfile();
+ 	configureLsc();
+ 	LOG(Debayer, Info) << "A6L_HWISP: 0112 toe " << (softToe_ ? "soft" : "hard")
+ 			   << (toeOverride_ >= 0 ? " override " + std::to_string(toeOverride_) + "e-4" : std::string())
+@@ -1486,6 +1582,12 @@
+ 	if (controls_ && controls_->hasNoiseFilters() && nrFailures_ < 3) {
+ 		int nr = a6lNoiseStrength(params.analogueGain, nrScale_);
+ 		nr = (nr + 8) & ~15;	/* 16-step quantisation: no register traffic for small gain changes */
++		/*
++		 * A6L 0123: with a stock profile in the kernel the strength control only says "on": the amount comes
++		 * from the profile of the gain, at every gain (stock's main camera filters from gain 1.0 on).
++		 */
++		if (abfProfileOn_ && nrScale_ > 0)
++			nr = std::max(nr, 16);
+ 		const int bpc = nrScale_ > 0 ? std::max(nr, 64) : 0;
+ 		nrTarget_ = nr;
+ 		/*
+@@ -1513,6 +1615,7 @@
+ 		}
+ 	}
+ 
++	updateAbfProfile(params.analogueGain);
+ 	updateLsc(params.analogueGain);
+ 
+ 	bench_.finishFrame();
+@@ -1527,6 +1630,61 @@
+  * centre as it was without the correction). The kernel switch a6l_isp_lsc is honoured when it can be read.
+  * Called from configure(): the mesh must be in the control before STREAMON.
+  */
++/*
++ * A6L 0123: the stock tuning's ABF noise profile for the sensor gain, in place of the reference profile scaled by
++ * the strength. Needs camss 0007 (capability bit), the stock tables and persist.vendor.a6l.hwisp.abf.stock != 0
++ * (default 1). The kernel keeps the control between sessions and cameras, so it is written at every configure():
++ * the profile of this camera's last gain (2.8 before the first frame ever), or all 0 to withdraw another
++ * camera's when this one has none.
++ */
++void DebayerHwIsp::configureAbfProfile()
++{
++	abfStock_ = a6lKnob("LIBCAMERA_A6L_HWISP_ABF_STOCK", "persist.vendor.a6l.hwisp.abf.stock", 1) != 0;
++	abfProfileOn_ = false;
++	abfProfileFailures_ = 0;
++	if (!controls_ || !controls_->valid() || !controls_->hasNoiseProfile()) {
++		LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles off (kernel without the noise profile control)";
++		return;
++	}
++	const bool want = abfStock_ && abfTables_.valid && nrScale_ > 0;
++	if (!abfStepValid_)
++		abfStep_ = a6l_abf::gainStep(kAbfSessionGain);
++	const a6l_abf::Control profile =
++		a6l_abf::control(want ? abfTables_ : a6l_abf::Tables(), a6l_abf::stepGain(abfStep_), nrScale_);
++	if (!controls_->applyNoiseProfile(profile)) {
++		abfProfileFailures_ = 3;
++		return;
++	}
++	abfProfileOn_ = want;
++	abfStepValid_ = want;
++	LOG(Debayer, Info) << "A6L_HWISP: 0123 stock ABF profiles " << (want ? "on" : "off") << " (switch " << abfStock_
++			   << ", tables " << (abfTables_.valid ? "read" : "none") << ", scale " << nrScale_ << "%"
++			   << (want ? ", session start gain " + std::to_string(a6l_abf::stepGain(abfStep_)) : std::string())
++			   << ")";
++}
++
++void DebayerHwIsp::updateAbfProfile(float gain)
++{
++	if (!abfProfileOn_ || abfProfileFailures_ >= 3)
++		return;
++	const int step = a6l_abf::gainStep(std::isfinite(gain) ? gain : 1.0f);
++	if (step == abfStep_)
++		return;
++	const a6l_abf::Control profile = a6l_abf::control(abfTables_, a6l_abf::stepGain(step), nrScale_);
++	if (!controls_->applyNoiseProfile(profile)) {
++		if (++abfProfileFailures_ >= 3)
++			LOG(Debayer, Error) << "A6L_HWISP: noise profile control failed 3 times, stopped writing it";
++		return;
++	}
++	abfProfileFailures_ = 0;
++	abfStep_ = step;
++	const a6l_abf::Region r = a6l_abf::region(abfTables_, a6l_abf::stepGain(step));
++	if (frames_ <= 8 || frames_ % 30 == 0)
++		LOG(Debayer, Info) << "A6L_HWISP: 0123 ABF profile for gain " << a6l_abf::stepGain(step) << " (stock region "
++				   << r.index + 1 << " + " << r.ratio << " of the next, keep-noise weight "
++				   << profile[a6l_abf::kNpLoGrGb] << "/256)";
++}
++
+ void DebayerHwIsp::configureLsc()
+ {
+ 	lscStrength_ = std::clamp(a6lKnob("LIBCAMERA_A6L_HWISP_LSC", "persist.vendor.a6l.hwisp.lsc", 100), 0, 100);
+--- a/src/libcamera/software_isp/debayer_hwisp.h
++++ b/src/libcamera/software_isp/debayer_hwisp.h
+@@ -26,6 +26,7 @@
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include "a6l_abf.h"
+ #include "a6l_lsc.h"
+ #include "a6l_lut_session.h"
+ #include "debayer.h"
+@@ -61,6 +62,9 @@
+ 	/* A6L 0122: lens shading mesh (camss 0006) */
+ 	bool hasLsc() const;
+ 	bool applyLsc(const a6l_lsc::Control &mesh);
++	/* A6L 0123: ABF noise profile (camss 0007) */
++	bool hasNoiseProfile() const;
++	bool applyNoiseProfile(const a6l_abf::Control &profile);
+ 	/* A6L camera-iq 0105: the LUT and gamma mode (0 bypass, 1 sRGB, 2 custom) the kernel replays at stream start */
+ 	bool readLut(std::array<uint16_t, 512> &lut, int &mode) const;
+ 	/* A6L camera-iq 0112: the ABF strength control as the kernel will latch it at the next stream start */
+@@ -112,6 +116,9 @@
+ 	void loadA6lStockTables(const std::string &tuningFile);
+ 	void configureLsc();
+ 	void updateLsc(float gain);
++	/* A6L 0123 */
++	void configureAbfProfile();
++	void updateAbfProfile(float gain);
+ 
+ 	struct HwState {
+ 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
+@@ -175,6 +182,13 @@
+ 	/* A6L 0120 */
+ 	bool abfTrue_ = false;		/* kernel with camss 0005: the control is the wanted strength, no workaround */
+ 	int ownNr_ = -1;		/* this camera's last strength, written before its next STREAMON (0005 kernels) */
++	/* A6L 0123: stock ABF noise profiles (from <tuning>_stock.yaml) */
++	a6l_abf::Tables abfTables_;
++	bool abfStock_ = true;		/* persist.vendor.a6l.hwisp.abf.stock */
++	bool abfProfileOn_ = false;	/* a stock profile is in the kernel control for this stream */
++	bool abfStepValid_ = false;
++	int abfStep_ = 0;		/* gain step (1/8 stop) of the profile in the control */
++	unsigned int abfProfileFailures_ = 0;
+ 	/* A6L 0122: lens shading (stock meshes from <tuning>_stock.yaml) */
+ 	a6l_lsc::Tables lscTables_;
+ 	bool lscStockGain_ = false;	/* stock's low-light control went by sensor gain: use its points */
