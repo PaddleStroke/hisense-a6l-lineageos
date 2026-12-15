@@ -56,7 +56,7 @@
  *        CRTC follows the LCD CRTC so it is never enabled across a system suspend)
  *        [--neon 0|1] (review 11 Dec 2026, 5.2 step A; default 1: luma/compose, area resize and tone table use the
  *        arm64 NEON kernels of eink_logic.c section 10, whose output is the scalar code's byte for byte; 0 = the scalar
- *        code. rc: persist.vendor.eink.neon, read when the service starts)
+ *        code. rc: persist.vendor.eink.neon, read when the service starts; live: debug.a6l.eink.neon = 0 | 1 from adb shell)
  *        [--capture drm|fenced|compare] [--fcap-socket NAME] [--fcap-copy 0|1] [--fcap-secure 0|1] (review 11 Dec 2026,
  *        5.2 step B; default drm = the scan-out read above. fenced: the picture comes from the system side as a
  *        rear-sized, completed compositor buffer (eink_logic.h section 12), only with --fit stretch, and the scan-out
@@ -882,6 +882,13 @@ static void fcap_read_settings(void) {	/* live: checked with the other live prop
     if (!FCAP_HAVE_AHB) cp = 1;
     if (m != fcap_mode_cur) { LOG("capture path: %s (was %s)", fcap_mode_name(m), fcap_mode_name(fcap_mode_cur)); fcap_mode_cur = m; memset(&fcap_h, 0, sizeof fcap_h); }
     fcap_copy = cp; fcap_secure = se;
+    /* step A on a phone: debug.a6l.eink.neon = 0 | 1 switches the NEON kernels live, so that the stage times in the log
+     * can be read both ways on one image (the pictures are the same bytes either way); unset = what --neon gave */
+    if (use_props) {
+        int nv = prop_int("debug.a6l.eink.neon", -1);
+        if (nv >= 0 && (nv != 0) != eink_simd_enabled() && (!nv || eink_simd_available())) {
+            eink_simd_set(nv != 0); LOG("neon kernels %s (debug.a6l.eink.neon)", eink_simd_enabled() ? "on" : "off"); }
+    }
 }
 
 #define NT ((OW / TS) * (OH / TS))
