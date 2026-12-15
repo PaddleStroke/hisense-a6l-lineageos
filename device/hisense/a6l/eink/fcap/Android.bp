@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// Hisense A6L fenced e-ink capture, system side (review of 11 Dec 2026, docs/review-20261211/eink.md 5.2 step B).
+// The Java part is frameworks/base patch 0011-a6l-eink-fenced-capture.patch (system_server); this is its one JNI call.
+
+cc_library_shared {
+    name: "liba6l_einkcap_jni",
+    system_ext_specific: true,
+    compile_multilib: "64",
+    srcs: ["a6l_einkcap_jni.c"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    header_libs: ["jni_headers"],
+    shared_libs: [
+        "libandroid",
+        "libnativewindow",
+    ],
+}

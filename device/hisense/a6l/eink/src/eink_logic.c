@@ -176,6 +176,68 @@ int tmap_parse_transform(struct tmap *m, const char *s) {
     return 0;
 }
 
+/* ---------------- 10. arm64 NEON kernels (review 11 Dec 2026, 5.2 step A; see eink_logic.h) ---------------- */
+/* Placed here because sections 4 and 8 call them. Each kernel does whole vectors only and returns how many pixels it
+ * did; the scalar loop of the caller, which is the reference, finishes the row. */
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(EINK_NO_NEON)
+#include <arm_neon.h>
+#define EINK_HAVE_NEON 1
+#else
+#define EINK_HAVE_NEON 0
+#endif
+static int simd_on = EINK_HAVE_NEON;
+int eink_simd_available(void) { return EINK_HAVE_NEON; }
+void eink_simd_set(int on) { simd_on = on && EINK_HAVE_NEON; }
+int eink_simd_enabled(void) { return simd_on; }
+#if EINK_HAVE_NEON
+/* 16 pixels: (77 r + 150 g + 29 b) >> 8. The sum is at most 255 * 256 = 65280: it fits 16 bits, as in luma8(). */
+static inline uint8x16_t neon_luma16(uint8x16x4_t p, int bgr) {
+    const uint8x16_t r = bgr ? p.val[2] : p.val[0], g = p.val[1], b = bgr ? p.val[0] : p.val[2];
+    const uint8x8_t kr = vdup_n_u8(77), kg = vdup_n_u8(150), kb = vdup_n_u8(29);
+    uint16x8_t lo = vmull_u8(vget_low_u8(r), kr), hi = vmull_u8(vget_high_u8(r), kr);
+    lo = vmlal_u8(lo, vget_low_u8(g), kg); hi = vmlal_u8(hi, vget_high_u8(g), kg);
+    lo = vmlal_u8(lo, vget_low_u8(b), kb); hi = vmlal_u8(hi, vget_high_u8(b), kb);
+    return vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+}
+/* t / 255 (integer division) for t <= 65534; the blends below give t <= 255 * 255 + 127 = 65152, and
+ * t + 1 + (t >> 8) <= 65407 stays in 16 bits. Checked against the scalar '/ 255' for every alpha, luma and
+ * background value by tests/test_simd.c. */
+static inline uint16x8_t neon_div255(uint16x8_t t) {
+    return vshrq_n_u16(vaddq_u16(vaddq_u16(t, vdupq_n_u16(1)), vshrq_n_u16(t, 8)), 8);
+}
+/* 256-entry table look-up: four 64-entry tables; an index outside a table's 0..63 gives 0, so the four results OR */
+struct neon_lut { uint8x16x4_t t[4]; };
+static inline void neon_lut_load(struct neon_lut *l, const uint8_t lut[256]) {
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) l->t[i].val[j] = vld1q_u8(lut + 64 * i + 16 * j);
+}
+static inline uint8x16_t neon_lut16(const struct neon_lut *l, uint8x16_t v) {
+    uint8x16_t r = vqtbl4q_u8(l->t[0], v);
+    r = vorrq_u8(r, vqtbl4q_u8(l->t[1], vsubq_u8(v, vdupq_n_u8(64))));
+    r = vorrq_u8(r, vqtbl4q_u8(l->t[2], vsubq_u8(v, vdupq_n_u8(128))));
+    return vorrq_u8(r, vqtbl4q_u8(l->t[3], vsubq_u8(v, vdupq_n_u8(192))));
+}
+/* One row of plane_compose()'s 1:1 path, 4 bytes per pixel. mode 0: the plane replaces the background (no pixel alpha,
+ * or blend None); 1: pre-multiplied, d = min(255, lv + ((255 - a) d + 127) / 255); 2: coverage,
+ * d = (a lv + (255 - a) d + 127) / 255. With a = 255 both give lv, which is the scalar code's 's[3] == 255' case. */
+static int neon_compose_row(uint8_t *d, const uint8_t *s, int n, int bgr, int mode) {
+    int x = 0;
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16x4_t p = vld4q_u8(s + 4 * (size_t)x);
+        uint8x16_t lv = neon_luma16(p, bgr);
+        if (mode) {
+            const uint8x16_t a = p.val[3], na = vmvnq_u8(a), bg = vld1q_u8(d + x);	/* na = 255 - a */
+            uint16x8_t tl = vmull_u8(vget_low_u8(na), vget_low_u8(bg)), th = vmull_u8(vget_high_u8(na), vget_high_u8(bg));
+            if (mode == 2) { tl = vmlal_u8(tl, vget_low_u8(a), vget_low_u8(lv)); th = vmlal_u8(th, vget_high_u8(a), vget_high_u8(lv)); }
+            tl = vaddq_u16(tl, vdupq_n_u16(127)); th = vaddq_u16(th, vdupq_n_u16(127));
+            const uint8x16_t q = vcombine_u8(vmovn_u16(neon_div255(tl)), vmovn_u16(neon_div255(th)));
+            lv = mode == 2 ? q : vqaddq_u8(lv, q);
+        }
+        vst1q_u8(d + x, lv);
+    }
+    return x;
+}
+#endif
+
 /* ---------------- 4. KMS plane composition (r5 review round4 F41) ---------------- */
 int plane_supported(const struct plane_geo *q) {
     uint32_t rot = q->rotation & 0xf;
@@ -214,7 +276,15 @@ int plane_compose(uint8_t *gray, int gw, int gh, const struct plane_geo *q, cons
             const uint8_t *s = fb->base + (size_t)(y - q->cy + (int)q->sy) * fb->pitch +
                                (size_t)(x0 - q->cx + (int)q->sx) * fb->bpp;
             uint8_t *d = gray + (size_t)y * gw + x0;
-            for (int x = x0; x < x1; x++, s += fb->bpp, d++) {
+            int x = x0;
+#if EINK_HAVE_NEON
+            if (simd_on && fb->bpp == 4) {	/* section 10: whole vectors of 16 pixels; the loop below does the rest */
+                int done = neon_compose_row(d, s, x1 - x0, fb->bgr, !fb->has_alpha || q->blend == PLANE_BLEND_NONE ? 0 :
+                                            q->blend == PLANE_BLEND_COVERAGE ? 2 : 1);
+                x += done; s += (size_t)done * 4; d += done;
+            }
+#endif
+            for (; x < x1; x++, s += fb->bpp, d++) {
                 uint8_t lv;
                 if (fb->bpp == 4) lv = fb->bgr ? luma8(s[2], s[1], s[0]) : luma8(s[0], s[1], s[2]);
                 else { uint16_t v = (uint16_t)(s[0] | s[1] << 8); lv = luma8((v >> 11) << 3, ((v >> 5) & 63) << 2, (v & 31) << 3); }
@@ -326,14 +396,17 @@ long guarded_copy(void *dst, const void *src, size_t n, size_t chunk, int (*stil
 static int area_axis_build(int src, int out, struct area_axis **ax, uint16_t **w, int *taps_out) {
     double f = (double)src / out; int taps = (int)f + 2; if (taps > src) taps = src;
     struct area_axis *a = malloc((size_t)out * sizeof *a); uint16_t *ww = calloc((size_t)out * taps, sizeof *ww);
-    if (!a || !ww) { free(a); free(ww); return -1; }
+    /* review 11 Dec 2026 (found by tests/test_simd.c): v was 'int v[16]' filled for k < 16 and read for k < n, so a
+     * reduction by more than 14 (n > 16) read past it. The phone's factors are 1.5 and 1.625 (3 taps): unchanged. */
+    int *v = malloc((size_t)taps * sizeof *v);
+    if (!a || !ww || !v) { free(a); free(ww); free(v); return -1; }
     for (int o = 0; o < out; o++) {
         double lo = o * f, hi = lo + f; int i0 = (int)lo, i1 = (int)hi;	/* as the double version: last index clamped */
         if (i1 >= src) i1 = src - 1;
         if (i0 > i1) i0 = i1;
         int n = i1 - i0 + 1; if (n > taps) n = taps;
-        int v[16] = {0}, sum = 0, big = 0;
-        for (int k = 0; k < n && k < 16; k++) {
+        int sum = 0, big = 0;
+        for (int k = 0; k < n; k++) {
             int i = i0 + k; double ov = (i + 1 < hi ? i + 1 : hi) - (i > lo ? i : lo);
             if (k == n - 1 && i == src - 1 && hi > i + 1) ov = hi - i;	/* edge: the double version gives the clamped pixel the rest */
             if (ov < 0) ov = 0;
@@ -346,10 +419,73 @@ static int area_axis_build(int src, int out, struct area_axis **ax, uint16_t **w
         for (int k = 0; k < n; k++) ww[(size_t)o * taps + k + shift] = (uint16_t)v[k];
         a[o] = (struct area_axis){first, taps, o * taps};
     }
+    free(v);
     *ax = a; *w = ww; *taps_out = taps; return 0;
 }
+#if EINK_HAVE_NEON
+/* Section 10, tables of the horizontal pass. Eight consecutive outputs read a short run of source bytes (at factor
+ * 1.5: 13, at 1.625: 14), so one 16-byte load and one byte shuffle per tap replace the per-output gather. A block is
+ * usable when its run fits the 16 bytes and the load stays inside the row; the usable blocks must be the leading ones
+ * (the rest of the row, at least the last block near the right edge, is done by the scalar loop). */
+static void area_neon_build(struct area_resizer *r) {
+    int ht = r->hx[0].n, nb = r->dw / 8;
+    r->nh_blocks = 0;
+    if (ht < 1 || ht > 8 || nb <= 0) return;
+    r->nh_base = malloc((size_t)nb * sizeof *r->nh_base); r->nh_idx = malloc((size_t)nb * ht * 8);
+    r->nh_w = malloc((size_t)nb * ht * 8 * sizeof *r->nh_w);
+    if (!r->nh_base || !r->nh_idx || !r->nh_w) {	/* not an error: the scalar pass does the whole row */
+        free(r->nh_base); free(r->nh_idx); free(r->nh_w); r->nh_base = NULL; r->nh_idx = NULL; r->nh_w = NULL; return;
+    }
+    for (int b = 0; b < nb; b++) {
+        const struct area_axis *a = r->hx + b * 8; int lo = a[0].first, hi = a[0].first;
+        for (int j = 1; j < 8; j++) { if (a[j].first < lo) lo = a[j].first; if (a[j].first > hi) hi = a[j].first; }
+        if (hi - lo + ht > 16 || lo + 16 > r->gw) break;
+        r->nh_base[b] = lo;
+        for (int k = 0; k < ht; k++) for (int j = 0; j < 8; j++) {
+            r->nh_idx[((size_t)b * ht + k) * 8 + j] = (uint8_t)(a[j].first - lo + k);
+            r->nh_w[((size_t)b * ht + k) * 8 + j] = r->hw[(size_t)a[j].off + k];
+        }
+        r->nh_blocks = b + 1;
+    }
+}
+/* horizontal: d[x] = sum(w * src) for the first nh_blocks * 8 outputs of one row; returns that count */
+static int area_neon_h(const struct area_resizer *r, const uint8_t *s, uint32_t *d, int ht) {
+    const uint8_t *idx = r->nh_idx; const uint16_t *w = r->nh_w;
+    for (int b = 0; b < r->nh_blocks; b++) {
+        const uint8x16_t src = vld1q_u8(s + r->nh_base[b]);
+        uint32x4_t lo = vdupq_n_u32(0), hi = vdupq_n_u32(0);
+        for (int k = 0; k < ht; k++, idx += 8, w += 8) {
+            const uint16x8_t p = vmovl_u8(vqtbl1_u8(src, vld1_u8(idx))), wk = vld1q_u16(w);
+            lo = vmlal_u16(lo, vget_low_u16(p), vget_low_u16(wk)); hi = vmlal_u16(hi, vget_high_u16(p), vget_high_u16(wk));
+        }
+        vst1q_u32(d + 8 * b, lo); vst1q_u32(d + 8 * b + 4, hi);
+    }
+    return r->nh_blocks * 8;
+}
+/* vertical: row[x] = sum over the vt rows starting at s0 of w[k] * s[x], 4 outputs at a time; returns the count */
+static int area_neon_v(uint32_t *row, const uint32_t *s0, int dw, const uint16_t *w, int vt) {
+    int x = 0;
+    for (; x + 4 <= dw; x += 4) {
+        uint32x4_t v = vmulq_n_u32(vld1q_u32(s0 + x), w[0]);
+        for (int k = 1; k < vt; k++) v = vmlaq_n_u32(v, vld1q_u32(s0 + (size_t)k * dw + x), w[k]);
+        vst1q_u32(row + x, v);
+    }
+    return x;
+}
+/* rounding, clamp and tone table for 16 outputs at a time: o[x] = lut[min(255, (row[x] + 2^23) >> 24)] */
+static int area_neon_out(uint8_t *o, const uint32_t *row, int n, const struct neon_lut *l) {
+    int x = 0;
+    for (; x + 16 <= n; x += 16) {
+        const uint16x4_t a = vqmovn_u32(vrshrq_n_u32(vld1q_u32(row + x), 2 * AREA_SH)), b = vqmovn_u32(vrshrq_n_u32(vld1q_u32(row + x + 4), 2 * AREA_SH));
+        const uint16x4_t c = vqmovn_u32(vrshrq_n_u32(vld1q_u32(row + x + 8), 2 * AREA_SH)), d = vqmovn_u32(vrshrq_n_u32(vld1q_u32(row + x + 12), 2 * AREA_SH));
+        vst1q_u8(o + x, neon_lut16(l, vcombine_u8(vqmovn_u16(vcombine_u16(a, b)), vqmovn_u16(vcombine_u16(c, d)))));
+    }
+    return x;
+}
+#endif
 void area_resizer_free(struct area_resizer *r) {
-    free(r->hx); free(r->vy); free(r->hw); free(r->vw); free(r->acc); free(r->row); memset(r, 0, sizeof *r);
+    free(r->hx); free(r->vy); free(r->hw); free(r->vw); free(r->acc); free(r->row);
+    free(r->nh_base); free(r->nh_idx); free(r->nh_w); memset(r, 0, sizeof *r);
 }
 int area_resize(struct area_resizer *r, const uint8_t *src, int gw, int gh, uint8_t *dst, int ow, int oh,
                 int ox, int oy, int dw, int dh, const uint8_t lut[256]) {
@@ -361,38 +497,88 @@ int area_resize(struct area_resizer *r, const uint8_t *src, int gw, int gh, uint
         r->acc_n = (size_t)dw * gh; r->acc = malloc(r->acc_n * sizeof *r->acc); r->row = malloc((size_t)dw * sizeof *r->row);
         if (!r->acc || !r->row) { area_resizer_free(r); return -1; }
         r->gw = gw; r->gh = gh; r->dw = dw; r->dh = dh;
+#if EINK_HAVE_NEON
+        area_neon_build(r);
+#endif
     }
     ht = r->hx[0].n; vt = r->vy[0].n;
+#if EINK_HAVE_NEON
+    const int neon = simd_on; struct neon_lut nl;
+    if (neon) neon_lut_load(&nl, lut);
+#endif
     /* horizontal: acc = sum(w * src), value x 4096 (<= 255 * 4096) */
     for (int y = 0; y < gh; y++) {
         const uint8_t *s = src + (size_t)y * gw; uint32_t *d = r->acc + (size_t)y * dw;
         const struct area_axis *a = r->hx; const uint16_t *w = r->hw;
+        int xs = 0;	/* section 10: outputs [0, xs) done by the NEON pass, the scalar loops below do [xs, dw) */
+#if EINK_HAVE_NEON
+        if (neon && r->nh_blocks) { xs = area_neon_h(r, s, d, ht); w += (size_t)xs * ht; }
+#endif
         if (ht == 3)	/* 1080 -> 720 (x1.5) and every factor in [1, 2): three taps */
-            for (int x = 0; x < dw; x++, w += 3) { const uint8_t *p = s + a[x].first; d[x] = (uint32_t)w[0] * p[0] + (uint32_t)w[1] * p[1] + (uint32_t)w[2] * p[2]; }
+            for (int x = xs; x < dw; x++, w += 3) { const uint8_t *p = s + a[x].first; d[x] = (uint32_t)w[0] * p[0] + (uint32_t)w[1] * p[1] + (uint32_t)w[2] * p[2]; }
         else
-            for (int x = 0; x < dw; x++, w += ht) { const uint8_t *p = s + a[x].first; uint32_t v = 0; for (int k = 0; k < ht; k++) v += (uint32_t)w[k] * p[k]; d[x] = v; }
+            for (int x = xs; x < dw; x++, w += ht) { const uint8_t *p = s + a[x].first; uint32_t v = 0; for (int k = 0; k < ht; k++) v += (uint32_t)w[k] * p[k]; d[x] = v; }
     }
     /* vertical, row by row (contiguous): sum(w * acc) <= 255 * 4096 * 4096 < 2^32 */
     for (int y = 0; y < dh; y++) {
         int yy = y + oy; if (yy < 0 || yy >= oh) continue;
         const struct area_axis *a = &r->vy[y]; const uint16_t *w = r->vw + a->off;
         uint32_t *row = r->row; const uint32_t *s0 = r->acc + (size_t)a->first * dw;
+        int xv = 0;	/* section 10: as xs above */
+#if EINK_HAVE_NEON
+        if (neon) xv = area_neon_v(row, s0, dw, w, vt);
+#endif
         if (vt == 3) {
             const uint32_t *s1 = s0 + dw, *s2 = s1 + dw; uint32_t w0 = w[0], w1 = w[1], w2 = w[2];
-            for (int x = 0; x < dw; x++) row[x] = w0 * s0[x] + w1 * s1[x] + w2 * s2[x];
+            for (int x = xv; x < dw; x++) row[x] = w0 * s0[x] + w1 * s1[x] + w2 * s2[x];
         } else {
             uint32_t w0 = w[0];
-            for (int x = 0; x < dw; x++) row[x] = w0 * s0[x];
-            for (int k = 1; k < vt; k++) { const uint32_t *s = s0 + (size_t)k * dw; uint32_t wk = w[k]; for (int x = 0; x < dw; x++) row[x] += wk * s[x]; }
+            for (int x = xv; x < dw; x++) row[x] = w0 * s0[x];
+            for (int k = 1; k < vt; k++) { const uint32_t *s = s0 + (size_t)k * dw; uint32_t wk = w[k]; for (int x = xv; x < dw; x++) row[x] += wk * s[x]; }
         }
         uint8_t *o = dst + (size_t)yy * ow;
         int x0 = ox < 0 ? -ox : 0, x1 = dw + ox > ow ? ow - ox : dw;
+#if EINK_HAVE_NEON
+        if (neon && x1 > x0) x0 += area_neon_out(o + x0 + ox, row + x0, x1 - x0, &nl);
+#endif
         for (int x = x0; x < x1; x++) {
             uint32_t v = (row[x] + (1u << (2 * AREA_SH - 1))) >> (2 * AREA_SH);
             o[x + ox] = lut[v > 255 ? 255 : v];
         }
     }
     return 0;
+}
+
+/* ---------------- 11. 8888 rows -> luma, tone table (fenced capture, 5.2 step B) ---------------- */
+void luma_convert(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, int w, int h, int bgr,
+                  const uint8_t *lut) {
+#if EINK_HAVE_NEON
+    struct neon_lut nl;
+    if (simd_on && lut) neon_lut_load(&nl, lut);
+#endif
+    for (int y = 0; y < h; y++) {
+        const uint8_t *s = src + (size_t)y * src_stride; uint8_t *d = dst + (size_t)y * dst_stride; int x = 0;
+#if EINK_HAVE_NEON
+        if (simd_on) for (; x + 16 <= w; x += 16) {
+            uint8x16_t lv = neon_luma16(vld4q_u8(s + 4 * (size_t)x), bgr);
+            vst1q_u8(d + x, lut ? neon_lut16(&nl, lv) : lv);
+        }
+#endif
+        for (s += 4 * (size_t)x; x < w; x++, s += 4) {
+            uint8_t lv = bgr ? luma8(s[2], s[1], s[0]) : luma8(s[0], s[1], s[2]);
+            d[x] = lut ? lut[lv] : lv;
+        }
+    }
+}
+void lut_apply(uint8_t *dst, const uint8_t *src, size_t n, const uint8_t lut[256]) {
+    size_t i = 0;
+#if EINK_HAVE_NEON
+    if (simd_on) {
+        struct neon_lut nl; neon_lut_load(&nl, lut);
+        for (; i + 16 <= n; i += 16) vst1q_u8(dst + i, neon_lut16(&nl, vld1q_u8(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = lut[src[i]];
 }
 
 void cap_guard_init(struct cap_guard *g, int max_discards, int max_ms) {
@@ -484,5 +670,79 @@ int plane_copy_policy(uint8_t *dst, size_t n, size_t chunk, int retries, int max
         memcpy(dst + seam, px + seam, n - seam);	/* still flipping after max_switches (never seen at 60 Hz) */
         ops->close(ctx);
         return PCOPY_TORN;
+    }
+}
+
+/* ---------------- 12. fenced capture: protocol, selection, comparison (5.2 step B; see eink_logic.h) ---------------- */
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t get64(const uint8_t *p) { return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32; }
+void fcap_encode(uint8_t out[FCAP_MSG_SIZE], const struct fcap_msg *m) {
+    put32(out, FCAP_MAGIC); put16(out + 4, FCAP_VERSION); put16(out + 6, m->type); put32(out + 8, m->seq); put32(out + 12, m->flags);
+    put32(out + 16, m->width); put32(out + 20, m->height); put32(out + 24, m->stride); put32(out + 28, m->format);
+    put32(out + 32, m->rotation); put32(out + 36, m->size);
+    put64(out + 40, m->t_queue_ns); put64(out + 48, m->t_fence_ns); put64(out + 56, m->t_send_ns);
+}
+int fcap_decode(struct fcap_msg *m, const uint8_t in[FCAP_MSG_SIZE]) {
+    memset(m, 0, sizeof *m);
+    if (get32(in) != FCAP_MAGIC) return -1;
+    if (get16(in + 4) != FCAP_VERSION) return -2;
+    m->type = get16(in + 6); if (m->type < FCAP_HELLO || m->type > FCAP_ERROR) return -3;
+    m->seq = get32(in + 8); m->flags = get32(in + 12); m->width = get32(in + 16); m->height = get32(in + 20);
+    m->stride = get32(in + 24); m->format = get32(in + 28); m->rotation = get32(in + 32); m->size = get32(in + 36);
+    m->t_queue_ns = get64(in + 40); m->t_fence_ns = get64(in + 48); m->t_send_ns = get64(in + 56);
+    return 0;
+}
+int fcap_frame_check(const struct fcap_msg *m, uint32_t want_w, uint32_t want_h, int copy) {
+    if (m->type != FCAP_FRAME) return 1;
+    if (!m->seq) return 2;
+    if (m->width != want_w || m->height != want_h) return 3;
+    if (m->format != FCAP_FMT_RGBA8888 && m->format != FCAP_FMT_BGRA8888) return 4;
+    if (m->rotation > 3) return 5;
+    if (!copy != !(m->flags & FCAP_F_COPY)) return 6;
+    if (copy) {	/* widths are bounded first, so none of the products below can wrap */
+        if (want_w == 0 || want_h == 0 || want_w > 8192 || want_h > 8192) return 3;
+        if (m->stride < want_w * 4 || m->stride > want_w * 4 + 4096) return 7;
+        if ((uint64_t)m->size < (uint64_t)m->stride * (want_h - 1) + (uint64_t)want_w * 4 || m->size > (64u << 20)) return 8;
+    }
+    return 0;
+}
+const char *fcap_frame_reason(int code) {
+    static const char *const r[] = {"ok", "not a frame", "no sequence number", "not the size asked for", "unknown pixel format",
+                                    "bad rotation", "not the transport asked for", "bad row stride", "buffer too small or too large"};
+    return code >= 0 && code < (int)(sizeof r / sizeof r[0]) ? r[code] : "unknown";
+}
+enum fcap_mode fcap_mode_parse(const char *s) {
+    if (s && !strcmp(s, "fenced")) return FCAP_MODE_FENCED;
+    if (s && !strcmp(s, "compare")) return FCAP_MODE_COMPARE;
+    return FCAP_MODE_DRM;
+}
+const char *fcap_mode_name(enum fcap_mode m) { return m == FCAP_MODE_FENCED ? "fenced" : m == FCAP_MODE_COMPARE ? "compare" : "drm"; }
+struct fcap_plan fcap_select(enum fcap_mode mode, int fit_stretch, int landscape_source, int may_try) {
+    struct fcap_plan p = {0, 0, NULL};
+    if (mode == FCAP_MODE_DRM) return p;	/* why stays NULL: nothing to explain, it was not asked for */
+    if (!fit_stretch) { p.why = "only --fit stretch is rendered by the system side"; return p; }
+    if (landscape_source) { p.why = "a landscape source is not offered"; return p; }
+    if (!may_try) { p.why = "the fenced source failed, waiting before the next try"; return p; }
+    p.fetch = 1; p.drive_fenced = mode == FCAP_MODE_FENCED;
+    return p;
+}
+void fcap_health_fail(struct fcap_health *h, double now) {
+    double wait = h->fails >= 5 ? 30 : (double)(1u << h->fails);	/* 1, 2, 4, 8, 16, 30, 30 ... s */
+    if (h->fails < 1000) h->fails++;
+    h->retry_at = now + wait;
+}
+void fcap_health_ok(struct fcap_health *h) { h->fails = 0; h->retry_at = 0; h->frames++; }
+int fcap_health_may_try(const struct fcap_health *h, double now) { return !h->fails || now >= h->retry_at; }
+void img_diff_compute(struct img_diff *d, const uint8_t *a, const uint8_t *b, size_t n) {
+    memset(d, 0, sizeof *d); d->n = (uint32_t)n;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x = a[i] > b[i] ? (uint32_t)(a[i] - b[i]) : (uint32_t)(b[i] - a[i]);
+        if (!x) continue;
+        d->differ++; d->sum_abs += x; if (x > 8) d->over8++; if (x > 32) d->over32++; if (x > d->max_abs) d->max_abs = x;
+        if ((a[i] >= 128) != (b[i] >= 128)) d->bw_flips++;
     }
 }

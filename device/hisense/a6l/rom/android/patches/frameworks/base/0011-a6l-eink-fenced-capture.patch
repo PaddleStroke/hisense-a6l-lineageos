@@ -1,0 +1,664 @@
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -2567,6 +2567,19 @@
+                 }
+             }
+ 
++            // A6L: rear-sized, completed pictures of the front screen for the vendor e-ink mirror
++            // (A6lEinkCapture). Only a listening socket until the mirror connects; a failure here
++            // must not stop the boot, the mirror then keeps its own capture.
++            if (!SystemProperties.get("ro.vendor.a6l.rom.build", "").isEmpty()) {
++                t.traceBegin("StartA6lEinkCapture");
++                try {
++                    com.android.server.display.A6lEinkCapture.start(context);
++                } catch (Throwable e) {
++                    Slog.e(TAG, "A6lEinkCapture not started", e);
++                }
++                t.traceEnd();
++            }
++
+             t.traceBegin("StartHardwarePropertiesManagerService");
+             try {
+                 hardwarePropertiesService = new HardwarePropertiesManagerService(context);
+--- /dev/null
++++ b/services/core/java/com/android/server/display/A6lEinkCapture.java
+@@ -0,0 +1,531 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.server.display;
++
++import android.content.Context;
++import android.graphics.PixelFormat;
++import android.graphics.Rect;
++import android.hardware.HardwareBuffer;
++import android.hardware.SyncFence;
++import android.hardware.display.DisplayManager;
++import android.media.Image;
++import android.media.ImageReader;
++import android.net.LocalServerSocket;
++import android.net.LocalSocket;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.IBinder;
++import android.os.Process;
++import android.os.SharedMemory;
++import android.util.Slog;
++import android.view.Display;
++import android.view.DisplayInfo;
++import android.view.Surface;
++import android.view.SurfaceControl;
++
++import com.android.server.display.A6lEinkCaptureProtocol.Msg;
++
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.ByteBuffer;
++import java.time.Duration;
++
++/**
++ * A6L: rear-sized, completed pictures of the front screen for the vendor e-ink mirror.
++ *
++ * <p>The mirror used to read the front screen out of scan-out memory: slow (uncached memory, 10 MB per
++ * plane) and without a completion fence. Here the compositor renders the front screen's layer stack into
++ * a 720x1440 virtual display whenever it changes, each buffer comes with a fence, and the mirror is
++ * handed the newest buffer whose fence has signalled (review of 11 Dec 2026, 5.2 step B, in the A6L
++ * device repository: docs/review-20261211/eink.md; protocol: {@link A6lEinkCaptureProtocol}).
++ *
++ * <p>Nothing exists until the mirror connects, and everything is torn down when it disconnects: the
++ * extra composition is paid only while the e-ink mirrors the front screen through this path. One
++ * client at a time; it must be uid system. A failure in here must never reach the rest of
++ * system_server: the mirror keeps its own scan-out capture as the fallback.
++ */
++public final class A6lEinkCapture {
++    private static final String TAG = "A6lEinkCapture";
++    private static final int W = 720;
++    private static final int H = 1440;
++    // Held at most: the frame lent to the client, the newest completed one, one whose fence is awaited,
++    // one just acquired. The compositor must always find a free buffer, so two more.
++    private static final int MAX_IMAGES = 6;
++    private static final long FENCE_TIMEOUT_MS = 100;
++    private static final long FIRST_FRAME_WAIT_MS = 300;
++    private static final long IN_FLIGHT_WAIT_MS = 50;
++    private static final int CLIENT_IDLE_TIMEOUT_MS = 30000;
++    private static final String[] JNI_PATHS = {
++        "/system_ext/lib64/liba6l_einkcap_jni.so", "/system/lib64/liba6l_einkcap_jni.so"};
++
++    private static A6lEinkCapture sInstance;
++
++    private final Context mContext;
++    private final Object mLock = new Object();
++
++    // all below: guarded by mLock
++    private ImageReader mReader;
++    private IBinder mToken;
++    private Image mIncoming;       // acquired, fence not yet awaited
++    private Image mLatest;         // newest frame whose fence has signalled
++    private Image mLent;           // with the client until DONE (may be mLatest)
++    private int mSeq;
++    private int mLatestSeq;
++    private long mLatestQueueNs;
++    private long mLatestFenceNs;
++    private long mAcquired;        // frames taken from the compositor
++    private long mResolved;        // ... up to which the fence wait has finished
++    private int mFenceTimeouts;
++    private int mRotation = -1;
++    private int mLogicalW;
++    private int mLogicalH;
++    private int mLayerStack = -1;
++
++    private HandlerThread mThread;
++    private DisplayManager mDisplayManager;
++    private DisplayManager.DisplayListener mDisplayListener;
++    private SharedMemory mShm;
++    private ByteBuffer mShmBuf;
++    private static Boolean sNative;
++
++    private static native int nativeSendBuffer(HardwareBuffer buffer, int socketFd);
++
++    private A6lEinkCapture(Context context) {
++        mContext = context;
++    }
++
++    /** Starts listening for the mirror. Costs one parked thread until it connects. */
++    public static synchronized void start(Context context) {
++        if (sInstance != null) return;
++        sInstance = new A6lEinkCapture(context);
++        Thread t = new Thread(sInstance::acceptLoop, "a6l-eink-cap-accept");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    private void acceptLoop() {
++        final LocalServerSocket server;
++        try {
++            server = new LocalServerSocket(A6lEinkCaptureProtocol.SOCKET_NAME);
++        } catch (Throwable e) {
++            Slog.e(TAG, "no socket: the e-ink mirror keeps its own capture", e);
++            return;
++        }
++        Slog.i(TAG, "listening on @" + A6lEinkCaptureProtocol.SOCKET_NAME);
++        for (;;) {
++            LocalSocket s = null;
++            try {
++                s = server.accept();
++                serve(s);
++            } catch (Throwable e) {
++                Slog.w(TAG, "client dropped: " + e);
++            } finally {
++                tearDown();
++                if (s != null) {
++                    try {
++                        s.close();
++                    } catch (IOException e) {
++                        // closing
++                    }
++                }
++            }
++        }
++    }
++
++    private static Msg read(InputStream in) throws IOException {
++        byte[] b = new byte[A6lEinkCaptureProtocol.SIZE];
++        int off = 0;
++        while (off < b.length) {
++            int n = in.read(b, off, b.length - off);
++            if (n < 0) {
++                if (off == 0) return null;   // the client closed between messages
++                throw new IOException("message cut short");
++            }
++            off += n;
++        }
++        Msg m = A6lEinkCaptureProtocol.decode(b);
++        if (m == null) throw new IOException("not a message");
++        return m;
++    }
++
++    private static void error(OutputStream out, int code) throws IOException {
++        Msg e = new Msg(A6lEinkCaptureProtocol.ERROR);
++        e.flags = code;
++        out.write(e.encode());
++        out.flush();
++    }
++
++    private void serve(LocalSocket s) throws Exception {
++        if (s.getPeerCredentials().getUid() != Process.SYSTEM_UID) {
++            Slog.w(TAG, "client refused: not uid system");
++            return;
++        }
++        s.setSoTimeout(CLIENT_IDLE_TIMEOUT_MS);
++        InputStream in = s.getInputStream();
++        OutputStream out = s.getOutputStream();
++        Msg hello = read(in);
++        if (hello == null) return;
++        if (hello.type != A6lEinkCaptureProtocol.HELLO) {
++            error(out, A6lEinkCaptureProtocol.E_PROTOCOL);
++            return;
++        }
++        if (hello.width != W || hello.height != H) {
++            error(out, A6lEinkCaptureProtocol.E_SIZE);
++            return;
++        }
++        boolean copy = (hello.flags & A6lEinkCaptureProtocol.F_COPY) != 0;
++        boolean secure = (hello.flags & A6lEinkCaptureProtocol.F_SECURE) != 0;
++        if (!copy && !nativeReady()) {
++            error(out, A6lEinkCaptureProtocol.E_BUFFER);
++            return;
++        }
++        try {
++            setUp(secure);
++        } catch (Throwable e) {
++            Slog.e(TAG, "no virtual display", e);
++            error(out, A6lEinkCaptureProtocol.E_DISPLAY);
++            return;
++        }
++        Msg ready = new Msg(A6lEinkCaptureProtocol.READY);
++        ready.width = W;
++        ready.height = H;
++        ready.format = A6lEinkCaptureProtocol.FMT_RGBA8888;
++        ready.flags = (copy ? A6lEinkCaptureProtocol.F_COPY : 0)
++                | (secure ? A6lEinkCaptureProtocol.F_SECURE : 0);
++        out.write(ready.encode());
++        out.flush();
++        Slog.i(TAG, "client connected: " + W + "x" + H + (copy ? ", copy in shared memory" : ", hardware buffer")
++                + (secure ? ", secure windows shown" : ", secure windows blanked"));
++        for (;;) {
++            Msg m = read(in);
++            if (m == null) return;
++            if (m.type == A6lEinkCaptureProtocol.WANT) {
++                Msg reply = lendNewest(m.seq);
++                if (reply.type == A6lEinkCaptureProtocol.SAME) {
++                    out.write(reply.encode());
++                    out.flush();
++                } else if (copy) {
++                    sendCopy(s, out, reply);
++                } else {
++                    sendBuffer(s, out, reply);
++                }
++            } else if (m.type == A6lEinkCaptureProtocol.DONE) {
++                takeBack();
++            } else {
++                error(out, A6lEinkCaptureProtocol.E_PROTOCOL);
++                return;
++            }
++        }
++    }
++
++    /**
++     * The reply to WANT: FRAME for the newest completed frame when the client does not have it yet (the
++     * frame is then lent, see mLent), else SAME. Waits a moment for a frame that the compositor has
++     * already queued but whose fence has not signalled yet, so that the client gets what the screen is
++     * about to show, and for the very first frame after the display was created.
++     */
++    private Msg lendNewest(int clientSeq) throws InterruptedException {
++        synchronized (mLock) {
++            final long target = mAcquired;
++            final long start = System.nanoTime();
++            final long limitMs = mLatest == null ? FIRST_FRAME_WAIT_MS : IN_FLIGHT_WAIT_MS;
++            while (mReader != null && (mLatest == null || mResolved < target)) {
++                long leftMs = limitMs - (System.nanoTime() - start) / 1000000;
++                if (leftMs <= 0) break;
++                mLock.wait(leftMs);
++            }
++            if (mLent != null && mLent != mLatest) mLent.close();   // asked again without DONE
++            mLent = null;
++            if (mLatest == null || mLatestSeq == clientSeq) {
++                Msg same = new Msg(A6lEinkCaptureProtocol.SAME);
++                same.seq = mLatest == null ? 0 : mLatestSeq;
++                return same;
++            }
++            mLent = mLatest;
++            Msg f = new Msg(A6lEinkCaptureProtocol.FRAME);
++            f.seq = mLatestSeq;
++            f.width = W;
++            f.height = H;
++            f.format = A6lEinkCaptureProtocol.FMT_RGBA8888;
++            f.rotation = mRotation < 0 ? 0 : mRotation;
++            f.tQueueNs = mLatestQueueNs;
++            f.tFenceNs = mLatestFenceNs;
++            return f;
++        }
++    }
++
++    private Image lent() {
++        synchronized (mLock) {
++            return mLent;
++        }
++    }
++
++    private void takeBack() {
++        synchronized (mLock) {
++            if (mLent != null && mLent != mLatest) mLent.close();
++            mLent = null;
++        }
++    }
++
++    /** FRAME header, then the hardware buffer itself as the next message on the socket. */
++    private void sendBuffer(LocalSocket s, OutputStream out, Msg f) throws IOException {
++        Image image = lent();
++        if (image == null) throw new IOException("frame gone");
++        HardwareBuffer hb = image.getHardwareBuffer();
++        if (hb == null) throw new IOException("frame without a hardware buffer");
++        try {
++            f.tSendNs = System.nanoTime();
++            out.write(f.encode());
++            out.flush();
++            int r = nativeSendBuffer(hb, s.getFileDescriptor().getInt$());
++            // the header is out: without the buffer the two sides are out of step, so drop the client
++            if (r != 0) throw new IOException("hardware buffer not sent: " + r);
++        } finally {
++            hb.close();
++        }
++    }
++
++    /** The pixels copied into shared memory; its descriptor travels with the FRAME header. */
++    private void sendCopy(LocalSocket s, OutputStream out, Msg f) throws Exception {
++        Image image = lent();
++        if (image == null) throw new IOException("frame gone");
++        Image.Plane plane = image.getPlanes()[0];
++        ByteBuffer src = plane.getBuffer();
++        src.rewind();
++        int size = src.remaining();
++        if (mShm == null || mShm.getSize() < size) {
++            closeShm();
++            mShm = SharedMemory.create("a6l-eink-cap", size);
++            mShmBuf = mShm.mapReadWrite();
++        }
++        mShmBuf.clear();
++        mShmBuf.put(src);
++        f.flags = A6lEinkCaptureProtocol.F_COPY;
++        f.stride = plane.getRowStride();
++        f.size = size;
++        f.tSendNs = System.nanoTime();
++        s.setFileDescriptorsForSend(new FileDescriptor[] {mShm.getFileDescriptor()});
++        try {
++            out.write(f.encode());
++            out.flush();
++        } finally {
++            s.setFileDescriptorsForSend(null);
++        }
++    }
++
++    private void closeShm() {
++        if (mShmBuf != null) SharedMemory.unmap(mShmBuf);
++        if (mShm != null) mShm.close();
++        mShmBuf = null;
++        mShm = null;
++    }
++
++    private static synchronized boolean nativeReady() {
++        if (sNative != null) return sNative;
++        boolean ok = false;
++        try {
++            System.loadLibrary("a6l_einkcap_jni");
++            ok = true;
++        } catch (Throwable e) {
++            for (String path : JNI_PATHS) {
++                try {
++                    System.load(path);
++                    ok = true;
++                    break;
++                } catch (Throwable e2) {
++                    // next
++                }
++            }
++            if (!ok) Slog.e(TAG, "liba6l_einkcap_jni not loaded: only the copy transport works", e);
++        }
++        sNative = ok;
++        return ok;
++    }
++
++    private void setUp(boolean secure) {
++        mDisplayManager = mContext.getSystemService(DisplayManager.class);
++        mThread = new HandlerThread("a6l-eink-cap");
++        mThread.start();
++        Handler handler = new Handler(mThread.getLooper());
++        final ImageReader reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, MAX_IMAGES,
++                HardwareBuffer.USAGE_CPU_READ_OFTEN);
++        reader.setOnImageAvailableListener(this::onImageAvailable, handler);
++        IBinder token = DisplayControl.createVirtualDisplay("A6L e-ink capture", secure);
++        synchronized (mLock) {
++            mReader = reader;
++            mToken = token;
++            mRotation = -1;
++            mLayerStack = -1;
++        }
++        if (token == null) throw new IllegalStateException("createVirtualDisplay returned null");
++        Surface surface = reader.getSurface();
++        SurfaceControl.Transaction t = new SurfaceControl.Transaction();
++        t.setDisplaySurface(token, surface);
++        t.apply();
++        t.close();
++        project();
++        mDisplayListener = new DisplayManager.DisplayListener() {
++            @Override
++            public void onDisplayAdded(int displayId) {}
++
++            @Override
++            public void onDisplayRemoved(int displayId) {}
++
++            @Override
++            public void onDisplayChanged(int displayId) {
++                if (displayId == Display.DEFAULT_DISPLAY) project();
++            }
++        };
++        mDisplayManager.registerDisplayListener(mDisplayListener, handler);
++        Thread fence = new Thread(() -> fenceLoop(reader), "a6l-eink-cap-fence");
++        fence.setDaemon(true);
++        fence.start();
++    }
++
++    /**
++     * Shows the front screen's layer stack on the virtual display the way the panel scans it out: the
++     * whole logical screen on the whole buffer, turned by the display rotation (a landscape app stays
++     * sideways in the portrait picture, as in scan-out memory).
++     */
++    private void project() {
++        Display display = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY);
++        DisplayInfo info = new DisplayInfo();
++        if (display == null || !display.getDisplayInfo(info)) return;
++        final IBinder token;
++        synchronized (mLock) {
++            token = mToken;
++            if (token == null) return;
++            if (info.rotation == mRotation && info.logicalWidth == mLogicalW
++                    && info.logicalHeight == mLogicalH && info.layerStack == mLayerStack) {
++                return;
++            }
++            mRotation = info.rotation;
++            mLogicalW = info.logicalWidth;
++            mLogicalH = info.logicalHeight;
++            mLayerStack = info.layerStack;
++        }
++        boolean sideways = info.rotation == Surface.ROTATION_90 || info.rotation == Surface.ROTATION_270;
++        Rect layerStackRect = new Rect(0, 0, info.logicalWidth, info.logicalHeight);
++        Rect displayRect = sideways ? new Rect(0, 0, H, W) : new Rect(0, 0, W, H);
++        SurfaceControl.Transaction t = new SurfaceControl.Transaction();
++        t.setDisplayLayerStack(token, info.layerStack);
++        t.setDisplayProjection(token, info.rotation, layerStackRect, displayRect);
++        t.apply();
++        t.close();
++        Slog.i(TAG, "projection: " + info.logicalWidth + "x" + info.logicalHeight + " rotation "
++                + info.rotation + " layer stack " + info.layerStack);
++    }
++
++    /** The compositor queued a frame: take it at once so that it never waits for a free buffer. */
++    private void onImageAvailable(ImageReader reader) {
++        Image old;
++        synchronized (mLock) {
++            old = mIncoming;
++            mIncoming = null;
++        }
++        if (old != null) old.close();
++        Image image;
++        try {
++            image = reader.acquireLatestImage();
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "frame not acquired: " + e);
++            return;
++        }
++        if (image == null) return;
++        synchronized (mLock) {
++            if (mReader != reader) {
++                image.close();
++                return;
++            }
++            mIncoming = image;
++            mAcquired++;
++            mLock.notifyAll();
++        }
++    }
++
++    /** Waits, bounded, for the fence of each taken frame; a frame becomes mLatest only when complete. */
++    private void fenceLoop(ImageReader reader) {
++        for (;;) {
++            Image image;
++            long mine;
++            synchronized (mLock) {
++                while (mIncoming == null && mReader == reader) {
++                    try {
++                        mLock.wait();
++                    } catch (InterruptedException e) {
++                        return;
++                    }
++                }
++                if (mReader != reader) return;
++                image = mIncoming;
++                mIncoming = null;
++                mine = mAcquired;
++            }
++            boolean complete = false;
++            long queueNs = 0;
++            try {
++                queueNs = image.getTimestamp();
++                SyncFence fence = image.getFence();
++                try {
++                    complete = !fence.isValid() || fence.await(Duration.ofMillis(FENCE_TIMEOUT_MS));
++                } finally {
++                    fence.close();
++                }
++            } catch (Throwable e) {
++                complete = false;   // the reader was closed under us, or the fence could not be read
++            }
++            long fenceNs = System.nanoTime();
++            synchronized (mLock) {
++                if (complete && mReader == reader) {
++                    Image previous = mLatest;
++                    mLatest = image;
++                    if (++mSeq == 0) mSeq = 1;
++                    mLatestSeq = mSeq;
++                    mLatestQueueNs = queueNs;
++                    mLatestFenceNs = fenceNs;
++                    if (previous != null && previous != mLent) previous.close();
++                } else {
++                    image.close();
++                    if (!complete && mReader == reader && (mFenceTimeouts++ % 100) == 0) {
++                        Slog.w(TAG, "frame dropped: fence not signalled in " + FENCE_TIMEOUT_MS + " ms ("
++                                + mFenceTimeouts + " so far)");
++                    }
++                }
++                mResolved = mine;
++                mLock.notifyAll();
++            }
++        }
++    }
++
++    private void tearDown() {
++        ImageReader reader;
++        IBinder token;
++        synchronized (mLock) {
++            reader = mReader;
++            token = mToken;
++            mReader = null;
++            mToken = null;
++            mIncoming = null;   // the images go with the reader below
++            mLatest = null;
++            mLent = null;
++            mLock.notifyAll();
++        }
++        try {
++            if (mDisplayListener != null) mDisplayManager.unregisterDisplayListener(mDisplayListener);
++            mDisplayListener = null;
++            if (token != null) DisplayControl.destroyVirtualDisplay(token);
++            if (reader != null) reader.close();
++            if (mThread != null) mThread.quitSafely();
++            mThread = null;
++            closeShm();
++        } catch (Throwable e) {
++            Slog.w(TAG, "tear-down: " + e);
++        }
++        if (reader != null) Slog.i(TAG, "client gone: virtual display removed");
++    }
++}
+--- /dev/null
++++ b/services/core/java/com/android/server/display/A6lEinkCaptureProtocol.java
+@@ -0,0 +1,105 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.server.display;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++
++/**
++ * A6L: messages between {@link A6lEinkCapture} and the vendor e-ink mirror (a6l_eink_mirror).
++ *
++ * <p>The layout is defined in device/hisense/a6l/eink/src/eink_logic.h, section 12, and this class must
++ * stay in step with it; device/hisense/a6l/eink/tests/run-host-tests.sh compiles this file on the host
++ * and checks both encoders against each other. Plain Java on purpose: no Android class is used here.
++ *
++ * <p>Every message is {@link #SIZE} bytes, little-endian:
++ * <pre>
++ *    0 u32 magic 'A','6','F','C'    4 u16 version    6 u16 type     8 u32 seq      12 u32 flags
++ *   16 u32 width                   20 u32 height    24 u32 stride (bytes per row)  28 u32 format
++ *   32 u32 rotation (0..3)         36 u32 size (bytes)
++ *   40 u64 tQueueNs   48 u64 tFenceNs   56 u64 tSendNs
++ * </pre>
++ */
++public final class A6lEinkCaptureProtocol {
++    public static final String SOCKET_NAME = "a6l_eink_fcap";
++    public static final int MAGIC = 0x43463641;
++    public static final int VERSION = 1;
++    public static final int SIZE = 64;
++
++    public static final int HELLO = 1;
++    public static final int READY = 2;
++    public static final int WANT = 3;
++    public static final int SAME = 4;
++    public static final int FRAME = 5;
++    public static final int DONE = 6;
++    public static final int ERROR = 7;
++
++    /** HELLO: secure windows are shown, not blanked. */
++    public static final int F_SECURE = 1;
++    /** HELLO, READY, FRAME: the pixels are a copy in shared memory, not the hardware buffer. */
++    public static final int F_COPY = 2;
++
++    public static final int FMT_RGBA8888 = 1;
++
++    public static final int E_PROTOCOL = 1;
++    public static final int E_SIZE = 2;
++    public static final int E_DISPLAY = 3;
++    public static final int E_BUFFER = 4;
++    public static final int E_BUSY = 5;
++
++    private A6lEinkCaptureProtocol() {}
++
++    /** One message. */
++    public static final class Msg {
++        public int type;
++        public int seq;
++        public int flags;
++        public int width;
++        public int height;
++        public int stride;
++        public int format;
++        public int rotation;
++        public int size;
++        public long tQueueNs;
++        public long tFenceNs;
++        public long tSendNs;
++
++        public Msg(int type) {
++            this.type = type;
++        }
++
++        /** The {@link #SIZE} bytes of this message. */
++        public byte[] encode() {
++            ByteBuffer b = ByteBuffer.allocate(SIZE).order(ByteOrder.LITTLE_ENDIAN);
++            b.putInt(MAGIC).putShort((short) VERSION).putShort((short) type).putInt(seq).putInt(flags);
++            b.putInt(width).putInt(height).putInt(stride).putInt(format).putInt(rotation).putInt(size);
++            b.putLong(tQueueNs).putLong(tFenceNs).putLong(tSendNs);
++            return b.array();
++        }
++    }
++
++    /** The message in {@code in}, or null when it is not one (length, magic, version, type). */
++    public static Msg decode(byte[] in) {
++        if (in == null || in.length != SIZE) return null;
++        ByteBuffer b = ByteBuffer.wrap(in).order(ByteOrder.LITTLE_ENDIAN);
++        if (b.getInt() != MAGIC || (b.getShort() & 0xffff) != VERSION) return null;
++        int type = b.getShort() & 0xffff;
++        if (type < HELLO || type > ERROR) return null;
++        Msg m = new Msg(type);
++        m.seq = b.getInt();
++        m.flags = b.getInt();
++        m.width = b.getInt();
++        m.height = b.getInt();
++        m.stride = b.getInt();
++        m.format = b.getInt();
++        m.rotation = b.getInt();
++        m.size = b.getInt();
++        m.tQueueNs = b.getLong();
++        m.tFenceNs = b.getLong();
++        m.tSendNs = b.getLong();
++        return m;
++    }
++}
