@@ -3157,3 +3157,22 @@ After each meaningful test: update this chart, link the report, and separate "co
   - The 09:55 USB drops (three in 30 s) before the install are not explained; they were before the restart.
   - This meets the condition set for the main phone ("the update from Settings must work first"). Still to do on the
     spare before that: the camera by hand, a night on rel8, the stay-awake test with the setting off.
+- **Camera on rel8, first use by the owner (t117, 15 Dec about 10:09 to 10:11 laptop time): the corners are no longer
+  dark; the log shows the four corrections running.**
+  - Owner's report: "the corners are not darker anymore". Three cameras opened in turn in the camera app (IDs 2, 1,
+    0), 5 full-size captures in the log, 9 files in DCIM/Camera.
+  - Lens shading: `0125 lens shading in this stream: on (kernel state 0x3f), follows the gain` in each of the three
+    streams; the kernel's `A6L_ISP` lines show `lens 00000dc4`.
+  - Stock noise profiles: `0123 stock ABF profiles on (switch 1, live 1, tables read, scale 100%)`, profile following
+    the gain (stock regions 1 and 5 seen).
+  - White-balance hold: `A6L_AWB: 0124 hold to the stock reference points on, tolerance 15 %`; 84 of 89 sampled lines
+    with 0 estimates held, 5 lines with 10 to 13 held. The lines come from the camera provider's own process and the
+    proxy is never mentioned, so the signed tuning module is accepted and runs in-process.
+  - Exposure statistics fix: 8 `A6L_LSCSTATS` lines; bright samples kept at their luminance (up to 7218 of 62208 in
+    one scene), the others scaled by 0.31 to 0.62.
+  - Trouble: no denial for the camera HAL, no fatal exception, no tombstone, no restart of the provider. 12
+    `Request ... not successfully completed: 2` errors, each 0.1 to 0.2 s after a stream stop (requests still in
+    flight when the camera is closed or switched). The same error is in logs from before rel8 (t106 of 7 Dec: 4), so
+    it is not new; cause not looked at.
+  - Not judged: noise, colours and exposure by eye (the owner only reported on the corners). Not tried: setting one
+    of the six switches with `adb shell setprop`.
