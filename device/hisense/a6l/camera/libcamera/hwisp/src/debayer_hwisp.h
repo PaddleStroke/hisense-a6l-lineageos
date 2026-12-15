@@ -27,8 +27,11 @@
 #include "libcamera/internal/software_isp/swstats_cpu.h"
 
 #include "a6l_abf.h"
+#include "a6l_look.h"
 #include "a6l_lsc.h"
 #include "a6l_lut_session.h"
+#include "a6l_preview_sharp.h"
+#include "a6l_tone_follow.h"
 #include "debayer.h"
 
 namespace libcamera {
@@ -73,6 +76,13 @@ public:
 	bool readNoise(int &nr) const;
 	/* A6L camera-iq 0113: black, WB and CCM as the kernel programmed them at this stream start */
 	bool readState(int &black14, std::array<int, 3> &wbQ7, std::array<int, 9> &ccmQ7) const;
+	/*
+	 * A6L round 2 (0126, camss 0009): ask the kernel to load LUT changes while streaming; and which LUT the
+	 * hardware uses: {generation stored, generation in use, frame counter at its switch, frame counter now}
+	 */
+	bool hasLutLive() const;
+	bool setLutLive(bool on);
+	bool readLutState(std::array<uint32_t, 4> &state) const;
 
 private:
 	int fd_ = -1;
@@ -122,6 +132,7 @@ private:
 	/* A6L 0123 */
 	void configureAbfProfile();
 	void updateAbfProfile(float gain);
+	void confirmTone();	/* A6L round 2 (0126) */
 
 	struct HwState {
 		float black8 = 16.0f;	/* sensor black (8-bit RAW units) programmed into the BLS */
@@ -168,6 +179,8 @@ private:
 	unsigned int frames_ = 0;
 	/* A6L round 6 */
 	std::vector<uint16_t> chromaTmp_;
+	a6l_tone::TuningTone toneYaml_;	/* round 2: the tuning file's tone, before the look switch */
+	int lookKnob_ = 0;
 	unsigned int threads_ = 4;	/* NV12 copy / chroma filter bands (LIBCAMERA_A6L_HWISP_THREADS) */
 	int nrScale_ = 100;		/* persist.vendor.a6l.hwisp.nr, percent */
 	int sharpScale_ = 100;		/* A6L 0107: persist.vendor.a6l.hwisp.sharp, percent (0 = off) */
@@ -229,6 +242,39 @@ private:
 	unsigned int fullFrames_ = 0;
 	unsigned int qualityLogs_ = 0;
 	int lastLight_ = -1;
+	/*
+	 * A6L round 2 (0126): the tone curve follows the exposure control while streaming (a6l_tone_follow.h).
+	 * Only when persist.vendor.a6l.hwisp.tone is not 0 and the kernel (camss 0009) reports live LUT loads.
+	 */
+	struct LutSlot {
+		uint32_t gen = 0;	/* the kernel's generation of this LUT */
+		double gainEv = 0.0;	/* its tone gain */
+		a6l_tone::ToneLutNorm norm{};
+	};
+	int toneKnob_ = 0;		/* persist.vendor.a6l.hwisp.tone, percent (the IPA scales by it); 0 = off */
+	bool toneStateDue_ = false;	/* the kernel state of this stream has not been read yet */
+	unsigned int toneStateTries_ = 0;
+	bool lutFollow_ = false;	/* the kernel loads LUT changes into this stream */
+	bool lutBusy_ = false;		/* the last LUT written is not certainly in use for the frame in process() */
+	bool ownStart_ = false;		/* this stream started with own_.lut16 */
+	int lutPending_ = -1;		/* slot of a LUT written and not yet seen in the hardware */
+	unsigned int lutPendingFrame_ = 0;
+	std::array<LutSlot, 3> lutSlots_;
+	a6l_tone::LutTrack lutTrack_;
+	a6l_tone::Follower follower_;
+	double ownGainEv_ = 0.0;	/* tone gain inside own_.lut16 */
+	bool ownBaseValid_ = false;	/* the curve of own_.lut16 without the gain can be rebuilt from: */
+	double ownGammaExp_ = 1.0;
+	double ownContrastExp_ = 1.0;
+	double ownToe_ = 0.0;
+	int64_t lastStopNs_ = 0;
+	unsigned int toneWrites_ = 0;
+	unsigned int toneLogs_ = 0;
+	unsigned int toneUncertain_ = 0;
+	/* A6L round 2 (0126) */
+	int afEvery_ = 0;		/* persist.vendor.a6l.hwisp.affast: focus measure on every frame */
+	int lightSharp_ = 100;		/* persist.vendor.a6l.hwisp.lightsharp, percent; 0 = plain copy (0116) */
+	int lastLightSharp_ = -1;
 };
 
 } /* namespace libcamera */

@@ -1,0 +1,1021 @@
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -33,6 +33,12 @@
+ 	float chromaDenoiseLimit = 6.0f;
+ 	/* A6L round 6: AE analogue gain (VFE noise filter strength on the hw-ISP path); 1.0 from an older IPA */
+ 	float analogueGain = 1.0f;
++	/*
++	 * A6L round 2 (0126/0127): tone gain the exposure control wants from the tone curve (>= 1: shadows and
++	 * mid-tones lifted by this factor, highlights compressed; a6l_tone::toneLut()). 0 = no wish: the core keeps
++	 * the curve it has (an older IPA leaves this default, so nothing follows).
++	 */
++	float a6lToneGain = 0.0f;
+ };
+ 
+ } /* namespace libcamera */
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -42,6 +42,26 @@
+ 	 */
+ 	static constexpr uint8_t kA6lStateTimed = 2;
+ 	/**
++	 * \brief a6lFlags bit (round 2): the core follows DebayerParams::a6lToneGain while streaming (kernel live
++	 * LUT) and a6lToneGain below is the gain of the tone curve this frame was made with
++	 */
++	static constexpr uint8_t kA6lToneLive = 4;
++	/**
++	 * \brief a6lFlags bit (round 2): sharpness, sharpnessCount and a6lAfLuma are measured on every frame; this
++	 * bit is also set in frames whose valid is false (they carry nothing else)
++	 */
++	static constexpr uint8_t kA6lAfEveryFrame = 8;
++	/**
++	 * \brief A6L round 2: low 16 bits of the number of the frame the focus fields were measured on, only with
++	 * kA6lAfEveryFrame (the buffer is shared: the IPA drops a focus sample that is not its frame's)
++	 */
++	uint16_t a6lAfFrame;
++	/**
++	 * \brief A6L round 2: gain of the tone curve of this frame, only with kA6lToneLive. In the padding before
++	 * sum_ (offsets and size unchanged; an older core leaves the flag clear)
++	 */
++	float a6lToneGain;
++	/**
+ 	 * \brief Sums of colour channels of all the sampled pixels
+ 	 */
+ 	RGB<uint64_t> sum_;
+@@ -67,6 +87,14 @@
+ 	 * \brief Number of differences accumulated in sharpness
+ 	 */
+ 	uint32_t sharpnessCount;
++	/**
++	 * \brief A6L round 2: mean linear luminance of the focus window in the units of the focus measure (its
++	 * square normalises sharpness / sharpnessCount), only with kA6lAfEveryFrame. In the padding at the end
++	 * (size unchanged)
++	 */
++	float a6lAfLuma;
+ };
+ 
++static_assert(sizeof(SwIspStats) == 304, "the statistics layout is shared with the IPA module");
++
+ } /* namespace libcamera */
+--- /dev/null
++++ b/src/ipa/simple/algorithms/a6l_af_fast.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L round 2 (0127): one focus sample per frame.
++ *
++ * Core 0126 can run the focus measure of the NV12 statistics on every frame (SwIspStats::kA6lAfEveryFrame) and
++ * reports the mean of the linearised luminance of the focus window with it, in the units of the measure. The
++ * sample is the mean squared difference divided by the square of that mean, as the measure of the statistics frames
++ * is divided by the square of the frame's mean green: the same quantity up to the constant (window mean / frame
++ * mean) squared of a scene, so the thresholds of the search, which are ratios, keep their meaning.
++ * The statistics buffer is shared with the core, which may already have written the next frame's sample when the
++ * IPA reads it: a sample is used only when its frame tag is the frame being processed.
++ * Header only, no libcamera type: the host test and the simulation compile it.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <stdint.h>
++
++namespace a6l_af_fast {
++
++struct Sample {
++	bool usable = false;
++	bool stale = false;	/* a focus sample, but of another frame */
++	double sharp = -1.0;
++	double luma = -1.0;
++};
++
++inline Sample sample(bool everyFrame, uint16_t tag, uint32_t frame, uint64_t sharpness, uint32_t count, float luma)
++{
++	Sample s;
++	if (!everyFrame || !count)
++		return s;
++	if (tag != static_cast<uint16_t>(frame)) {
++		s.stale = true;
++		return s;
++	}
++	const double mean = std::max(static_cast<double>(luma), 4.0);	/* as normalisedSharpness() */
++	s.usable = true;
++	s.luma = std::max(0.0, static_cast<double>(luma));
++	s.sharp = static_cast<double>(sharpness) / count / (mean * mean);
++	return s;
++}
++
++/* Frame-to-frame behaviour of the measure at a still lens: relative spread and lag-1 correlation */
++struct Noise {
++	unsigned int n = 0;
++	double prev = 0.0, first = 0.0, sx = 0.0, sxx = 0.0, sxy = 0.0;
++
++	void reset() { *this = Noise(); }
++	void add(double v)
++	{
++		if (n)
++			sxy += prev * v;
++		else
++			first = v;
++		sx += v;
++		sxx += v * v;
++		prev = v;
++		n++;
++	}
++	double mean() const { return n ? sx / n : 0.0; }
++	double variance() const { return n ? std::max(0.0, sxx / n - mean() * mean()) : 0.0; }
++	double spread() const { return mean() > 0.0 ? std::sqrt(variance()) / mean() : 0.0; }
++	double lag1() const
++	{
++		if (n < 3 || !(variance() > 0.0))
++			return 0.0;
++		const double m = mean();
++		const double cov = (sxy - m * (sx - prev) - m * (sx - first) + (n - 1) * m * m) / (n - 1);
++		return cov / variance();
++	}
++};
++
++} /* namespace a6l_af_fast */
+--- /dev/null
++++ b/src/ipa/simple/algorithms/a6l_look.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L round 2: the "look" switch (persist.vendor.a6l.hwisp.look, percent, default 0 = the tuning file as it is).
++ *
++ * The owner found the colours a little washed out against the real scene and does not want the stock phone's
++ * look, which is more vivid than the scene. Which of contrast, saturation or a veil in the blacks it is was not
++ * measured (no picture pairs), so this is a proposal to look at, not a tuning: at 100 the contrast of the tuning
++ * file goes up by 0.03, the saturation by 5 %, and the black point is at least 0.003 (front and wide have none; with their
++ * gamma of 3.2 any black point brings in the soft toe of the LUT, whose slope limit takes a level of 2 % of the
++ * range from code 39 to about 17: on those two cameras the switch is mostly this, at any value above 0).
++ * The core (the tone LUT of the session) and the IPA module (the per-frame parameters and the colour matrix) both
++ * apply it to the values of the tuning file; the same file is in both trees.
++ */
++
++#pragma once
++
++#include <algorithm>
++
++namespace a6l_look {
++
++struct Tone {
++	float contrast;
++	float blackPoint;
++	float saturation;
++};
++
++inline Tone apply(Tone t, int percent)
++{
++	if (percent <= 0)
++		return t;
++	const float k = std::min(percent, 200) / 100.0f;
++	t.contrast = std::min(t.contrast + 0.03f * k, 2.0f);
++	t.saturation = std::min(t.saturation * (1.0f + 0.05f * k), 2.0f);
++	t.blackPoint = std::max(t.blackPoint, std::min(0.003f * k, 0.1f));
++	return t;
++}
++
++} /* namespace a6l_look */
+--- /dev/null
++++ b/src/ipa/simple/algorithms/a6l_tone_ae.h
+@@ -0,0 +1,207 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A6L round 2 (0127): what the exposure control asks of the tone curve, and what it may do in return.
++ *
++ * Until now one tone curve served a whole camera session, so the exposure control could protect highlights only by
++ * making the whole picture darker (highlightMaxCut, 0.5 EV in the tuning files after 1.25 EV "blacked out the room").
++ * With a core that follows DebayerParams::a6lToneGain while streaming (0126, flag kA6lToneLive in the statistics):
++ *  - the exposure cut for highlights may grow to toneMaxCut, but never more than highlightMaxCut ahead of the tone
++ *    gain of the frame the decision is made on (the statistics carry it), so the mid-tones dip by no more than
++ *    today while the curve catches up;
++ *  - it may not fall more than toneSlack behind that gain either (less the part of the gain that is a wanted
++ *    lift), so when the highlights leave the picture the exposure comes back as the curve comes down and the
++ *    mid-tones do not flash bright;
++ *  - a backlit scene (the median of the luminance far below its mean: a window or lamp holds the mean up, the
++ *    room and the face are the median) is exposed higher than the mean alone asks, by what the median is short,
++ *    up to toneBacklightExposure EV: mean metering alone puts a room in front of a window 3 EV and more under;
++ *  - the wish is the whole cut (given back to shadows and mid-tones) plus a lift for such scenes, up to
++ *    toneBacklightMax EV;
++ *  - all of it fades out between two analogue gains: lifting shadows in the dark only shows noise;
++ *  - what the highlights ask for and how far the median is short are measured on the top half percent and on the
++ *    middle of a histogram and move from one statistics frame to the next. Both are smoothed and then held inside
++ *    a band (Held), so that a scene that stands still gives an exposure and a curve that stand still; a change
++ *    larger than toneJump goes through at once.
++ * The statistics are linearised with the curve each frame went through, so the curve does not change what the
++ * exposure control measures. Header only, no libcamera type: the host test and the simulation compile it.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <stddef.h>
++
++namespace a6l_tone_ae {
++
++struct Tuning {
++	double maxCut = 1.3;		/* EV below the mean target the highlights may cost (toneMaxCut) */
++	double slack = 0.2;		/* EV the exposure may be above what the curve of the frame compensates (toneSlack) */
++	double backlightRatio = 0.5;	/* median / mean below which shadows are lifted (toneBacklightRatio) */
++	double backlightMax = 0.7;	/* EV of lift by the curve (toneBacklightMax) */
++	double backlightExposure = 2.0;	/* EV of exposure above the mean target (toneBacklightExposure) */
++	double maxGain = 1.8;		/* EV, cut given back + backlight lift (toneMaxGain) */
++	double gainStart = 4.0;		/* analogue gain from which all of it fades (toneGainStart) */
++	double gainEnd = 12.0;		/* ... to nothing (toneGainEnd) */
++	double smoothing = 0.35;	/* share of a new wish or measurement taken per statistics frame */
++	double hold = 0.12;		/* EV: measured cut and backlight move the decision only beyond this (toneHold) */
++	double jump = 0.5;		/* EV: a change of this size is taken at once (toneJump) */
++};
++
++/*
++ * A measurement in EV, smoothed (a change of at least `jump` at once), then held: the value follows only when the
++ * smoothed measurement is more than `band` away, and then keeps that distance. A measurement of zero (nothing to
++ * cut, not backlit) takes the value down with the smoothed one, to zero.
++ * atLeast: x is a lower bound and not a measurement (a clipped highlight quantile: the real value is unknown, the
++ * exposure control finds it by going down step by step): a larger one is taken as it is, or the steps would stop
++ * inside the band.
++ */
++struct Held {
++	bool valid = false;
++	double smooth = 0.0;
++	double value = 0.0;
++
++	double update(double x, const Tuning &t, bool atLeast = false)
++	{
++		if (atLeast && valid && x > value) {
++			value = x;
++			smooth = std::max(smooth, x);
++			return value;
++		}
++		if (!valid || std::abs(x - smooth) >= t.jump) {
++			const bool first = !valid;
++			valid = true;
++			smooth = x;
++			if (first || std::abs(x - value) > t.hold)
++				value = x;
++		} else {
++			smooth += t.smoothing * (x - smooth);
++		}
++		if (smooth > value + t.hold)
++			value = smooth - t.hold;
++		else if (smooth < value - t.hold)
++			value = smooth + t.hold;
++		if (x <= 0.0) {
++			/* what was measured is gone: no band on the way out, and zero is reached */
++			value = std::min(value, smooth);
++			if (smooth < 0.02)
++				value = smooth = 0.0;
++		}
++		return value;
++	}
++};
++
++/* The switch (percent, 100 = as tuned, at most 150) times the fade over the analogue gain */
++inline double strength(const Tuning &t, double again, int percent)
++{
++	if (percent <= 0)
++		return 0.0;
++	double s = std::min(percent, 150) / 100.0;
++	if (std::isfinite(again) && again > t.gainStart && t.gainEnd > t.gainStart)
++		s *= std::clamp(std::log(t.gainEnd / again) / std::log(t.gainEnd / t.gainStart), 0.0, 1.0);
++	return s;
++}
++
++/*
++ * Quantile q of a luminance histogram with equal bins of binWidth codes, black subtracted, as a share of the
++ * range (the arithmetic of the highlight quantile in agc.cpp).
++ */
++template<typename Hist>
++double quantile(const Hist &hist, double q, double black, double binWidth)
++{
++	double samples = 0.0;
++	for (size_t i = 0; i < hist.size(); i++)
++		samples += hist[i];
++	if (samples <= 0.0 || black >= 255.0)
++		return 0.0;
++	const double rank = q * samples;
++	double cumulative = 0.0;
++	for (size_t i = 0; i < hist.size(); i++) {
++		const double count = hist[i];
++		if (count > 0 && cumulative + count >= rank) {
++			const double frac = (rank - cumulative) / count;
++			return std::max(0.0, (i + frac) * binWidth - black) / (255.0 - black);
++		}
++		cumulative += count;
++	}
++	return 1.0;
++}
++
++struct Input {
++	double meanRatio = 1.0;		/* mean target / plain mean: the exposure change the mean alone asks for */
++	double highlightRatio = 0.0;	/* the change clipped highlights allow (quantile, clip boost); 0 = no limit */
++	bool highlightClipped = false;	/* the quantile is at the white level: the ratio is an upper bound */
++	double baseCut = 0.5;		/* highlightMaxCut of the tuning, EV */
++	double appliedEv = 0.0;		/* tone gain of the curve the frame was made with, EV */
++	double median = 0.0;		/* of the luminance, and its mean (same units) */
++	double mean = 0.0;
++	double again = 1.0;
++	int percent = 100;
++};
++
++struct Smooth {
++	bool valid = false;
++	double ev = 0.0;	/* the wish */
++	double back = 0.0;	/* its backlight part */
++
++	double update(double wishEv, double backlightEv, const Tuning &t)
++	{
++		if (!valid) {
++			valid = true;
++			ev = wishEv;
++			back = backlightEv;
++		} else {
++			ev += t.smoothing * (wishEv - ev);
++			back += t.smoothing * (backlightEv - back);
++		}
++		if (wishEv <= 0.0 && ev < 0.005)
++			ev = 0.0;
++		return ev;
++	}
++};
++
++/* What the exposure control keeps from one statistics frame to the next */
++struct State {
++	Held cut;	/* the cut the highlights ask for */
++	Held shortEv;	/* how far the median is under backlightRatio x mean */
++	Smooth wish;
++};
++
++struct Decision {
++	double ratio = 1.0;		/* exposure change to aim for (replaces the highlightMaxCut rule) */
++	double cutEv = 0.0;		/* exposure cut below the mean target in that ratio */
++	double cutWishEv = 0.0;		/* the cut the highlights ask for in the end */
++	double backlightEv = 0.0;	/* lift by the curve for a backlit scene */
++	double boostEv = 0.0;		/* exposure above the mean target for a backlit scene (in ratio) */
++	double wishEv = 0.0;		/* tone gain to ask for */
++	double smoothedEv = 0.0;	/* ... smoothed: this one goes to the core */
++};
++
++inline Decision decide(const Tuning &t, const Input &in, State &st)
++{
++	Decision d;
++	const double s = strength(t, in.again, in.percent);
++	const double applied = std::max(0.0, in.appliedEv);
++	const double cutEnd = in.baseCut + std::min(s, 1.0) * std::max(0.0, t.maxCut - in.baseCut);
++	const double cutMax = std::min(cutEnd, in.baseCut + applied);
++	if (in.mean > 0.0 && t.backlightRatio > 0.0) {
++		/* a median in the lowest bins is not known better than that */
++		const double r = std::max(in.median, in.mean / 16.0) / in.mean;
++		const double shortEv = st.shortEv.update(std::max(0.0, std::log2(t.backlightRatio / r)), t);
++		d.backlightEv = s * std::min(shortEv, t.backlightMax);
++		d.boostEv = std::min(s, 1.0) * std::min(shortEv, t.backlightExposure);
++	}
++	/* the part of the curve's gain that is wanted lift: what was asked so far, but no more than is asked now */
++	const double lift = std::min(std::max(0.0, st.wish.back), d.backlightEv);
++	const double cutMin = std::min(cutMax, std::max(0.0, applied - lift - t.slack));
++	const double meanRatio = d.boostEv > 0.0 ? in.meanRatio * std::exp2(d.boostEv) : in.meanRatio;
++	const double natural = st.cut.update(in.highlightRatio > 0.0 && in.highlightRatio < meanRatio
++						     ? std::log2(meanRatio / in.highlightRatio) : 0.0, t, in.highlightClipped);
++	d.cutEv = std::clamp(natural, cutMin, cutMax);
++	d.ratio = d.cutEv > 0.0 ? meanRatio * std::exp2(-d.cutEv) : meanRatio;
++	d.cutWishEv = std::min(natural, cutEnd);
++	d.wishEv = s > 0.0 ? std::min(std::min(s, 1.0) * d.cutWishEv + d.backlightEv, t.maxGain) : 0.0;
++	d.smoothedEv = st.wish.update(d.wishEv, d.backlightEv, t);
++	return d;
++}
++
++} /* namespace a6l_tone_ae */
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "adjust.h"
+ 
++#include "a6l_aeawb.h"
++#include "a6l_look.h"
++
+ #include <algorithm>
+ #include <cmath>
+ 
+@@ -107,6 +110,26 @@
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
++	/*
++	 * A6L round 2 (0127): the look switch, read at each camera start and applied to the values of the tuning
++	 * file (a6l_look.h; the core does the same for the tone LUT of the session).
++	 */
++	if (!lookRead_) {
++		lookRead_ = true;
++		yamlContrast_ = defaultContrast_;
++		yamlSaturation_ = defaultSaturation_;
++		yamlBlackPoint_ = blackPoint_;
++	}
++	const int look = std::clamp(a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_LOOK", "persist.vendor.a6l.hwisp.look", 0), 0, 200);
++	const a6l_look::Tone lk = a6l_look::apply({ yamlContrast_, yamlBlackPoint_, yamlSaturation_ }, look);
++	defaultContrast_ = lk.contrast;
++	defaultSaturation_ = lk.saturation;
++	blackPoint_ = lk.blackPoint;
++	if (look > 0)
++		LOG(IPASoftAdjust, Info) << "A6L_LOOK: switch " << look << ": contrast " << yamlContrast_ << " -> " << defaultContrast_
++					 << ", saturation " << yamlSaturation_ << " -> " << defaultSaturation_ << ", blackPoint "
++					 << yamlBlackPoint_ << " -> " << blackPoint_;
++
+ 	context.activeState.knobs.gamma = defaultGamma_;
+ 	context.activeState.knobs.contrast = std::optional<float>();
+ 	context.activeState.knobs.saturation = std::optional<float>();
+@@ -221,6 +244,9 @@
+ 	params->chromaDenoiseLimit = chromaDenoiseLimit_ + t * (chromaDenoiseLimitHighGain_ - chromaDenoiseLimit_);
+ 	/* A6L round 6: the hw-ISP backend picks the VFE noise filter strength from the gain */
+ 	params->analogueGain = std::isfinite(again) ? static_cast<float>(again) : 1.0f;
++	/* A6L round 2 (0127): the exposure control's wish for the tone curve (0 = none; core 0126 follows it) */
++	const double tone = context.activeState.agc.toneGain;
++	params->a6lToneGain = std::isfinite(tone) && tone >= 1.0 ? static_cast<float>(tone) : 0.0f;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -51,6 +51,9 @@
+ 
+ 	/* A6L: tone-curve extensions from the tuning file (Adjust: blackPoint/drc*) */
+ 	float blackPoint_ = 0.0f;
++	/* A6L round 2 (0127): the tuning file's values, before the look switch */
++	bool lookRead_ = false;
++	float yamlContrast_ = 1.0f, yamlSaturation_ = 1.0f, yamlBlackPoint_ = 0.0f;
+ 	float drcStrength_ = 0.0f;
+ 	float drcPivot_ = 0.18f;
+ 
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -43,6 +43,8 @@
+ 
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
++#include "a6l_aeawb.h"
++
+ namespace libcamera {
+ 
+ namespace ipa::soft::algorithms {
+@@ -97,6 +99,33 @@
+ 	largeMoveDac_ = tuningData["largeMoveDac"].get<int32_t>(largeMoveDac_);
+ 	startupSkip_ = tuningData["startupSkipStats"].get<uint32_t>(startupSkip_);
+ 
++	/*
++	 * A6L round 2 (0127): counts for a focus measure on every frame, in frames (sub-map "fast"). Everything
++	 * else (range, steps, thresholds) is the tuning above.
++	 */
++	fastTuning_ = tuning_;
++	fastTuning_.samplesCoarse = 1;
++	fastTuning_.samplesFine = 3;
++	fastTuning_.samplesLocal = 3;
++	fastTuning_.monitorWindow = 7;
++	fastTuning_.refSamples = 8;
++	fastTuning_.rescanCount = 9;
++	fastTuning_.stableWait = 12;
++	fastTuning_.stableSpan = 4;
++	const ValueNode &fast = tuningData["fast"];
++	fastTuning_.samplesCoarse = fast["samplesCoarse"].get<uint32_t>(fastTuning_.samplesCoarse);
++	fastTuning_.samplesFine = fast["samplesFine"].get<uint32_t>(fastTuning_.samplesFine);
++	fastTuning_.samplesLocal = fast["samplesLocal"].get<uint32_t>(fastTuning_.samplesLocal);
++	fastTuning_.monitorWindow = fast["monitorWindow"].get<uint32_t>(fastTuning_.monitorWindow);
++	fastTuning_.refSamples = fast["refSamples"].get<uint32_t>(fastTuning_.refSamples);
++	fastTuning_.rescanCount = fast["rescanCount"].get<uint32_t>(fastTuning_.rescanCount);
++	fastTuning_.stableWait = fast["stableWait"].get<uint32_t>(fastTuning_.stableWait);
++	fastTuning_.stableSpan = fast["stableSpan"].get<uint32_t>(fastTuning_.stableSpan);
++	fastSettleFrames_ = fast["settleFrames"].get<uint32_t>(std::max(settleFrames_, 4u));
++	fastSettleShort_ = fast["settleFramesShort"].get<uint32_t>(settleFrames_);
++	fastLargeMoveFrames_ = fast["largeMoveFrames"].get<uint32_t>(fastLargeMoveFrames_);
++	fastStartupSkip_ = fast["startupSkipFrames"].get<uint32_t>(startupSkip_ * 4);
++
+ 	if (tuning_.macroDac <= tuning_.infinityDac || tuning_.macroDioptres <= 0) {
+ 		LOG(IPASoftAf, Error) << "Invalid AF tuning: infinityDac " << tuning_.infinityDac
+ 				      << " macroDac " << tuning_.macroDac;
+@@ -148,6 +177,13 @@
+ 	search_.configure(tuning_);
+ 	/* A6L camera-iq 0108: the lens starts wherever the previous session left it (gt9769 resume) */
+ 	discard_ = startupSkip_;
++	/* A6L round 2 (0127): decided at the first statistics (the core must deliver the measure on every frame) */
++	fastKnob_ = std::clamp(a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AFFAST", "persist.vendor.a6l.hwisp.affast", 0), 0, 3);
++	fastDecided_ = false;
++	fast_ = false;
++	fastStale_ = 0;
++	fastNoise_.reset();
++	fastNoiseLogs_ = 0;
+ 	moveSeen_ = false;
+ 	emittedDac_ = -1;
+ 	/* A6L camera-iq 0110 */
+@@ -338,6 +374,55 @@
+ 
+ 	const auto &af = context.activeState.af;
+ 	/*
++	 * A6L round 2 (0127): with the switch on and a core that measures the focus on every frame, every frame is
++	 * a measurement (a6l_af_fast.h), the counts of the search become the "fast" ones (in frames) and the frames
++	 * skipped after a lens move are counted in frames too. Decided once per session, at the first statistics
++	 * frame; before it nothing was measured.
++	 */
++	if (!fastDecided_ && stats->valid) {
++		fastDecided_ = true;
++		const bool core = stats->a6lFlags & SwIspStats::kA6lAfEveryFrame;
++		fast_ = fastKnob_ > 0 && core;
++		if (fast_) {
++			/*
++			 * Switch 1: every frame while watching a focused scene (when to refocus), the statistics
++			 * frames while searching, as before. 2: every frame in the search too. 3: and the shorter
++			 * wait after a lens move.
++			 */
++			a6l_af::Tuning t = fastTuning_;
++			if (fastKnob_ < 2) {
++				t.samplesCoarse = search_.tuning().samplesCoarse;
++				t.samplesFine = search_.tuning().samplesFine;
++				t.samplesLocal = search_.tuning().samplesLocal;
++			}
++			search_.retune(t);
++			if (discard_ && fastKnob_ >= 2)
++				discard_ = fastStartupSkip_;
++		}
++		LOG(IPASoftAf, Info)
++			<< "A6L_AF_FAST: switch " << fastKnob_ << ", core measures every frame: " << (core ? "yes" : "no")
++			<< " -> " << (!fast_ ? "a focus sample every 4th frame (as before)"
++					     : fastKnob_ < 2 ? "a focus sample on every frame while watching, every 4th in a search"
++							     : "a focus sample on every frame")
++			<< "; fast counts: samples " << fastTuning_.samplesCoarse << "/" << fastTuning_.samplesFine << "/"
++			<< fastTuning_.samplesLocal << " window " << fastTuning_.monitorWindow << " ref "
++			<< fastTuning_.refSamples << " rescan " << fastTuning_.rescanCount << " stable "
++			<< fastTuning_.stableWait << "/" << fastTuning_.stableSpan << " settle "
++			<< (fastKnob_ >= 3 ? fastSettleShort_ : fastSettleFrames_) << " large +" << fastLargeMoveFrames_;
++	}
++	const uint32_t settleFrames = !fast_ ? settleFrames_ : (fastKnob_ >= 3 ? fastSettleShort_ : fastSettleFrames_);
++	const bool fastScan = fast_ && fastKnob_ >= 2;
++	a6l_af_fast::Sample fastSample;
++	if (fast_) {
++		fastSample = a6l_af_fast::sample(stats->a6lFlags & SwIspStats::kA6lAfEveryFrame, stats->a6lAfFrame, frame,
++						 stats->sharpness, stats->sharpnessCount, stats->a6lAfLuma);
++		if (fastSample.stale && fastStale_++ < 8)
++			LOG(IPASoftAf, Info) << "A6L_AF_FAST: focus sample of frame " << stats->a6lAfFrame
++					     << " seen at frame " << frame << ", dropped";
++	}
++	/* a measurement to use: the statistics frames so far, every frame with its own focus sample in fast mode */
++	const bool usable = fast_ ? fastSample.usable && (fastScan || stats->valid || !search_.scanning()) : stats->valid;
++	/*
+ 	 * A6L camera-iq 0108: a move was emitted since the last call (processStats() emits after the algorithms):
+ 	 * discard settleStats valid stats, one more after a move of at least largeMoveDac DAC or after the first
+ 	 * move of a session (from the unknown position the previous session left the lens at).
+@@ -348,9 +433,10 @@
+ 		moveSeen_ = true;
+ 		seenMoveFrame_ = af.moveFrame;
+ 		emittedDac_ = af.dac;
+-		discard_ = std::max(discard_, settleStats_ + (large ? 1u : 0u));
++		discard_ = std::max(discard_, fastScan ? settleStats_ * 4 + (large ? fastLargeMoveFrames_ : 0u)
++						    : settleStats_ + (large ? 1u : 0u));
+ 	}
+-	const bool settling = af.moveEmitted && frame < af.moveFrame + settleFrames_;
++	const bool settling = af.moveEmitted && frame < af.moveFrame + settleFrames;
+ 	/*
+ 	 * A6L camera-iq 0110: statistics of frames before a significant AF window change used the old window (the
+ 	 * guard ignores a stale change after the frame numbers restarted).
+@@ -358,23 +444,27 @@
+ 	const bool oldWindow = windowPending_ && frame < windowFrame_ && windowFrame_ - frame < 64;
+ 	if (windowPending_ && !oldWindow)
+ 		windowPending_ = false;
+-	if (stats->valid && af.moveRequested) {
++	if (usable && af.moveRequested) {
+ 		/*
+ 		 * A6L camera-iq 0108: a move requested from queueRequest() (scan start on AfMode / AfTrigger, stream
+ 		 * start) is only emitted after this call: these stats were exposed at the previous lens position.
+ 		 */
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens move to " << af.dac << " pending)";
+-	} else if (stats->valid && oldWindow) {
++	} else if (usable && oldWindow) {
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (window change at " << windowFrame_ << ")";
+-	} else if (stats->valid && settling) {
++	} else if (usable && settling) {
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (lens moved at " << af.moveFrame << ")";
+-	} else if (stats->valid && discard_ > 0) {
++	} else if (usable && discard_ > 0) {
+ 		discard_--;
+ 		LOG(IPASoftAf, Debug) << "A6L_AF skip frame " << frame << " (settle, " << discard_ << " more)";
+-	} else if (stats->valid) {
+-		double sharp = normalisedSharpness(stats, context.activeState.blc.level);
++	} else if (usable) {
++		/*
++		 * A6L round 2 (0127): in fast mode the measure is normalised by the mean of the focus window itself
++		 * (the frames between two statistics frames have no histogram), which is also the brightness.
++		 */
++		double sharp = fast_ ? fastSample.sharp : normalisedSharpness(stats, context.activeState.blc.level);
+ 		/* A6L camera-iq 0108: AE-step detection (scan) and scene brightness (continuous monitor) */
+-		const double luma = meanSignal(stats, context.activeState.blc.level);
++		const double luma = fast_ ? fastSample.luma : meanSignal(stats, context.activeState.blc.level);
+ 		double scene = -1.0;
+ 		const auto expUs = metadata.get(controls::ExposureTime);
+ 		const auto gain = metadata.get(controls::AnalogueGain);
+@@ -400,6 +490,24 @@
+ 				moved = search_.monitor(sharp, scene);
+ 
+ 			measurements_++;
++			/*
++			 * A6L round 2 (0127): how the focus measure of a still lens varies from frame to frame.
++			 * Not measured before (the samples were 133 ms apart); it decides how much the samples
++			 * between two statistics frames are worth (hwisp/tests/sim_af.cpp: "independent" / "held").
++			 */
++			if (fast_ && !wasScanning && !moved && search_.state() == a6l_af::State::Focused) {
++				fastNoise_.add(sharp);
++				if (fastNoise_.n >= 150) {
++					if (fastNoiseLogs_++ < 8)
++						LOG(IPASoftAf, Info)
++							<< "A6L_AF_FAST noise at dac " << context.activeState.af.dac << ": "
++							<< fastNoise_.n << " frames, spread " << fastNoise_.spread()
++							<< ", correlation of one frame with the next " << fastNoise_.lag1();
++					fastNoise_.reset();
++				}
++			} else if (fast_) {
++				fastNoise_.reset();
++			}
+ 			LOG(IPASoftAf, Debug) << "A6L_AF pos=" << context.activeState.af.dac
+ 					      << " sharp=" << sharp
+ 					      << " state=" << a6l_af::stateName(search_.state())
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include "a6l_af_fast.h"
+ #include "af_search.h"
+ #include "algorithm.h"
+ 
+@@ -61,6 +62,22 @@
+ 	a6l_af::Window window_;		/* window of the last significant change (invalid = the default centre window) */
+ 	uint32_t windowFrame_ = 0;	/* first frame whose statistics use window_ (significant changes) */
+ 	bool windowPending_ = false;
++	/*
++	 * A6L round 2 (0127): the focus measure of every frame (core 0126, SwIspStats::kA6lAfEveryFrame) instead of
++	 * one frame in four. persist.vendor.a6l.hwisp.affast: 0 off (default), 1 while watching, 2 in the search too, 3 with the shorter settle.
++	 * All counts of the "fast" tuning are in frames.
++	 */
++	a6l_af::Tuning fastTuning_;
++	uint32_t fastSettleFrames_ = 4;		/* frames after a lens move (one in four gave 4 in effect) */
++	uint32_t fastSettleShort_ = 3;		/* with the switch at 2 */
++	uint32_t fastLargeMoveFrames_ = 4;	/* more after a large move (one statistics frame so far) */
++	uint32_t fastStartupSkip_ = 4;
++	int fastKnob_ = 0;
++	bool fastDecided_ = false;
++	bool fast_ = false;
++	uint32_t fastStale_ = 0;		/* focus samples of another frame dropped */
++	a6l_af_fast::Noise fastNoise_;
++	uint32_t fastNoiseLogs_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+--- a/src/ipa/simple/algorithms/af_search.h
++++ b/src/ipa/simple/algorithms/af_search.h
+@@ -25,6 +25,9 @@
+  *
+  * A6L camera-iq 0110 (tap to focus): Window / windowMoved() for the AF window logic of af.cpp, resetReference() to
+  * re-learn the monitoring reference after the statistics window changed.
++ *
++ * A6L round 2 (0127, focus measure on every frame): stableSpan (the stability gate compares measurements that many
++ * calls apart; 1 = consecutive, as before) and retune() (sample counts changed without touching the search state).
+  */
+ 
+ #pragma once
+@@ -94,6 +97,12 @@
+ 	unsigned int refSamples = 0;
+ 	double rescanHysteresis = 0.0;
+ 	double sceneChange = 0.0;
++	/*
++	 * A6L round 2 (0127): the stability gate compares the monitor value with the one stableSpan calls earlier
++	 * (1 = the previous call, the behaviour so far). With a measurement on every frame and a median over several
++	 * frames, consecutive values are nearly the same number and would always look stable.
++	 */
++	unsigned int stableSpan = 1;
+ };
+ 
+ enum class State { Idle, Coarse, Fine, Focused, Failed, Local };
+@@ -163,6 +172,7 @@
+ 		t_.samplesFine = std::max(1u, t_.samplesFine);
+ 		t_.samplesLocal = std::max(1u, t_.samplesLocal);
+ 		t_.monitorWindow = std::max(1u, t_.monitorWindow);
++		t_.stableSpan = std::max(1u, t_.stableSpan);	/* A6L round 2 */
+ 		const double span = t_.macroDac - t_.infinityDac;
+ 		lo_ = clamp(static_cast<int32_t>(std::lround(t_.infinityDac + t_.infinityMargin * span)));
+ 		hi_ = clamp(static_cast<int32_t>(std::lround(t_.macroDac + t_.macroMargin * span)));
+@@ -173,7 +183,7 @@
+ 		focusedSharpness_ = 0.0;
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+-		lastMonitor_ = -1.0;
++		clearMonitorHistory();
+ 		/* A6L camera-iq 0108 */
+ 		pend_.clear();
+ 		retries_ = 0;
+@@ -182,6 +192,26 @@
+ 		resetMonitor();
+ 	}
+ 
++	/*
++	 * A6L round 2 (0127): take the measurement counts of another tuning (how many measurements per position, the
++	 * monitoring window, reference, rescan count, stability wait and span) and nothing else. The state of a
++	 * running search, the range and the lens position are kept; measurements already collected for the current
++	 * position stay.
++	 */
++	void retune(const Tuning &t)
++	{
++		t_.samplesCoarse = std::max(1u, t.samplesCoarse);
++		t_.samplesFine = std::max(1u, t.samplesFine);
++		t_.samplesLocal = std::max(1u, t.samplesLocal);
++		t_.monitorWindow = std::max(1u, t.monitorWindow);
++		t_.refSamples = t.refSamples;
++		t_.rescanCount = t.rescanCount;
++		t_.stableWait = t.stableWait;
++		t_.stableSpan = std::max(1u, t.stableSpan);
++		while (monHist_.size() > t_.stableSpan)
++			monHist_.erase(monHist_.begin());
++	}
++
+ 	const Tuning &tuning() const { return t_; }
+ 	unsigned int retries() const { return retries_; }	/* A6L camera-iq 0108 */
+ 	int32_t rangeLow() const { return lo_; }
+@@ -219,7 +249,7 @@
+ 		target_ = lo_;
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+-		lastMonitor_ = -1.0;
++		clearMonitorHistory();
+ 		/* A6L camera-iq 0108 */
+ 		retries_ = 0;
+ 		lastScanLuma_ = -1.0;
+@@ -241,7 +271,7 @@
+ 		localStepNow_ = std::max<int32_t>(1, t_.localStep);
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+-		lastMonitor_ = -1.0;
++		clearMonitorHistory();
+ 		lastScanLuma_ = -1.0;	/* A6L camera-iq 0108 */
+ 		lumaSkips_ = 0;
+ 		state_ = State::Local;
+@@ -262,7 +292,7 @@
+ 	{
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+-		lastMonitor_ = -1.0;
++		clearMonitorHistory();
+ 		resetMonitor();	/* A6L camera-iq 0108: measure a fresh reference */
+ 	}
+ 
+@@ -275,7 +305,7 @@
+ 	{
+ 		deviations_ = 0;
+ 		waiting_ = 0;
+-		lastMonitor_ = -1.0;
++		clearMonitorHistory();
+ 		resetMonitor();
+ 		relearn_ = true;
+ 	}
+@@ -413,23 +443,23 @@
+ 				/* back to the focused value (shake / brief occlusion): no rescan */
+ 				deviations_ = 0;
+ 				waiting_ = 0;
+-				lastMonitor_ = s;
++				noteMonitor(s);
+ 				return false;
+ 			}
+ 			if (!deviates) {
+-				lastMonitor_ = s;	/* A6L camera-iq 0108: hysteresis band, keep pending */
++				noteMonitor(s);	/* A6L camera-iq 0108: hysteresis band, keep pending */
+ 				return false;
+ 			}
+ 			const bool stable = lastMonitor_ >= 0 &&
+ 					    std::fabs(s - lastMonitor_) <
+ 						    t_.stableRatio * std::max({ s, lastMonitor_, 1e-12 });
+-			lastMonitor_ = s;
++			noteMonitor(s);
+ 			if (!stable && ++waiting_ <= t_.stableWait)
+ 				return false;
+ 		} else {
+ 			const double prev = lastMonitor_;
+ 			deviations_ = deviates ? deviations_ + 1 : (recovered ? 0 : deviations_);
+-			lastMonitor_ = s;
++			noteMonitor(s);
+ 			if (deviations_ < t_.rescanCount)
+ 				return false;
+ 			if (t_.stableRatio > 0) {
+@@ -475,6 +505,21 @@
+ 		}
+ 	}
+ 
++	/* A6L round 2 (0127): lastMonitor_ = the monitor value stableSpan - 1 calls before the latest, -1 if none */
++	void noteMonitor(double s)
++	{
++		monHist_.push_back(s);
++		while (monHist_.size() > t_.stableSpan)
++			monHist_.erase(monHist_.begin());
++		lastMonitor_ = monHist_.size() == t_.stableSpan ? monHist_.front() : -1.0;
++	}
++
++	void clearMonitorHistory()
++	{
++		monHist_.clear();
++		lastMonitor_ = -1.0;
++	}
++
+ 	void resetMonitor()
+ 	{
+ 		relearn_ = false;	/* A6L camera-iq 0110 */
+@@ -800,6 +845,7 @@
+ 	unsigned int localMisses_ = 0;
+ 	unsigned int waiting_ = 0;
+ 	double lastMonitor_ = -1.0;
++	std::vector<double> monHist_;	/* A6L round 2: the last stableSpan monitor values */
+ 	/* A6L camera-iq 0108 */
+ 	std::vector<double> pend_;
+ 	int32_t pendDac_ = -1;
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -118,7 +118,32 @@
+ 	fast_.settleMinRatio = std::clamp(tuningData["settleMinRatio"].get<double>().value_or(0.4), 0.0, 1.0);
+ 	fast_.settleMaxFrames = std::clamp(tuningData["settleMaxFrames"].get<uint32_t>().value_or(12u), 4u, 64u);
+ 	fast_.clipBoost = std::clamp(tuningData["clipBoost"].get<double>().value_or(3.0), 1.0, 8.0);
++	clipBoostYaml_ = fast_.clipBoost;
+ 	fast_.maxJump = maxJumpYaml_;
++	/*
++	 * A6L round 2 (0127): the tone curve follows the exposure control (a6l_tone_ae.h). Only with
++	 * persist.vendor.a6l.hwisp.tone > 0 and a core that reports kA6lToneLive; otherwise nothing here is used.
++	 *   toneMaxCut: 1.3          # EV the highlights may cost once the curve gives it back (highlightMaxCut else)
++	 *   toneSlack: 0.2           # EV the exposure may be above what the curve of the frame compensates
++	 *   toneHold: 0.12           # EV: the measured cut and backlight move the decision only beyond this band
++	 *   toneJump: 0.5            # EV: a change of this size is taken at once
++	 *   toneBacklightRatio: 0.5  # median / mean of the luminance below which shadows are lifted
++	 *   toneBacklightMax: 0.7    # EV of lift by the curve
++	 *   toneBacklightExposure: 2.0  # EV of exposure above the mean target for the same scenes
++	 *   toneMaxGain: 1.8         # EV in all
++	 *   toneGainStart: 4.0       # analogue gain over which it fades out ...
++	 *   toneGainEnd: 12.0        # ... to nothing
++	 */
++	tone_.maxCut = std::clamp(tuningData["toneMaxCut"].get<double>().value_or(1.3), 0.0, 3.0);
++	tone_.slack = std::clamp(tuningData["toneSlack"].get<double>().value_or(0.2), 0.0, 1.0);
++	tone_.hold = std::clamp(tuningData["toneHold"].get<double>().value_or(0.12), 0.0, 0.5);
++	tone_.jump = std::clamp(tuningData["toneJump"].get<double>().value_or(0.5), 0.1, 4.0);
++	tone_.backlightRatio = std::clamp(tuningData["toneBacklightRatio"].get<double>().value_or(0.5), 0.05, 1.0);
++	tone_.backlightMax = std::clamp(tuningData["toneBacklightMax"].get<double>().value_or(0.7), 0.0, 2.0);
++	tone_.backlightExposure = std::clamp(tuningData["toneBacklightExposure"].get<double>().value_or(2.0), 0.0, 3.0);
++	tone_.maxGain = std::clamp(tuningData["toneMaxGain"].get<double>().value_or(1.8), 0.0, 2.0);
++	tone_.gainStart = std::clamp(tuningData["toneGainStart"].get<double>().value_or(4.0), 1.0, 64.0);
++	tone_.gainEnd = std::clamp(tuningData["toneGainEnd"].get<double>().value_or(12.0), tone_.gainStart * 1.01, 128.0);
+ 
+ 	LOG(IPASoftExposure, Info)
+ 		<< "Target " << target_ << " (low light " << lowLightTarget_
+@@ -143,6 +168,13 @@
+ 	loggedLimit_ = -1;
+ 	/* A6L camera-iq 0114: knobs read at every camera open */
+ 	fastOn_ = a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AEFAST", "persist.vendor.a6l.hwisp.aefast", fastYaml_ ? 1 : 0) != 0;
++	/*
++	 * A6L round 2 (0127): persist.vendor.a6l.hwisp.aeclip, tenths (10 = 1.0, the main camera's value since V2g;
++	 * 30 = 3.0); default -1 = the tuning file's clipBoost. At 3.0 a clipped window or lamp over a few percent
++	 * of the frame darkens everything else (front and wide cameras).
++	 */
++	const int clip = a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AECLIP", "persist.vendor.a6l.hwisp.aeclip", -1);
++	fast_.clipBoost = clip >= 10 ? std::clamp(clip / 10.0, 1.0, 8.0) : clipBoostYaml_;
+ 	{
+ 		const int jump = a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_AEJUMP", "persist.vendor.a6l.hwisp.aejump", -1);
+ 		fast_.maxJump = jump >= 0 ? std::clamp(jump / 10.0, 0.0, 6.0) : maxJumpYaml_;
+@@ -153,6 +185,16 @@
+ 	settle_ = {};
+ 	aeLogs_ = 0;
+ 	aeStats_ = 0;
++	/* A6L round 2 (0127) */
++	toneKnob_ = std::clamp(a6l_aeawb::knob("LIBCAMERA_A6L_HWISP_TONE", "persist.vendor.a6l.hwisp.tone", 0), 0, 200);
++	toneState_ = {};
++	toneLogs_ = 0;
++	context.activeState.agc.toneGain = 0.0;
++	LOG(IPASoftExposure, Info)
++		<< "A6L_TONE: switch " << toneKnob_ << (toneKnob_ ? "" : " (off)") << ", highlight cut up to " << tone_.maxCut
++		<< " EV (without the curve " << highlightMaxCut_ << "), backlight lift up to " << tone_.backlightMax
++		<< " EV and exposure up to +" << tone_.backlightExposure << " EV below median/mean " << tone_.backlightRatio << ", at most " << tone_.maxGain << " EV, fading from gain "
++		<< tone_.gainStart << " to " << tone_.gainEnd;
+ 	LOG(IPASoftExposure, Info)
+ 		<< "A6L_AE2: fast AE " << (fastOn_ ? "on" : "off (r9 path)") << ", jump above " << fast_.jumpThreshold
+ 		<< " EV: " << fast_.jumpGain << " x error up to " << fast_.maxJump << " EV, fine " << fast_.convergence
+@@ -577,7 +619,8 @@
+ 	/* A6L camera-iq 0114: clipped highlights hide how bright the scene is: extrapolate them (fast AE only) */
+ 	double clipped = 0.0;
+ 	double meanForRatio = mean;
+-	if (fastOn_) {
++	const bool toneOn = toneKnob_ > 0 && (stats->a6lFlags & SwIspStats::kA6lToneLive);	/* round 2 */
++	if (fastOn_ || toneOn) {
+ 		const RGB<float> &g = context.activeState.awb.gains;
+ 		const double gr = std::max(static_cast<double>(g.r()), 0.01);
+ 		const double gb = std::max(static_cast<double>(g.b()), 0.01);
+@@ -587,12 +630,14 @@
+ 			if (std::max(0.0, (i + 0.5) * binWidth - black) / (255.0 - black) >= 0.92 * white0)
+ 				nClip += stats->yHistogram[i];
+ 		clipped = static_cast<double>(nClip) / samples;
+-		meanForRatio = a6l_aeawb::aeBoostedMean(mean, clipped, white0, fast_);
++		if (fastOn_)
++			meanForRatio = a6l_aeawb::aeBoostedMean(mean, clipped, white0, fast_);
+ 	}
+ 	const double meanRatio = target / std::max(meanForRatio, floor);
+ 	double ratio = meanRatio;
+ 	double quantile = 0.0;
+ 	double white = 1.0;
++	double highlightLimit = 0.0;	/* round 2: the highlight ratio, 0 without a highlight quantile */
+ 	if (highlightQuantile_ > 0.0) {
+ 		const double rank = highlightQuantile_ * samples;
+ 		double cumulative = 0.0;
+@@ -628,6 +673,52 @@
+ 		if (highlightRatio < ratio)
+ 			ratio = std::max(highlightRatio,
+ 					 meanRatio * std::exp2(-highlightMaxCut_));
++		highlightLimit = highlightRatio;
++	}
++
++	/*
++	 * A6L round 2 (0127): with a core whose tone curve follows (kA6lToneLive), the highlights may cost more
++	 * exposure, as far as the curve of this frame already gives it back, and the wish for the curve is the cut
++	 * plus the backlight lift (a6l_tone_ae.h). Without such a core, or with the switch off, nothing changes and
++	 * no wish is made (toneGain 0).
++	 */
++	if (toneOn) {
++		/*
++		 * Everything clipped highlights take from the exposure is one cut here: the highlight quantile and
++		 * the clip boost of the mean (0114; without the curve the boost has no bound: a window over a tenth
++		 * of the frame darkens the room by more than 1.5 EV at clipBoost 3). The mid-tones are judged by the
++		 * plain mean; the cut is bounded and the curve gives it back.
++		 */
++		const double plainRatio = target / std::max(mean, floor);
++		double limit = highlightLimit;
++		if (meanForRatio > mean)
++			limit = limit > 0.0 ? std::min(limit, meanRatio) : meanRatio;
++		a6l_tone_ae::Input in;
++		in.meanRatio = plainRatio;
++		in.highlightRatio = limit;
++		in.highlightClipped = highlightQuantile_ > 0.0 && quantile >= white;
++		in.baseCut = highlightMaxCut_;
++		in.appliedEv = std::isfinite(stats->a6lToneGain) && stats->a6lToneGain > 1.0f
++				     ? std::log2(static_cast<double>(stats->a6lToneGain)) : 0.0;
++		in.median = a6l_tone_ae::quantile(stats->yHistogram, 0.5, black, binWidth);
++		in.mean = mean;
++		in.again = frameContext.sensor.gain;
++		in.percent = toneKnob_;
++		const a6l_tone_ae::Decision d = a6l_tone_ae::decide(tone_, in, toneState_);
++		ratio = d.ratio;
++		const double ev = d.smoothedEv;
++		context.activeState.agc.toneGain = std::exp2(ev);
++		if (toneLogs_ < 40 || aeStats_ % 75 == 0) {
++			toneLogs_++;
++			LOG(IPASoftExposure, Info)
++				<< "A6L_TONE frame " << frame << " cut wanted " << d.cutWishEv << " EV, taken "
++				<< d.cutEv << " EV, curve of the frame " << in.appliedEv
++				<< " EV, median/mean " << (in.mean > 0.0 ? in.median / in.mean : 0.0) << " backlight: exposure +"
++				<< d.boostEv << " EV, lift " << d.backlightEv << " EV, wish " << d.wishEv << " EV (smoothed " << ev << ")";
++		}
++	} else {
++		toneState_ = {};
++		context.activeState.agc.toneGain = 0.0;
+ 	}
+ 
+ 	/* Share the intended highlight cut with Adjust (smoothed, log domain). */
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include "a6l_aeawb.h"
++#include "a6l_tone_ae.h"
+ #include "algorithm.h"
+ 
+ #include <libcamera/control_ids.h>
+@@ -70,11 +71,17 @@
+ 	a6l_aeawb::AeFast fast_;
+ 	a6l_aeawb::AeSettle settle_;
+ 	double maxJumpYaml_ = 3.5;
++	double clipBoostYaml_ = 3.0;	/* A6L round 2 (0127): persist.vendor.a6l.hwisp.aeclip overrides it */
+ 	bool fastYaml_ = true;
+ 	bool fastOn_ = true;
+ 	double evOffset_ = 1.0;		/* linear target factor, persist.vendor.a6l.hwisp.aeev (1/10 EV) */
+ 	unsigned int aeLogs_ = 0;
+ 	unsigned int aeStats_ = 0;
++	/* A6L round 2 (0127): tone curve wish (a6l_tone_ae.h); persist.vendor.a6l.hwisp.tone, percent, 0 = off */
++	a6l_tone_ae::Tuning tone_;
++	a6l_tone_ae::State toneState_;
++	int toneKnob_ = 0;
++	unsigned int toneLogs_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -56,6 +56,11 @@
+ 		 * to lift the midtones (global DRC). 1.0 = no highlight cut.
+ 		 */
+ 		double drcGain;
++		/*
++		 * A6L round 2 (0127): tone gain wanted from the core's tone curve (linear factor >= 1), 0 = no
++		 * wish. Adjust hands it to the core in DebayerParams::a6lToneGain.
++		 */
++		double toneGain;
+ 	} agc;
+ 
+ 	struct {
