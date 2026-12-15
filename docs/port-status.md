@@ -3200,3 +3200,4 @@ After each meaningful test: update this chart, link the report, and separate "co
     scenes keep both ends; faster focus; modest colour and contrast correction per sensor; a light sharpening
     pass on the live view. Changes to exposure, focus and tone live in the tuning module, which needs the
     owner's yes to be signed again.
+- **Sharpness in the owner's comparison was judged on the live view (owner, 15 Dec).** So the difference seen is the missing preview sharpening (patch 0116: light frames get no luma detail pass), not the saved photos. Camera round 2 keeps its scope: a light detail pass on preview frames, capture strength unchanged. Saved photos against stock have not been compared by eye yet.
