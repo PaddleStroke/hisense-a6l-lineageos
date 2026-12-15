@@ -3102,3 +3102,7 @@ After each meaningful test: update this chart, link the report, and separate "co
   - E-ink proposal 2 (capture path, review 5.2): started in an agent on its own branch `eink-p2-capture`; no result yet.
   - Next: owner's yes to copy the rel8 package into the spare's Download, then the owner installs it from Settings
     (Updater > menu > Local update > pick the file > Install), phone face up on a table; then `rel8-verify.sh`.
+- **rel8 update package on the spare (15 Dec 09:42 to 09:43, owner's yes).** `ota-push-rel8.sh`: the rel6 package of
+  14 Dec removed from Download; the rel8 package copied in 49 s and verified on the phone (02febe9a1bff7b03,
+  1736434114 bytes). Nothing installed, nothing restarted. Spare: rel7, battery 100 %, stay-awake 15, slot = rel7's
+  Lineage recovery (03aae47d, read-only check). Next: the owner installs it from Settings, then `rel8-verify.sh`.
