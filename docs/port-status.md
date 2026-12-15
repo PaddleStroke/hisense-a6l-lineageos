@@ -3176,3 +3176,27 @@ After each meaningful test: update this chart, link the report, and separate "co
     it is not new; cause not looked at.
   - Not judged: noise, colours and exposure by eye (the owner only reported on the corners). Not tried: setting one
     of the six switches with `adb shell setprop`.
+- **Owner's side-by-side of the rel8 camera against the stock phone (15 Dec): "not bad, but not as good as stock".
+  Four differences, each matched to a known gap of the 11 Dec review (`docs/review-20261211/camera-isp.md` A1).**
+  - Backlit scenes (a lamp behind a face; desk to window): stock keeps both the bright and the dark part visible,
+    ours first clips the window, then darkens the room. Cause: stock runs tone mapping per frame (local on main,
+    global on front); ours has one fixed tone curve per session and `drcStrength: 0.0` in all three tuning files,
+    because the kernel could only reload the curve at stream start. The live reload exists in the kernel
+    (`a6l_isp_live_lut`, default off, never run on a phone). The exposure control meters the whole frame, with no
+    weight for faces. Log of the session (t117): on the front camera up to 7218 of 62208 samples (11.6 %) at the
+    white level while the owner faced the window. This is review item A4 #5, not done in the December round.
+  - Focus is slower: stock refocuses at once, ours takes a few seconds. Cause: stock has phase-detection AF on the
+    main sensor; ours is contrast AF on CPU statistics at 7.5 Hz (every 4th frame), a 10-step coarse sweep with 3
+    settle frames per step, 2 fine steps, and about 0.8 s + a 5-sample median before a rescan starts.
+  - Colours a little washed out against reality (stock is more vivid than reality; the owner does not want that
+    look, only a little more than ours). Main: stock matrices with saturation 1.15. Front and wide: one matrix
+    each and no black toe in the tone curve. Which of saturation, contrast or veil is the cause is not measured:
+    it needs a pair of pictures of the same scene from both phones.
+  - Edges less accentuated than stock. The live view gets no sharpening pass at all (`0116 light frames
+    (preview): no luma detail pass`); only captured pictures do (October: 0.45 to 1.0 of stock's band power). So
+    the softer live view is separate from focus. The owner does not want stock's over-sharpening.
+  - Owner's preference recorded: natural rendering, not stock's embellished one; a bit more colour than today.
+  - Plan (camera round 2, for rel9, on its own branch): per-frame tone through the live curve reload so backlit
+    scenes keep both ends; faster focus; modest colour and contrast correction per sensor; a light sharpening
+    pass on the live view. Changes to exposure, focus and tone live in the tuning module, which needs the
+    owner's yes to be signed again.
