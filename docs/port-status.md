@@ -3059,3 +3059,46 @@ After each meaningful test: update this chart, link the report, and separate "co
     (B10, B13, B14, recovery policy rule counts and others), to be brought up to date; none is from this change.
   - Next, each on the owner's yes: switch `lineage` with rel7's recovery (slot hash to expect 03aae47d); build rel8
     (rel7 + guard group fix + camera round) and install it from Settings.
+- **rel7's Lineage recovery in the spare's slot (15 Dec, owner's "flash the lineage recovery").** Switch `lineage`: written
+  and read back on the first try, slot 03aae47d (the expected hash, was diag); a second read-only check agrees; 131072
+  sectors; no denial. From now the kit tool cannot run on the spare until `recsw.sh diag` (owner's yes).
+- **rel8 built, signed, checked and staged (15 Dec 08:46 to 09:19); not on a phone.**
+  - Content: rel7 + the guard's wakelock group (174190c) + the camera set + six camera switches settable from adb shell.
+  - Camera branch merged into main (341ff1b, no conflict). Host tests on the merged tree: kernel 216, dataspace 12,
+    lsc 48, statistics 210, abf 55, white balance 28, extraction 547, all pass; both checksum files hold.
+  - Camera set staged (61a35f3): `camera/libcamera/prebuilt` now holds the 13 Dec library c50077b9, HAL 9b7df2f6, IPA
+    module e25529d2 and its signature 29064a04 (verifies with `ipa-public-key.pem`; the library holds that key).
+    libcamera-base and the IPA proxy stay: the 13 Dec build's base exports the same 2356 symbols and every symbol the
+    new files want from it is there. Kernel module m8 (49428fd7, built against the installed kernel's objects) copied
+    to `firmware/extracted/camera-iq-20261213/module/` (git-ignored); the module manifest and the stage script take it
+    in place of the installed m4 build (09eabba7). Stock tables: regenerated with the merged extractor, identical to
+    the 11 Dec ones; the release prep copies them into the build tree at `vendor/hisense/a6l-stock-tuning` (outside
+    git). The release script refuses a release that lacks any part of the set.
+  - Switches: `persist.vendor.a6l.hwisp.lsc`, `.lsc.live`, `.lsc.ae`, `.abf.live`, `.abf.stock`, `.awblocus` get a
+    system-owned property type (`a6l_hwisp_switch_prop`, system_ext policy) that the shell may set; the camera HAL
+    reads it. The shell may never set a vendor property type (platform neverallow). vendor_init may set it too, through
+    the platform's own rule for system public properties.
+  - Build 11 min under the normal disk check (C: 248 GiB free before, 240 after signing); sign, update package and
+    images PASS. Images: system 8524ea32, vendor f40256e7, recovery ce8c77f2, boot 903db5a0 and dtbo 69251122 unchanged.
+    Slot hash the switch would report for the rel8 Lineage recovery: 201be63e (it differs from rel7's only by policy
+    and property-context files). Update package `lineage-24.0-20261215-UNOFFICIAL-gsi_a6l-signed.zip`, 1736434114
+    bytes, sha256 02febe9a1bff7b03..., post-timestamp 1797320893 (rel7 = 1797268306, so the Updater accepts it).
+  - Independent check `rel8-image-look.sh`: PASS, 52 checks. Among them: guard service in group wakelock; module = m8
+    (rel7 carried m4); library, HAL, IPA and signature = the repository's; base library and IPA proxy = rel7's; three
+    stock tables = the extracted ones; six switches labelled; the shell may set the type and the system-side policy
+    grants set to nothing else; vendor policy against rel7: one new rule (camera HAL reads the type) and the
+    property_type set with the new type, nothing lost; vendor files changed outside the expected set: 0; recovery
+    otacerts.zip one entry; switch simulation 26 checks.
+    Two lines of the first run of this check were wrong, not the image: the IPA proxy is installed in `vendor/bin`
+    (the `libexec` path is a link), and the property_type attribute line is replaced, not lost.
+  - Kits `rom-r7c-rel8-20261215` (over rel7, keep-data) and `rom-r7c-rel8-revert-20261215` (back to rel7) staged and
+    verified on the laptop; update package on the laptop, verified; `flash-rel8.sh` / `flash-rel8-revert.sh` written
+    there, not run. Written, not run: `ota-push-rel8.sh` (package into the spare's Download; owner's yes),
+    `rel8-verify.sh`.
+  - Spare, read-only at 09:20: rel7, battery 100 %, stay-awake 15 (owner's), slot = rel7's Lineage recovery (03aae47d),
+    Download still holds the rel6 package, 99 GiB free on /data.
+  - Not verified by anyone: anything of rel8 on a phone (camera set, switches, guard lock), and an install from
+    Settings end to end.
+  - E-ink proposal 2 (capture path, review 5.2): started in an agent on its own branch `eink-p2-capture`; no result yet.
+  - Next: owner's yes to copy the rel8 package into the spare's Download, then the owner installs it from Settings
+    (Updater > menu > Local update > pick the file > Install), phone face up on a table; then `rel8-verify.sh`.
